@@ -15,11 +15,11 @@ exposes a different subset of operations; they are not interchangeable:
 | **REST API** | `vyane serve --addr 127.0.0.1:9721` | programmatic access from any HTTP client |
 | **MCP** | `vyane mcp` (or `vyane mcp --http 127.0.0.1:8765`) | let other agents (Claude, Codex, …) call vyane as a tool over stdio or loopback HTTP |
 
-The production CLI MCP surface contains twelve tools: dispatch, broadcast,
-history, sessions, `vyane_route`, `vyane_check`, `vyane_workflow_plan`,
-`vyane_feedback`, `vyane_outcomes`, and authenticated durable workflow
-submit/status/cancel. The library's base server contains nine tools; only
-submit/status/cancel require an injected control port.
+The production CLI MCP surface contains thirteen tools: dispatch, broadcast,
+history, sessions, session inspect, `vyane_route`, `vyane_check`,
+`vyane_workflow_plan`, `vyane_feedback`, `vyane_outcomes`, and authenticated
+durable workflow submit/status/cancel. The library's base server contains ten
+tools; only submit/status/cancel require an injected control port.
 Generic success payloads have a 1 MiB cap;
 the two new diagnostics use stricter, smaller bounds. `vyane_route` is a
 Rust-side deterministic preview extension, not a same-name parity claim
@@ -85,6 +85,36 @@ vyane broadcast --targets review,fast --rules-manifest ./rules.yaml --rules-targ
 vyane serve --addr 127.0.0.1:9721 --rules-manifest ./rules.yaml --rules-target worker
 ```
 
+## Compare broadcast results
+
+```sh
+vyane broadcast --targets fast,careful --compare "Explain the tradeoffs"
+vyane broadcast --targets fast,careful --compare --json "Explain the tradeoffs"
+```
+
+`--compare` computes local statistics after the normal broadcast completes.
+Only successful, nonblank text results participate. The ordinary table is
+followed by character and word counts, top and unique terms, pairwise vocabulary
+overlap, and a speed ranking. It makes no extra model calls. This is a lexical
+comparison and does not judge factual accuracy or semantic agreement.
+
+Without the flag, JSON stays the existing array. With the flag, JSON contains
+`results` (the unchanged array) and `comparison`. Each participating result keeps
+its zero-based input `index`, so duplicate target names remain distinct. Fewer
+than two participating results sets `comparable=false` with a `reason`; it does
+not turn a failed broadcast into success. Existing exit codes still apply.
+
+Character counts use Unicode scalar values. Words are lowercase ASCII
+alphanumeric runs; top terms break frequency ties by first occurrence, while
+unique terms sort by descending length then lexical order. Both term lists are
+limited to ten entries. Pairwise similarity is Jaccard vocabulary overlap,
+rounded to three decimals; the average uses the unrounded scored pairs. A pair
+with an empty ASCII token set has `similarity=null`, including text entirely in
+scripts that produce no ASCII tokens. Such pairs do not contribute to the
+average. Missing or reversed recorded timestamps are excluded from speed
+rankings. Comparison accepts at most 64 input targets and rejects a larger
+request before dispatching any target.
+
 ## Local MCP stdio smoke
 
 `vyane mcp-smoke` starts this binary's `mcp` subcommand on stdio and checks it
@@ -99,7 +129,7 @@ vyane mcp-smoke --json --tool-limit 2 --timeout 10
 
 `--timeout` is the client read timeout in seconds. The default is 10.
 `--tool-limit` is how many tool names to keep after sorting them. The default
-is 12. A limit of zero or less keeps an empty `tools` list; `tool_count` is
+is 13. A limit of zero or less keeps an empty `tools` list; `tool_count` is
 still the number of names the server advertised. `--json` prints one JSON
 object for scripts.
 
@@ -112,7 +142,7 @@ With `--tool-limit 2` the shape is:
 {
   "status": "success",
   "transport": "stdio",
-  "tool_count": 12,
+  "tool_count": 13,
   "tools": [
     "vyane_broadcast",
     "vyane_check"
@@ -124,7 +154,7 @@ With `--tool-limit 2` the shape is:
 `elapsed_ms` varies from run to run. Without `--json` the same result prints:
 
 ```text
-MCP stdio smoke OK: 12 tool(s), 40ms
+MCP stdio smoke OK: 13 tool(s), 40ms
   vyane_broadcast, vyane_check
 ```
 
@@ -364,6 +394,43 @@ so a failed read does not blank the list. JSON uses schema `waiting-list.v1`.
 This is not an HTTP waiting inbox. It does not mutate a board, send a
 notification, read a secret, or snooze an item.
 
+## Work leases and interval schedules
+
+`vyane task lease` and `vyane task schedule` store control metadata in a
+dispatch database. The default file is `dispatch.db` under the Vyane data
+directory (`VYANE_DATA_DIR`, or the platform data directory). `--db` selects
+another file. These commands do not open the detached-run database
+`tasks.sqlite3`.
+
+```sh
+vyane task lease claim job --holder worker-a --ttl-secs 30 --json
+vyane task lease heartbeat job --holder worker-a --epoch 1 --ttl-secs 30 --json
+vyane task lease handoff job --from worker-a --epoch 1 --to worker-b \
+  --summary "step 3 done" --ttl-secs 60 --json
+vyane task lease release job --holder worker-b --epoch 2 --json
+vyane task lease expire --json
+
+vyane task schedule add tick --interval-secs 60 --json
+vyane task schedule list --json
+vyane task schedule due --json
+vyane task schedule trigger tick --revision 0 --json
+vyane task schedule finish tick --json
+```
+
+A live lease is renewed only by its current holder. Heartbeat, handoff, and
+release require that holder's current epoch, so an older claim cannot extend
+or move the lease. `expire` clears leases whose expiry is at or before the
+clock. `schedule add` rejects a zero or negative interval. `schedule due`
+lists enabled schedules that are due and still under their concurrency limit.
+`schedule trigger` counts one run and skips missed intervals. With the default
+concurrency of one, the schedule is not due again until `schedule finish`.
+
+`--now` and `--first-due` are RFC3339 timestamps. `--owner` selects a storage
+scope and is not an authentication check. `--json` prints one JSON object on
+success or error. A handoff summary is a short note: the store redacts
+secret-like tokens and rejects key material. Do not put a prompt or a
+credential in the summary. Store errors exit 2.
+
 ## Local goals
 
 The CLI exposes an owner-scoped goal lifecycle over one SQLite source of truth:
@@ -503,6 +570,17 @@ support:
 | `GET` | `/v1/feedback` | list your ratings, most recent first (`run_id`, `limit`) |
 | `GET` | `/v1/outcomes` | grouped outcome statistics (`group_by`, provider/status/time filters) |
 | `GET` | `/v1/sessions` | list saved sessions |
+| `GET` | `/v1/sessions/:id` | inspect one saved session |
+
+`GET /v1/sessions/:id` returns one redacted `SessionView` for the local owner.
+The body is `{ "session": ... }` and never includes the transcript, owner,
+native runtime id, workdir, or secrets. `native_resume_available` stays false.
+A missing session is `404` with `{"error":"session not found"}`. An invalid id,
+query string, or request body is `400`. Unreadable or malformed storage is
+`500` with `{"error":"session storage unavailable"}` and no storage detail.
+Inspection does not migrate legacy files, create locks, or repair permissions.
+Custom session stores must opt into read-only inspection. The same view is
+available as the MCP tool `vyane_session_inspect`.
 
 History accepts an inclusive start-time cutoff through
 `vyane history --since 2026-01-01T12:00:00Z`, the REST query parameter
