@@ -1,0 +1,219 @@
+# Vyane example configuration — copy to one of:
+#   ~/.config/vyane/config.toml   (user-level defaults)
+#   .vyane/config.toml            (project-level overrides)
+# and edit. Never commit a file containing real endpoints or keys; the tracked
+# copy is this *.example.toml only (see .gitignore).
+#
+# The four layers — provider / protocol / harness / model — are configured as
+# independent fields. This file never stores key material: `api_key_env` names
+# an environment variable, and Vyane reads the value from the environment (or
+# from an optional gitignored secrets file) at run time.
+#
+# NOTE: this is target-state configuration. The crates that consume it are still
+# being built; treat the shape here as the contract, not a promise that every
+# field is wired up yet.
+
+# ---------------------------------------------------------------------------
+# providers — who supplies the endpoint, key, quota and billing.
+# A provider id is an arbitrary label, not a closed set. An OpenAI-compatible
+# relay is its own provider; it is never conflated with the protocol it speaks.
+# ---------------------------------------------------------------------------
+
+[providers.openai]
+base_url      = "https://api.openai.com/v1"
+api_key_env   = "OPENAI_API_KEY"       # indirection only — value stays in env
+auth_style    = "bearer"               # bearer | x_api_key
+protocol      = "openai_chat"          # openai_chat | openai_responses | anthropic_messages
+default_model = "a-fast-openai-model"
+
+[providers.openai.extra]
+max_output_tokens = 4096
+
+[providers.anthropic]
+base_url      = "https://api.anthropic.com"
+api_key_env   = "ANTHROPIC_API_KEY"
+auth_style    = "x_api_key"
+protocol      = "anthropic_messages"
+default_model = "a-capable-anthropic-model"
+
+# An OpenAI-compatible relay: a distinct provider that happens to speak the
+# OpenAI Chat protocol. Its model ids live in *its* namespace and must never be
+# carried into a failover attempt against a different provider.
+[providers.some-relay]
+base_url      = "https://relay.example/v1"
+api_key_env   = "SOME_RELAY_API_KEY"
+auth_style    = "bearer"
+protocol      = "openai_chat"
+default_model = "relay-hosted-model"
+
+# ---------------------------------------------------------------------------
+# profiles — a named bundle binding provider + protocol + harness + model +
+# params. A profile resolves to exactly one vyane_core::BoundTarget.
+# `harness` is optional: omit it (or set harness = "none") for a direct-HTTP
+# chat target with no workspace; name a harness to wrap a coding CLI.
+# ---------------------------------------------------------------------------
+
+# Direct-HTTP chat target (no harness, no workspace capabilities).
+[profiles.review]
+provider = "anthropic"
+protocol = "anthropic_messages"
+harness  = "none"
+model    = "a-capable-anthropic-model"
+
+[profiles.review.params]
+effort = "high"
+
+# Coding-CLI harness target: Claude Code driven headless against a model.
+[profiles.builder]
+provider = "anthropic"
+protocol = "anthropic_messages"
+harness  = "claude-code"          # claude-code | codex-cli | opencode | <other>
+model    = "a-capable-anthropic-model"
+sandbox  = "write"                # read-only (default) | write | full
+
+# Codex CLI harness target.
+[profiles.codex]
+provider = "openai"
+protocol = "openai_responses"
+harness  = "codex-cli"
+model    = "a-capable-openai-model"
+sandbox  = "read-only"
+
+# ---------------------------------------------------------------------------
+# routing metadata (optional) — tier, tags, and stage fields on profiles feed
+# vyane-router's deterministic target selection. Use `vyane route` to preview
+# and `vyane dispatch "task" --target auto` to execute the decision.
+#
+# tier:     "economy" | "mainline" | "frontier"
+# tags:     domain labels matched against inferred tags (frontend, security,
+#           architecture, code, debug, review, ...)
+# stage:    workflow stage label (plan, review, architecture, verify, ...)
+#
+# Resolution precedence: stage → tag → tier → default.
+# ---------------------------------------------------------------------------
+
+# Economy-tier profile: cheap and fast, used for simple tasks.
+[profiles.fast-chat]
+provider = "openai"
+protocol = "openai_chat"
+harness  = "none"
+model    = "a-fast-openai-model"
+tier     = "economy"
+tags     = ["code", "docs"]
+
+# Frontier-tier profile: strongest and most expensive, used for complex tasks.
+[profiles.frontier]
+provider = "anthropic"
+protocol = "anthropic_messages"
+harness  = "none"
+model    = "a-capable-anthropic-model"
+tier     = "frontier"
+tags     = ["architecture", "security"]
+
+# Stage-specific profile: used when the task's stage signal is "review".
+[profiles.reviewer]
+provider = "anthropic"
+protocol = "anthropic_messages"
+harness  = "none"
+model    = "a-capable-anthropic-model"
+tier     = "mainline"
+stage    = "review"
+
+# Example: `vyane route "review the PR" --stage review` → selects "reviewer"
+# Example: `vyane route "write an ADR" --changed-files 20` → selects "frontier"
+# Example: `vyane route "fix a typo"` → selects "fast-chat" (economy default)
+# Example: `vyane dispatch "fix a typo" --target auto` → selects and dispatches
+#          "fast-chat", applying the route effort and recording routing labels.
+
+# ---------------------------------------------------------------------------
+# CLI-harness permission ceiling (optional) — every exact user, project,
+# explicit, or managed config layer contributes an independent maximum.
+# The strictest maximum wins and never upgrades the request. It applies to
+# any Claude Code / Codex CLI leg in a failover chain before REST/workflow
+# task identity, journal or dispatch persistence, and subprocess spawn.
+# Vendor-specific raw permission flags are not accepted.
+#
+# [harness_permissions]
+# max_sandbox = "write" # read-only | write | full
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# native permission ceiling (optional) — this config section never grants a
+# native tool. It only limits an explicit AgentRun `native_permissions`
+# request. User, project, and managed ceilings all apply; exclusions combine
+# and allowlists/limits can only narrow.
+#
+# [native_permissions.filesystem_read]
+# exclude = [".env*", ".git", "private/**"]
+#
+# [native_permissions.command_execution]
+# writable_roots = ["crates", "generated"]
+# max_seconds = 120
+#
+# [[native_permissions.command_execution.allow]]
+# program = "cargo"
+# args_prefix = ["fmt"]
+#
+# [native_permissions.web_fetch]
+# allow_domains = ["docs.rs"]
+# max_fetches = 2
+# max_response_bytes = 262144
+# max_redirects = 2
+#
+# Tool decisions are a separate classifier over tools already enabled above.
+# Within one layer the last matching rule wins; across request, user, project,
+# explicit, and managed layers the strictest result wins:
+# deny > ask > allow. `allow` never grants an otherwise absent tool.
+#
+# [native_permissions.tool_policy]
+# default = "allow"
+#
+# [[native_permissions.tool_policy.rules]]
+# tool = "run_command"
+# effect = "ask"
+#
+# [native_permissions.tool_policy.rules.arguments]
+# program = "^cargo$"
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# failover — an ordered chain tried left to right. Each element is resolved
+# independently and fully: either a profile name, or a "provider/model" pair.
+# A model id is only ever paired with the provider written next to it, so a
+# model can never leak across providers via failover.
+# ---------------------------------------------------------------------------
+
+[profiles.resilient-review]
+provider = "anthropic"
+protocol = "anthropic_messages"
+harness  = "none"
+model    = "a-capable-anthropic-model"
+# If the primary target fails with a failover-eligible error, try these in turn:
+failover = ["review", "some-relay/relay-hosted-model", "openai/a-fast-openai-model"]
+
+# ---------------------------------------------------------------------------
+# env injection (optional) — per-provider rules that produce the self-contained
+# child environment for harness runs. Harnesses are spawned scrubbed by default
+# (a minimal baseline of the parent env); these injected variables are what the
+# CLI actually authenticates with, so a parent session's credentials never leak
+# into the child. Values here are variable *names* to inject, mapped to the
+# provider fields Vyane fills in.
+# ---------------------------------------------------------------------------
+
+[providers.anthropic.env_inject]
+ANTHROPIC_BASE_URL  = "base_url"
+ANTHROPIC_API_KEY   = "api_key"
+ANTHROPIC_MODEL     = "model"
+
+[providers.openai.env_inject]
+OPENAI_BASE_URL     = "base_url"
+OPENAI_API_KEY      = "api_key"
+
+# ---------------------------------------------------------------------------
+# cost table (optional) — overrides for the builtin price table, in USD per
+# 1,000,000 tokens. An unknown model yields cost = None; Vyane never guesses.
+# ---------------------------------------------------------------------------
+
+[cost.models."a-capable-anthropic-model"]
+input_per_mtok  = 5.0
+output_per_mtok = 25.0

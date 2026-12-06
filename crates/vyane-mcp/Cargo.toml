@@ -1,0 +1,28 @@
+[package]
+name = "vyane-mcp"
+description = "MCP server exposing Vyane execution, history, sessions, and static diagnostics as tools"
+keywords = ["ai", "llm", "orchestration", "mcp", "model-context-protocol"]
+categories = ["command-line-utilities", "development-tools"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+vyane-core = { workspace = true }
+vyane-service = { workspace = true }
+vyane-workflow = { workspace = true }
+rmcp = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+
+[dev-dependencies]
+rmcp = { workspace = true, features = ["client"] }
+tempfile = { workspace = true }

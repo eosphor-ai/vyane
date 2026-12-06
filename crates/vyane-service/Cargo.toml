@@ -1,0 +1,52 @@
+[package]
+name = "vyane-service"
+description = "Shared service layer: config loading, selector resolution, and high-level dispatch/broadcast/query operations reused by the CLI, REST API, and MCP server"
+keywords = ["ai", "llm", "orchestration", "service", "api"]
+categories = ["command-line-utilities", "development-tools"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "vyane_harness_lifecycle"
+path = "src/bin/vyane_harness_lifecycle.rs"
+
+[dependencies]
+vyane-core = { workspace = true }
+vyane-agent = { workspace = true }
+vyane-config = { workspace = true }
+vyane-protocol = { workspace = true }
+vyane-harness = { workspace = true }
+vyane-kernel = { workspace = true }
+vyane-ledger = { workspace = true }
+vyane-message = { workspace = true }
+vyane-goal = { workspace = true }
+vyane-broker = { workspace = true }
+vyane-router = { workspace = true }
+async-trait = { workspace = true }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+dirs = { workspace = true }
+futures = { workspace = true }
+getrandom = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+rusqlite = { workspace = true }
+
+[target.'cfg(not(any(windows, target_os = "espidf", target_os = "horizon", target_os = "vita", target_os = "wasi")))'.dependencies]
+rustix = { workspace = true, features = ["param"] }
+
+[dev-dependencies]
+static_assertions = { workspace = true }
+tempfile = { workspace = true }
+vyane-provider = { workspace = true }
+
+[lints]
+# `unsafe_code` stays denied — the service layer never touches raw process control.
