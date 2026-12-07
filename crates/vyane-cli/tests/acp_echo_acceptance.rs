@@ -8,6 +8,7 @@
 #![allow(clippy::unwrap_used)]
 
 mod common;
+use common::CommandEnvExt as _;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -247,6 +248,7 @@ fn native_flag_is_rejected_before_the_shell_starts() {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_vyane"));
     command
         .env_clear()
+        .preserve_llvm_profile_file()
         .env("HOME", root.path())
         .env("XDG_CONFIG_HOME", root.path().join("xdg-config"))
         .env("XDG_DATA_HOME", root.path().join("xdg-data"))
@@ -259,9 +261,6 @@ fn native_flag_is_rejected_before_the_shell_starts() {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
-        command.env("LLVM_PROFILE_FILE", profile_file);
-    }
     let output = command.output().expect("spawn vyane");
     assert_eq!(output.status.code(), Some(2), "status {}", output.status);
     assert!(output.stdout.is_empty(), "stdout {:?}", output.stdout);
@@ -361,6 +360,7 @@ fn acp_command(root: &Path, config: &Path, acp_args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_vyane"));
     command
         .env_clear()
+        .preserve_llvm_profile_file()
         .env("HOME", root)
         .env("XDG_CONFIG_HOME", root.join("xdg-config"))
         .env("XDG_DATA_HOME", root.join("xdg-data"))
@@ -377,9 +377,6 @@ fn acp_command(root: &Path, config: &Path, acp_args: &[&str]) -> Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
-        command.env("LLVM_PROFILE_FILE", profile_file);
-    }
     command
 }
 

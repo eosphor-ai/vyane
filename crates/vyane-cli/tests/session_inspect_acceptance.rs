@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used)]
 
 mod common;
+use common::CommandEnvExt as _;
 
 use std::{
     collections::BTreeMap,
@@ -36,6 +37,7 @@ async fn cli_first_start_missing_session_is_not_found_under_permissive_umasks() 
         let mut command = tokio::process::Command::new("/bin/sh");
         command
             .env_clear()
+            .preserve_llvm_profile_file()
             .env("HOME", root.path())
             .env("XDG_CONFIG_HOME", root.path().join("absent-config"))
             .env("VYANE_DATA_DIR", &data)
@@ -52,9 +54,6 @@ async fn cli_first_start_missing_session_is_not_found_under_permissive_umasks() 
             .arg(&config)
             .args(["session", "inspect", "missing", "--json"])
             .kill_on_drop(true);
-        if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
-            command.env("LLVM_PROFILE_FILE", path);
-        }
         let output = tokio::time::timeout(TIMEOUT, command.output()).await??;
         let error: Value = serde_json::from_slice(&output.stderr).with_context(|| {
             format!(
@@ -82,6 +81,7 @@ async fn cli_missing_session_inspect_does_not_create_storage() -> anyhow::Result
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_vyane"));
     command
         .env_clear()
+        .preserve_llvm_profile_file()
         .env("HOME", root.path())
         .env("XDG_CONFIG_HOME", root.path().join("absent-config"))
         .env("VYANE_DATA_DIR", &data)
@@ -91,9 +91,6 @@ async fn cli_missing_session_inspect_does_not_create_storage() -> anyhow::Result
         .arg(&config)
         .args(["session", "inspect", "missing", "--json"])
         .kill_on_drop(true);
-    if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
-        command.env("LLVM_PROFILE_FILE", path);
-    }
     let output = tokio::time::timeout(TIMEOUT, command.output()).await??;
     let error: Value = serde_json::from_slice(&output.stderr)
         .with_context(|| format!("CLI stderr: {}", String::from_utf8_lossy(&output.stderr)))?;
@@ -225,9 +222,7 @@ impl Fixture {
                 cmd.env(key, value);
             }
         }
-        if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
-            cmd.env("LLVM_PROFILE_FILE", path);
-        }
+        cmd.preserve_llvm_profile_file();
         cmd
     }
 

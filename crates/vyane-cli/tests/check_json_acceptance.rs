@@ -1,4 +1,5 @@
 mod common;
+use common::CommandEnvExt as _;
 
 use std::fs;
 use std::path::Path;
@@ -27,6 +28,7 @@ fn command(root: &Path) -> Command {
     let mut command = Command::cargo_bin("vyane").expect("vyane binary");
     command
         .env_clear()
+        .preserve_llvm_profile_file()
         .env("HOME", root)
         .env("PATH", root.join("bin"))
         .env("XDG_CONFIG_HOME", root.join("config"))
@@ -37,9 +39,6 @@ fn command(root: &Path) -> Command {
         .arg("--config")
         .arg(root.join("PRIVATE_CONFIG.toml"))
         .args(["check", "--json"]);
-    if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
-        command.env("LLVM_PROFILE_FILE", profile_file);
-    }
     command
 }
 

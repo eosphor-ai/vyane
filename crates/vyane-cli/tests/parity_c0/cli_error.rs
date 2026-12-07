@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 use vyane_core::ErrorKind;
 use vyane_service::DiagnosticErrorKind;
 
+use crate::common::CommandEnvExt as _;
+
 pub(super) fn replay(input: &Value, temp: &Path) -> Value {
     match input["op"].as_str().expect("cli op") {
         "error_kind" => error_kind(input["kind"].as_str().expect("kind")),
@@ -197,7 +199,7 @@ fn run(temp: &Path, args: &[&str]) -> std::process::Output {
     fs::create_dir_all(temp.join("tmp")).expect("tmp");
     fs::create_dir_all(temp.join("data-dir")).expect("data dir");
     let mut command = Command::cargo_bin("vyane").expect("vyane binary");
-    command.env_clear();
+    command.env_clear().preserve_llvm_profile_file();
     for key in ["SystemRoot", "WINDIR", "COMSPEC"] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
@@ -225,9 +227,6 @@ fn run(temp: &Path, args: &[&str]) -> std::process::Output {
         .current_dir(temp)
         .timeout(Duration::from_secs(30))
         .args(args);
-    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
-        command.env("LLVM_PROFILE_FILE", profile);
-    }
     command.output().expect("run vyane")
 }
 

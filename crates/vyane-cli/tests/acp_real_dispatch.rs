@@ -46,9 +46,7 @@ impl Agent {
         for (key, value) in env {
             command.env(key, value);
         }
-        if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
-            command.env("LLVM_PROFILE_FILE", profile_file);
-        }
+        command.preserve_llvm_profile_file();
         #[cfg(windows)]
         if let Some(root) = std::env::var_os("SystemRoot") {
             command.env("SystemRoot", root);

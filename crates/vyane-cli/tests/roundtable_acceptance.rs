@@ -1,6 +1,7 @@
 //! `vyane roundtable` help, closed-input rejection, and scripted consensus.
 
 mod common;
+use common::CommandEnvExt as _;
 
 use std::ffi::OsString;
 use std::fs;
@@ -24,6 +25,7 @@ fn isolated(root: &Path) -> Command {
     let mut command = Command::cargo_bin("vyane").expect("vyane binary");
     command
         .env_clear()
+        .preserve_llvm_profile_file()
         .env("HOME", root)
         .env("USERPROFILE", root)
         .env("XDG_CONFIG_HOME", root.join("config"))
@@ -36,9 +38,6 @@ fn isolated(root: &Path) -> Command {
         .current_dir(root)
         .arg("--config")
         .arg(SENTINEL);
-    if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
-        command.env("LLVM_PROFILE_FILE", profile_file);
-    }
     command
 }
 
