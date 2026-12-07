@@ -197,7 +197,7 @@ pub use grok_build::GrokBuildHarness;
 pub use kimi_code::KimiCodeHarness;
 pub use opencode::OpencodeHarness;
 pub use sandbox::{SandboxBackend, SandboxCapability, detect_sandbox_capabilities};
-pub use spawn::{CommandOutput, CommandSpec, ResidentChild};
+pub use spawn::{BoundedCommandOutput, CommandOutput, CommandSpec, OutputCap, ResidentChild};
 pub use vyane_protocol::codex_app_server::{
     ApprovalDecision as CodexApprovalDecision, ApprovalKind as CodexApprovalKind,
     ApprovalRequest as CodexApprovalRequest,

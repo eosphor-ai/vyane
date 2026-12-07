@@ -42,6 +42,7 @@ pub(crate) type NativeMountHandle = RawFd;
 use std::os::unix::net::UnixStream;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -1158,6 +1159,54 @@ pub struct CommandOutput {
     pub stderr: String,
 }
 
+/// Per-stream retention limits for [`ResidentChild::collect_output_bounded`].
+///
+/// Each limit is a count of raw bytes kept from that pipe. Bytes past the
+/// limit are still read and discarded, so a chatty child does not block on a
+/// full pipe and memory stays bounded by the limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputCap {
+    /// Maximum standard output bytes to keep.
+    pub stdout_bytes: usize,
+    /// Maximum standard error bytes to keep.
+    pub stderr_bytes: usize,
+}
+
+impl OutputCap {
+    /// Separate limits for standard output and standard error.
+    #[must_use]
+    pub const fn new(stdout_bytes: usize, stderr_bytes: usize) -> Self {
+        Self {
+            stdout_bytes,
+            stderr_bytes,
+        }
+    }
+
+    /// The same limit for both streams.
+    #[must_use]
+    pub const fn both(bytes: usize) -> Self {
+        Self::new(bytes, bytes)
+    }
+}
+
+/// Result of [`ResidentChild::collect_output_bounded`].
+///
+/// `output` holds the retained prefix of each stream. A truncation flag is set
+/// when the child wrote more bytes to that stream than its [`OutputCap`]
+/// allowed. When a stream is truncated, an incomplete UTF-8 character the cap
+/// split at the end is dropped before lossy decoding, so the decoded text
+/// never ends in a replacement character the child did not write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BoundedCommandOutput {
+    /// Exit code and retained stream prefixes.
+    pub output: CommandOutput,
+    /// Whether standard output exceeded its limit and bytes were discarded.
+    pub stdout_truncated: bool,
+    /// Whether standard error exceeded its limit and bytes were discarded.
+    pub stderr_truncated: bool,
+}
+
 impl CommandSpec {
     /// A direct spawn of `program` with `args` and no sandbox.
     #[must_use]
@@ -1752,6 +1801,22 @@ fn spawn_drain<R>(reader: Option<R>, output: SharedOutput, capture_limit: usize)
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
+    spawn_tracked_drain(reader, output, capture_limit, None)
+}
+
+/// Drain `reader` to EOF, retaining at most `capture_limit` bytes in `output`.
+///
+/// Bytes past the limit are read and discarded so the child never blocks on a
+/// full pipe. When `truncated` is given, it is set once any byte is discarded.
+fn spawn_tracked_drain<R>(
+    reader: Option<R>,
+    output: SharedOutput,
+    capture_limit: usize,
+    truncated: Option<Arc<AtomicBool>>,
+) -> JoinHandle<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
     tokio::spawn(async move {
         let Some(mut reader) = reader else { return };
         let mut chunk = [0_u8; 8192];
@@ -1761,12 +1826,49 @@ where
                 Ok(n) => {
                     let mut retained = output.lock().await;
                     let remaining = capture_limit.saturating_sub(retained.len());
-                    retained.extend_from_slice(&chunk[..n.min(remaining)]);
+                    let kept = n.min(remaining);
+                    retained.extend_from_slice(&chunk[..kept]);
+                    if kept < n
+                        && let Some(flag) = &truncated
+                    {
+                        flag.store(true, Ordering::Relaxed);
+                    }
                 }
                 Err(_) => break,
             }
         }
     })
+}
+
+/// Drop an incomplete UTF-8 sequence that a byte cap split at the end of
+/// `bytes`, so lossy decoding does not append a replacement character for a
+/// character the cap cut in half. Earlier invalid bytes are left alone.
+fn trim_split_utf8_tail(bytes: &[u8]) -> &[u8] {
+    let len = bytes.len();
+    for back in 1..=len.min(3) {
+        let start = len - back;
+        if bytes[start] & 0b1100_0000 == 0b1000_0000 {
+            continue;
+        }
+        if let Err(error) = std::str::from_utf8(&bytes[start..])
+            && error.valid_up_to() == 0
+            && error.error_len().is_none()
+        {
+            return &bytes[..start];
+        }
+        break;
+    }
+    bytes
+}
+
+async fn bounded_captured_string(output: &SharedOutput, truncated: bool) -> String {
+    let bytes = output.lock().await.clone();
+    let kept = if truncated {
+        trim_split_utf8_tail(&bytes)
+    } else {
+        &bytes
+    };
+    String::from_utf8_lossy(kept).into_owned()
 }
 
 async fn wait_for_post_exit_drains(
@@ -2780,6 +2882,8 @@ impl ResidentChild {
     ///
     /// This path does not apply a sandbox. [`Self::spawn_with_sandbox`] with
     /// `None` is the same launch.
+    ///
+    /// `cancel` covers startup only. See [`Self::spawn_with_sandbox`].
     pub(crate) async fn spawn(
         program: &str,
         args: &[String],
@@ -2801,6 +2905,15 @@ impl ResidentChild {
     /// policy or the command is invalid, this returns an error and does not
     /// start a process. The error names the failure and does not include
     /// argument text or environment values.
+    ///
+    /// `cancel` covers startup only. It is checked before the process is
+    /// created; if it has fired by then, this returns a cancelled error and no
+    /// process is started. After the process exists, the token is no longer
+    /// observed, so cancelling it later does not stop the child. End a
+    /// running child with
+    /// [`Self::shutdown`], [`Self::collect_output`], or
+    /// [`Self::collect_output_bounded`], or drop the value to kill its process
+    /// tree.
     pub async fn spawn_with_sandbox(
         program: &str,
         args: &[String],
@@ -2918,19 +3031,50 @@ impl ResidentChild {
     /// still running after `grace`, the process tree is killed and this
     /// returns an error. That error does not include argument text or
     /// environment values.
-    pub async fn collect_output(mut self, grace: Duration) -> Result<CommandOutput> {
+    pub async fn collect_output(self, grace: Duration) -> Result<CommandOutput> {
+        self.collect_with_cap(grace, OutputCap::both(UNBOUNDED_CAPTURE))
+            .await
+            .map(|bounded| bounded.output)
+    }
+
+    /// Like [`Self::collect_output`], but keep at most `cap` bytes of each
+    /// stream.
+    ///
+    /// Both pipes are drained to EOF; bytes past a stream's limit are read
+    /// and discarded, so the child is not blocked by a full pipe and retained
+    /// memory stays within the limits. Truncation is reported per stream on
+    /// [`BoundedCommandOutput`]; it is not an error. Exit, timeout, and error
+    /// behavior match [`Self::collect_output`], and no error includes argument
+    /// text, environment values, or captured output.
+    pub async fn collect_output_bounded(
+        self,
+        grace: Duration,
+        cap: OutputCap,
+    ) -> Result<BoundedCommandOutput> {
+        self.collect_with_cap(grace, cap).await
+    }
+
+    async fn collect_with_cap(
+        mut self,
+        grace: Duration,
+        cap: OutputCap,
+    ) -> Result<BoundedCommandOutput> {
         drop(self.child.stdin.take());
         let stdout_buf: SharedOutput = Arc::new(Mutex::new(Vec::new()));
         let stderr_buf: SharedOutput = Arc::new(Mutex::new(Vec::new()));
-        let drain_out = spawn_drain(
+        let stdout_truncated = Arc::new(AtomicBool::new(false));
+        let stderr_truncated = Arc::new(AtomicBool::new(false));
+        let drain_out = spawn_tracked_drain(
             self.child.stdout.take(),
             Arc::clone(&stdout_buf),
-            UNBOUNDED_CAPTURE,
+            cap.stdout_bytes,
+            Some(Arc::clone(&stdout_truncated)),
         );
-        let drain_err = spawn_drain(
+        let drain_err = spawn_tracked_drain(
             self.child.stderr.take(),
             Arc::clone(&stderr_buf),
-            UNBOUNDED_CAPTURE,
+            cap.stderr_bytes,
+            Some(Arc::clone(&stderr_truncated)),
         );
 
         let status = match tokio::time::timeout(grace, self.child.wait()).await {
@@ -2961,8 +3105,10 @@ impl ResidentChild {
             outcome.result.map(|_| ())
         };
         let _ = wait_for_post_exit_drains(drain_out, drain_err, &self.guard, false).await;
-        let stdout = captured_string(&stdout_buf).await;
-        let stderr = captured_string(&stderr_buf).await;
+        let stdout_truncated = stdout_truncated.load(Ordering::Relaxed);
+        let stderr_truncated = stderr_truncated.load(Ordering::Relaxed);
+        let stdout = bounded_captured_string(&stdout_buf, stdout_truncated).await;
+        let stderr = bounded_captured_string(&stderr_buf, stderr_truncated).await;
         if reaped.is_ok() {
             self.release_resident_tree().await;
         }
@@ -2973,10 +3119,14 @@ impl ResidentChild {
                 "resident child exceeded its time limit",
             ));
         };
-        Ok(CommandOutput {
-            exit_code: exit_code_of(status),
-            stdout,
-            stderr,
+        Ok(BoundedCommandOutput {
+            output: CommandOutput {
+                exit_code: exit_code_of(status),
+                stdout,
+                stderr,
+            },
+            stdout_truncated,
+            stderr_truncated,
         })
     }
 
@@ -4613,5 +4763,86 @@ mod process_group_guard_tests {
         assert!(job_is_empty(&job));
         job.close();
         assert!(!job_is_empty(&job));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod bounded_capture_tests {
+    use super::*;
+
+    async fn drain_bytes(input: &'static [u8], limit: usize) -> (Vec<u8>, bool) {
+        let output: SharedOutput = Arc::new(Mutex::new(Vec::new()));
+        let truncated = Arc::new(AtomicBool::new(false));
+        spawn_tracked_drain(
+            Some(input),
+            Arc::clone(&output),
+            limit,
+            Some(Arc::clone(&truncated)),
+        )
+        .await
+        .unwrap();
+        let kept = output.lock().await.clone();
+        (kept, truncated.load(Ordering::Relaxed))
+    }
+
+    #[tokio::test]
+    async fn tracked_drain_keeps_exact_prefix_and_flags_overflow() {
+        static INPUT: [u8; 20_000] = [b'a'; 20_000];
+        let (kept, truncated) = drain_bytes(&INPUT, 9_000).await;
+        assert_eq!(kept.len(), 9_000);
+        assert!(truncated);
+
+        let (kept, truncated) = drain_bytes(&INPUT, INPUT.len()).await;
+        assert_eq!(kept.len(), INPUT.len());
+        assert!(!truncated, "output equal to the cap is not truncated");
+
+        let (kept, truncated) = drain_bytes(&INPUT, INPUT.len() - 1).await;
+        assert_eq!(kept.len(), INPUT.len() - 1);
+        assert!(truncated);
+
+        let (kept, truncated) = drain_bytes(&INPUT, 0).await;
+        assert!(kept.is_empty());
+        assert!(truncated);
+
+        let (kept, truncated) = drain_bytes(b"", 0).await;
+        assert!(kept.is_empty());
+        assert!(!truncated, "an empty stream is never truncated");
+    }
+
+    #[tokio::test]
+    async fn untracked_drain_matches_tracked_retention() {
+        static INPUT: [u8; 10_000] = [b'z'; 10_000];
+        let output: SharedOutput = Arc::new(Mutex::new(Vec::new()));
+        spawn_drain(Some(&INPUT[..]), Arc::clone(&output), UNBOUNDED_CAPTURE)
+            .await
+            .unwrap();
+        assert_eq!(output.lock().await.as_slice(), &INPUT[..]);
+    }
+
+    #[test]
+    fn trim_split_utf8_tail_drops_only_a_cut_character() {
+        // "é" is two bytes, "中" three, "😀" four.
+        assert_eq!(trim_split_utf8_tail(b"abc"), b"abc");
+        assert_eq!(trim_split_utf8_tail(b""), b"");
+        assert_eq!(trim_split_utf8_tail("aé".as_bytes()), "aé".as_bytes());
+        assert_eq!(trim_split_utf8_tail(&"aé".as_bytes()[..2]), b"a");
+        assert_eq!(trim_split_utf8_tail(&"a中".as_bytes()[..2]), b"a");
+        assert_eq!(trim_split_utf8_tail(&"a中".as_bytes()[..3]), b"a");
+        assert_eq!(trim_split_utf8_tail("a中".as_bytes()), "a中".as_bytes());
+        for cut in 2..5 {
+            assert_eq!(trim_split_utf8_tail(&"a😀".as_bytes()[..cut]), b"a");
+        }
+        // Invalid bytes the child wrote are not removed.
+        assert_eq!(trim_split_utf8_tail(b"a\xff"), b"a\xff");
+        assert_eq!(trim_split_utf8_tail(b"a\x80\x80\x80"), b"a\x80\x80\x80");
+    }
+
+    #[tokio::test]
+    async fn bounded_string_trims_only_when_truncated() {
+        let cut: SharedOutput = Arc::new(Mutex::new("ok中".as_bytes()[..4].to_vec()));
+        assert_eq!(bounded_captured_string(&cut, true).await, "ok");
+        assert_eq!(bounded_captured_string(&cut, false).await, "ok\u{fffd}");
+        assert_eq!(captured_string(&cut).await, "ok\u{fffd}");
     }
 }
