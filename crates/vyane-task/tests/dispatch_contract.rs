@@ -503,30 +503,60 @@ fn stored_summary_is_bounded_even_if_written_directly() {
 
 // ----- concurrency ----------------------------------------------------------
 
+const DISPATCH_CHILD_MODE_ENV: &str = "VYANE_DISPATCH_CONTRACT_CHILD_MODE";
+const DISPATCH_CHILD_DB_ENV: &str = "VYANE_DISPATCH_CONTRACT_CHILD_DB";
+const DISPATCH_CHILD_HOLDER_ENV: &str = "VYANE_DISPATCH_CONTRACT_CHILD_HOLDER";
+
+fn run_contenders_from_paths<T, F>(
+    paths: Vec<std::path::PathBuf>,
+    action: F,
+) -> Vec<vyane_task::Result<T>>
+where
+    T: Send + 'static,
+    F: Fn(usize, &SqliteDispatchStore) -> vyane_task::Result<T> + Send + Sync + 'static,
+{
+    let barrier = Arc::new(Barrier::new(paths.len()));
+    let action = Arc::new(action);
+    let handles = paths
+        .into_iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let barrier = Arc::clone(&barrier);
+            let action = Arc::clone(&action);
+            thread::spawn(move || {
+                let opened = SqliteDispatchStore::open(path);
+                // Every contender must arrive at the barrier even if setup
+                // failed; unwrapping before `wait()` strands peer threads.
+                barrier.wait();
+                let store = opened?;
+                action(index, &store)
+            })
+        })
+        .collect::<Vec<_>>();
+    handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect()
+}
+
 #[test]
 fn concurrent_claims_from_separate_connections_have_one_winner() {
     const CONTENDERS: usize = 12;
     let (directory, _store) = store();
     let path = directory.path().join("dispatch.sqlite3");
     for round in 0..5_i64 {
-        let barrier = Arc::new(Barrier::new(CONTENDERS));
         let work_id = format!("job-{round}");
-        let handles = (0..CONTENDERS)
-            .map(|index| {
-                let barrier = Arc::clone(&barrier);
-                let path = path.clone();
-                let work_id = work_id.clone();
-                thread::spawn(move || {
-                    let store = SqliteDispatchStore::open(path).unwrap();
-                    barrier.wait();
-                    store.claim(OWNER, &work_id, &format!("worker-{index}"), TTL, at(round))
-                })
-            })
-            .collect::<Vec<_>>();
-        let results = handles
-            .into_iter()
-            .map(|handle| handle.join().unwrap())
-            .collect::<Vec<_>>();
+        let paths = vec![path.clone(); CONTENDERS];
+        let claim_work_id = work_id.clone();
+        let results = run_contenders_from_paths(paths, move |index, store| {
+            store.claim(
+                OWNER,
+                &claim_work_id,
+                &format!("worker-{index}"),
+                TTL,
+                at(round),
+            )
+        });
         let winners = results.iter().filter(|result| result.is_ok()).count();
         assert_eq!(winners, 1, "round {round}: {results:?}");
         for result in &results {
@@ -554,25 +584,12 @@ fn concurrent_reclaim_of_an_expired_lease_has_one_winner() {
     let (directory, store) = store();
     store.claim(OWNER, "job", "stale", TTL, at(0)).unwrap();
     let path = directory.path().join("dispatch.sqlite3");
-    let barrier = Arc::new(Barrier::new(CONTENDERS));
-    let handles = (0..CONTENDERS)
-        .map(|index| {
-            let barrier = Arc::clone(&barrier);
-            let path = path.clone();
-            thread::spawn(move || {
-                let store = SqliteDispatchStore::open(path).unwrap();
-                barrier.wait();
-                if index % 2 == 0 {
-                    store.expire_stale_leases(OWNER, at(31)).unwrap();
-                }
-                store.claim(OWNER, "job", &format!("worker-{index}"), TTL, at(31))
-            })
-        })
-        .collect::<Vec<_>>();
-    let results = handles
-        .into_iter()
-        .map(|handle| handle.join().unwrap())
-        .collect::<Vec<_>>();
+    let results = run_contenders_from_paths(vec![path; CONTENDERS], |index, store| {
+        if index % 2 == 0 {
+            store.expire_stale_leases(OWNER, at(31))?;
+        }
+        store.claim(OWNER, "job", &format!("worker-{index}"), TTL, at(31))
+    });
     let winners = results
         .iter()
         .filter_map(|result| result.as_ref().ok())
@@ -597,23 +614,10 @@ fn concurrent_triggers_of_one_due_schedule_have_one_winner() {
         .create_schedule(OWNER, ScheduleSpec::new("tick", 60, at(0)), at(0))
         .unwrap();
     let path = directory.path().join("dispatch.sqlite3");
-    let barrier = Arc::new(Barrier::new(CONTENDERS));
-    let handles = (0..CONTENDERS)
-        .map(|_| {
-            let barrier = Arc::clone(&barrier);
-            let path = path.clone();
-            let revision = created.revision;
-            thread::spawn(move || {
-                let store = SqliteDispatchStore::open(path).unwrap();
-                barrier.wait();
-                store.mark_triggered(OWNER, "tick", revision, at(5))
-            })
-        })
-        .collect::<Vec<_>>();
-    let results = handles
-        .into_iter()
-        .map(|handle| handle.join().unwrap())
-        .collect::<Vec<_>>();
+    let revision = created.revision;
+    let results = run_contenders_from_paths(vec![path; CONTENDERS], move |_, store| {
+        store.mark_triggered(OWNER, "tick", revision, at(5))
+    });
     assert_eq!(
         results.iter().filter(|result| result.is_ok()).count(),
         1,
@@ -630,6 +634,99 @@ fn concurrent_triggers_of_one_due_schedule_have_one_winner() {
     let stored = store.get_schedule(OWNER, "tick").unwrap().unwrap();
     assert_eq!(stored.trigger_count, 1);
     assert_eq!(stored.in_flight, 1);
+}
+
+#[test]
+fn contender_open_failure_releases_barrier_and_propagates_error_without_hanging() {
+    const CONTENDERS: usize = 8;
+    let (directory, _store) = store();
+    let valid_path = directory.path().join("dispatch.sqlite3");
+    let invalid_dir_as_db = directory.path().join("not-a-regular-file.sqlite3");
+    std::fs::create_dir(&invalid_dir_as_db).unwrap();
+
+    let mut paths = vec![valid_path.clone(); CONTENDERS];
+    paths[3] = invalid_dir_as_db;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let runner = thread::spawn(move || {
+        let results = run_contenders_from_paths(paths, |index, store| {
+            store.claim(OWNER, "barrier-job", &format!("worker-{index}"), TTL, at(0))
+        });
+        tx.send(results).unwrap();
+    });
+
+    let results = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("contender open failure must not strand peer threads at the barrier");
+    runner.join().unwrap();
+
+    assert!(matches!(results[3], Err(TaskStoreError::InvalidInput(_))));
+    let winners = results.iter().filter(|result| result.is_ok()).count();
+    assert_eq!(winners, 1, "{results:?}");
+    let mismatches = results
+        .iter()
+        .filter(|result| matches!(result, Err(TaskStoreError::LeaseOwnerMismatch { .. })))
+        .count();
+    assert_eq!(mismatches, CONTENDERS - 2, "{results:?}");
+}
+
+#[test]
+fn two_child_processes_claiming_the_same_lease_have_one_winner() {
+    let (directory, store) = store();
+    let path = directory.path().join("dispatch.sqlite3");
+
+    let mut first = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "dispatch_contract_child_process", "--nocapture"])
+        .env(DISPATCH_CHILD_MODE_ENV, "claim")
+        .env(DISPATCH_CHILD_DB_ENV, &path)
+        .env(DISPATCH_CHILD_HOLDER_ENV, "child-a")
+        .spawn()
+        .unwrap();
+    let mut second = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "dispatch_contract_child_process", "--nocapture"])
+        .env(DISPATCH_CHILD_MODE_ENV, "claim")
+        .env(DISPATCH_CHILD_DB_ENV, &path)
+        .env(DISPATCH_CHILD_HOLDER_ENV, "child-b")
+        .spawn()
+        .unwrap();
+
+    let first_code = first.wait().unwrap().code();
+    let second_code = second.wait().unwrap().code();
+    let mut codes = [first_code, second_code];
+    codes.sort();
+    assert_eq!(
+        codes,
+        [Some(0), Some(42)],
+        "expected one cross-process lease winner (0) and one LeaseOwnerMismatch loser (42)"
+    );
+
+    let stored = store
+        .get_lease(OWNER, "cross-process-job")
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.lease_epoch, 1);
+    assert!(matches!(
+        stored.holder.as_deref(),
+        Some("child-a" | "child-b")
+    ));
+}
+
+#[test]
+fn dispatch_contract_child_process() {
+    let Some(mode) = std::env::var_os(DISPATCH_CHILD_MODE_ENV) else {
+        return;
+    };
+    assert_eq!(mode.to_str(), Some("claim"));
+    let path = std::path::PathBuf::from(
+        std::env::var_os(DISPATCH_CHILD_DB_ENV).expect("dispatch child database path"),
+    );
+    let holder = std::env::var(DISPATCH_CHILD_HOLDER_ENV).expect("dispatch child holder");
+    let store = SqliteDispatchStore::open(path).unwrap();
+    match store.claim(OWNER, "cross-process-job", &holder, TTL, at(0)) {
+        Ok(_) => {}
+        Err(TaskStoreError::LeaseOwnerMismatch { .. }) => std::process::exit(42),
+        Err(error) => panic!("unexpected cross-process dispatch claim error: {error:?}"),
+    }
 }
 
 #[test]
