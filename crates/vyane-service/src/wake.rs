@@ -13,6 +13,8 @@
 //! * [`FileDeadLetterStore`] persists sanitized [`DeadLetterRecord`] entries
 //!   for exhausted or terminal delivery failures and supports crash-safe
 //!   replay that removes a record on disk only after delivery succeeds.
+//!   [`DurableWakeService::dead_letter_summary`] counts those retained records
+//!   without envelopes, error text, or snapshot paths.
 //!
 //! Opening a service fails closed on corrupt, oversized, wrong-schema,
 //! symlinked, or non-private snapshot files; existing security or dedup state
@@ -29,11 +31,11 @@ use chrono::{DateTime, Utc};
 use thiserror::Error;
 use tokio::time::Instant;
 use vyane_broker::{
-    DEFAULT_DEAD_LETTER_CAPACITY, DeadLetterRecord, FailureClass, FileDeadLetterStore,
-    FileWakePolicyStore, NewDeadLetter, RetryPolicy, RetryingWakeSink, TokioWakeSleeper,
-    WakeDecision, WakeDenyReason, WakeDispatch, WakePolicy, WakePolicyConfig, WakePolicyError,
-    WakePolicyState, WakeRequest, WakeRetryOutcome, WakeSink, WakeSinkError, WakeSinkReceipt,
-    WakeSleeper, WakeStoreError, WakeStoreMetrics,
+    DEFAULT_DEAD_LETTER_CAPACITY, DeadLetterRecord, DeadLetterSummary, FailureClass,
+    FileDeadLetterStore, FileWakePolicyStore, NewDeadLetter, RetryPolicy, RetryingWakeSink,
+    TokioWakeSleeper, WakeDecision, WakeDenyReason, WakeDispatch, WakePolicy, WakePolicyConfig,
+    WakePolicyError, WakePolicyState, WakeRequest, WakeRetryOutcome, WakeSink, WakeSinkError,
+    WakeSinkReceipt, WakeSleeper, WakeStoreError, WakeStoreMetrics,
 };
 
 /// Default per-dispatch delivery deadline budget handed to [`WakeDispatch`].
@@ -305,6 +307,11 @@ impl WakeReplayOutcome {
 /// Counters start at zero when the service is opened and are not persisted.
 /// The type holds only counters and coarse outcome tags, so it is safe to
 /// log or export as telemetry.
+///
+/// Marked `non_exhaustive`, matching [`WakeStoreMetrics`]. Crates outside
+/// `vyane-service` can read the public fields and build the zero value with
+/// [`Default`]. They cannot construct a value with a struct literal, so adding
+/// a field later does not break them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DurableWakeMetrics {
@@ -423,6 +430,17 @@ impl DurableWakeService {
     #[must_use]
     pub fn dead_letter_evicted_count(&self) -> u64 {
         self.dead_letter_store.queue().evicted_count()
+    }
+
+    /// Path-free, secret-free summary of the dead-letter records still retained.
+    ///
+    /// Delegates to [`FileDeadLetterStore::summary`]. Counts and timestamp
+    /// bounds describe only retained records. Evicted records, snapshot paths,
+    /// envelopes, and error text are not included. Calling it does not read or
+    /// write a snapshot and does not change [`Self::store_metrics`].
+    #[must_use]
+    pub fn dead_letter_summary(&self) -> DeadLetterSummary {
+        self.dead_letter_store.summary()
     }
 
     /// Number of idempotency keys currently remembered by the policy.

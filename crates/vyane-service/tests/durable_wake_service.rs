@@ -10,10 +10,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
 use vyane_service::{
-    DurableWakeConfig, DurableWakeError, DurableWakeMetrics, DurableWakeService, FailureClass,
-    RetryPolicy, WAKE_MESSAGE_KIND, WakeAllowlist, WakeCategory, WakeDenyReason, WakeDispatch,
-    WakeEnvelope, WakePolicyConfig, WakeReplayOutcome, WakeRequest, WakeServiceOutcome, WakeSink,
-    WakeSinkError, WakeSinkReceipt, WakeSleeper, WakeStoreError, WakeStoreMetrics,
+    DeadLetterSummary, DurableWakeConfig, DurableWakeError, DurableWakeMetrics, DurableWakeService,
+    FailureClass, RetryPolicy, WAKE_MESSAGE_KIND, WakeAllowlist, WakeCategory, WakeDenyReason,
+    WakeDispatch, WakeEnvelope, WakePolicyConfig, WakeReplayOutcome, WakeRequest,
+    WakeServiceOutcome, WakeSink, WakeSinkError, WakeSinkReceipt, WakeSleeper, WakeStoreError,
+    WakeStoreMetrics,
 };
 
 fn at(seconds: i64) -> DateTime<Utc> {
@@ -766,5 +767,281 @@ async fn store_metrics_track_commits_per_store_without_leaking_paths() {
         at(7),
     )
     .unwrap();
+    assert_eq!(reopened.store_metrics(), DurableWakeMetrics::default());
+}
+
+const SUMMARY_SENDER: &str = "sender-sk-livesecretvalue123";
+const SUMMARY_SECRET: &str = "sk-livesecretvalue123";
+const SUMMARY_PAYLOAD: &str = "payload-canary-raw-body-text";
+
+fn summary_envelope(event_id: &str, key: &str) -> vyane_service::ValidatedWakeEnvelope {
+    WakeEnvelope {
+        idempotency_key: key.to_string(),
+        message_kind: WAKE_MESSAGE_KIND.to_string(),
+        event_id: event_id.to_string(),
+        event_type: "goal_completed".to_string(),
+        source_label: "worker".to_string(),
+        occurred_at: "2026-01-02T03:04:05Z".to_string(),
+        category: "milestone".to_string(),
+        summary: SUMMARY_PAYLOAD.to_string(),
+    }
+    .validate()
+    .unwrap()
+}
+
+fn assert_summary_matches_retained(service: &DurableWakeService) {
+    let records = service.dead_letters();
+    let summary = service.dead_letter_summary();
+    assert_eq!(summary.total, service.dead_letter_len());
+    assert_eq!(summary.total, records.len());
+    let count = |class: FailureClass| {
+        records
+            .iter()
+            .filter(|record| record.failure_class == class)
+            .count()
+    };
+    assert_eq!(summary.transient, count(FailureClass::Transient));
+    assert_eq!(summary.permanent, count(FailureClass::Permanent));
+    assert_eq!(summary.uncertain, count(FailureClass::Uncertain));
+    assert_eq!(summary.count(FailureClass::Transient), summary.transient);
+    assert_eq!(summary.count(FailureClass::Permanent), summary.permanent);
+    assert_eq!(summary.count(FailureClass::Uncertain), summary.uncertain);
+    assert_eq!(
+        summary
+            .transient
+            .saturating_add(summary.permanent)
+            .saturating_add(summary.uncertain),
+        summary.total
+    );
+    assert_eq!(
+        summary.oldest_failed_at,
+        records.iter().map(|record| record.dead_lettered_at).min()
+    );
+    assert_eq!(
+        summary.newest_failed_at,
+        records.iter().map(|record| record.dead_lettered_at).max()
+    );
+}
+
+async fn dispatch_dead_letter(
+    service: &mut DurableWakeService,
+    event_id: &str,
+    key: &str,
+    now: DateTime<Utc>,
+    error: WakeSinkError,
+) -> FailureClass {
+    let envelope = summary_envelope(event_id, key);
+    let request = WakeRequest {
+        sender: SUMMARY_SENDER,
+        target: "owner",
+        envelope: &envelope,
+    };
+    let outcome = service
+        .dispatch(
+            &request,
+            now,
+            MockSink::new(vec![Err(error)]) as Arc<dyn WakeSink>,
+        )
+        .await
+        .unwrap();
+    match outcome {
+        WakeServiceOutcome::DeadLettered { record, .. } => record.failure_class,
+        other => panic!("expected dead letter, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn dead_letter_summary_matches_retained_queue_and_omits_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("dlq-summary-private-canary");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let policy_path = state_dir.join("policy-snapshot.json");
+    let dlq_path = state_dir.join("dead-letter-snapshot.json");
+    let make_config = || {
+        let allowlist = WakeAllowlist::new()
+            .allow(SUMMARY_SENDER, "owner", WakeCategory::Milestone)
+            .unwrap();
+        let mut policy = WakePolicyConfig::new(allowlist);
+        policy.dedup_window = Duration::from_secs(3600);
+        policy.storm_window = Duration::from_secs(300);
+        policy.storm_max_events = 8;
+        DurableWakeConfig::new(policy_path.clone(), dlq_path.clone(), policy)
+            .with_retry_policy(RetryPolicy::new(1, 50, 200).unwrap())
+            .with_dead_letter_capacity(8)
+    };
+
+    let mut service = DurableWakeService::open(make_config(), at(0))
+        .unwrap()
+        .with_sleeper(Arc::new(NoopSleeper));
+
+    let empty = service.dead_letter_summary();
+    assert_eq!(empty, DeadLetterSummary::default());
+    assert_eq!(empty.total, 0);
+    assert_eq!(empty.oldest_failed_at, None);
+    assert_eq!(empty.newest_failed_at, None);
+    assert_summary_matches_retained(&service);
+    assert_eq!(service.store_metrics(), DurableWakeMetrics::default());
+    let empty_debug = format!("{empty:?}");
+    assert!(empty_debug.contains("total: 0"), "{empty_debug}");
+    assert!(
+        !empty_debug.contains("dlq-summary-private-canary"),
+        "{empty_debug}"
+    );
+
+    let transient_at = at(20);
+    let permanent_at = at(10);
+    let uncertain_at = at(40);
+    assert_eq!(
+        dispatch_dead_letter(
+            &mut service,
+            "evt-transient-canary",
+            "key-transient-sk-livesecretvalue123",
+            transient_at,
+            WakeSinkError::Retryable {
+                code: "wake_sink_timeout",
+                retry_after: None,
+            },
+        )
+        .await,
+        FailureClass::Transient
+    );
+    assert_eq!(
+        dispatch_dead_letter(
+            &mut service,
+            "evt-permanent-canary",
+            "key-permanent-sk-livesecretvalue123",
+            permanent_at,
+            WakeSinkError::Rejected {
+                code: "wake_sink_rejected",
+            },
+        )
+        .await,
+        FailureClass::Permanent
+    );
+    assert_eq!(
+        dispatch_dead_letter(
+            &mut service,
+            "evt-uncertain-canary",
+            "key-uncertain-sk-livesecretvalue123",
+            uncertain_at,
+            WakeSinkError::Uncertain {
+                code: "wake_sink_uncertain",
+            },
+        )
+        .await,
+        FailureClass::Uncertain
+    );
+
+    let queued = service.dead_letters();
+    assert!(
+        queued.iter().all(|record| {
+            record.sender.contains(SUMMARY_SECRET)
+                && record.envelope.summary.contains(SUMMARY_PAYLOAD)
+                && record.transport_idempotency_key.contains(SUMMARY_SECRET)
+        }),
+        "fixture records must actually hold the canaries"
+    );
+    let after_enqueue = service.dead_letter_summary();
+    assert_summary_matches_retained(&service);
+    assert_eq!(after_enqueue.total, 3);
+    assert_eq!(after_enqueue.transient, 1);
+    assert_eq!(after_enqueue.permanent, 1);
+    assert_eq!(after_enqueue.uncertain, 1);
+    assert_eq!(after_enqueue.oldest_failed_at, Some(permanent_at));
+    assert_eq!(after_enqueue.newest_failed_at, Some(uncertain_at));
+    let after_enqueue_metrics = service.store_metrics();
+    assert_eq!(after_enqueue_metrics.policy.commits_total, 3);
+    assert_eq!(after_enqueue_metrics.dead_letter.commits_total, 3);
+    assert!(
+        after_enqueue_metrics
+            .dead_letter
+            .last_commit_outcome
+            .is_some()
+    );
+    assert_eq!(service.dead_letter_evicted_count(), 0);
+
+    let failed = service
+        .replay_dead_letter(
+            "evt-transient-canary",
+            at(60),
+            MockSink::new(vec![Err(WakeSinkError::Rejected {
+                code: "wake_sink_rejected",
+            })]) as Arc<dyn WakeSink>,
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed.as_str(), "failed");
+    assert_eq!(service.dead_letter_summary(), after_enqueue);
+    assert_eq!(service.store_metrics(), after_enqueue_metrics);
+    assert_summary_matches_retained(&service);
+
+    let replayed = service
+        .replay_dead_letter(
+            "evt-permanent-canary",
+            at(70),
+            MockSink::new(vec![Ok(())]) as Arc<dyn WakeSink>,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        replayed,
+        WakeReplayOutcome::Delivered { attempts: 1, .. }
+    ));
+    let after_replay = service.dead_letter_summary();
+    assert_summary_matches_retained(&service);
+    assert_eq!(after_replay.total, 2);
+    assert_eq!(after_replay.transient, 1);
+    assert_eq!(after_replay.permanent, 0);
+    assert_eq!(after_replay.uncertain, 1);
+    assert_eq!(after_replay.oldest_failed_at, Some(transient_at));
+    assert_eq!(after_replay.newest_failed_at, Some(uncertain_at));
+    let after_replay_metrics = service.store_metrics();
+    assert_eq!(after_replay_metrics.policy, after_enqueue_metrics.policy);
+    // Three enqueue saves plus one removal save. The removed record is absent
+    // from the summary, so commits are retained records plus that record's
+    // enqueue save and its removal save.
+    assert_eq!(after_replay_metrics.dead_letter.commits_total, 4);
+    assert_eq!(
+        after_replay_metrics.dead_letter.commits_total,
+        u64::try_from(after_replay.total).unwrap() + 2
+    );
+    let before_reread = service.store_metrics();
+    assert_eq!(service.dead_letter_summary(), after_replay);
+    assert_eq!(service.store_metrics(), before_reread);
+
+    let rendered = format!("{after_replay:?} {after_replay_metrics:?} {:?}", service);
+    for forbidden in [
+        state_dir.to_string_lossy().as_ref(),
+        dir.path().to_string_lossy().as_ref(),
+        "dlq-summary-private-canary",
+        "policy-snapshot",
+        "dead-letter-snapshot",
+        SUMMARY_SECRET,
+        SUMMARY_PAYLOAD,
+        SUMMARY_SENDER,
+        "evt-transient-canary",
+        "evt-permanent-canary",
+        "evt-uncertain-canary",
+        "key-transient",
+        "key-permanent",
+        "key-uncertain",
+        "wake_sink_rejected",
+        "wake_sink_timeout",
+        "wake_sink_uncertain",
+    ] {
+        assert!(
+            !rendered.contains(forbidden),
+            "{forbidden} leaked into {rendered}"
+        );
+    }
+    assert!(rendered.contains("total: 2"), "{rendered}");
+    assert!(rendered.contains("transient: 1"), "{rendered}");
+    assert!(rendered.contains("commits_total"), "{rendered}");
+
+    drop(service);
+    let reopened = DurableWakeService::open(make_config(), at(80)).unwrap();
+    assert_summary_matches_retained(&reopened);
+    assert_eq!(reopened.dead_letter_len(), 2);
+    assert_eq!(reopened.dead_letter_summary().permanent, 0);
     assert_eq!(reopened.store_metrics(), DurableWakeMetrics::default());
 }
