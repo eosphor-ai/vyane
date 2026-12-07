@@ -1,11 +1,10 @@
 # AGENTS.md
 
-This is the public crate `zleo-ai/vyane-rs`. **Do not write private context
+This is the public repository `eosphor-ai/vyane`. **Do not write private context
 into any file in this repository:** host paths, device names, credentials,
 account pools, internal board IDs, personal data, or employer details.
-Private AIOS rules live in the private repos (`zleo-ai/vyane`,
-`zleo-ai/Eosphor`); this crate is a public Rust kernel, not a mirror of
-that private OS.
+Private operational rules live outside this repository; this workspace is a
+public Rust kernel, not a mirror of any private setup.
 
 ## What this repo is
 

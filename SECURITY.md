@@ -8,7 +8,7 @@ sensitive logs in a public issue or pull request.
 As checked on 2026-10-15, GitHub private vulnerability reporting is **not enabled**
 for this repository, and no dedicated security email is documented. Until a
 private channel is confirmed, open a minimal
-[issue](https://github.com/zleo-ai/vyane-rs/issues/new) titled
+[issue](https://github.com/eosphor-ai/vyane/issues/new) titled
 “Request a private security reporting channel”, with no vulnerability details.
 Wait for a maintainer to establish a private channel before sharing the report.
 If GitHub later offers “Report a vulnerability” under the repository Security

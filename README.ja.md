@@ -34,8 +34,8 @@ failover: fixture: review-model; recorded attempts=2
 **1. ソースからインストール。** stable Rust/Cargo（Rust 1.88 以上）と C/C++ ビルドツールが必要です。CI は Linux、macOS、Windows のビルドとテストを検証します。Windows では [MSVC の設定と機能境界](docs/WINDOWS.md)を確認してください。Windows での全機能同等は表明していません。
 
 ```sh
-git clone https://github.com/zleo-ai/vyane-rs.git
-cd vyane-rs
+git clone https://github.com/eosphor-ai/vyane.git
+cd vyane
 cargo install --locked --path crates/vyane-cli --root ./target/install
 VYANE="$PWD/target/install/bin/vyane"
 "$VYANE" --version
@@ -97,7 +97,7 @@ VYANE="$PWD/target/install/bin/vyane"
 
 ## 貢献と問い合わせ
 
-例を試す、再現可能な不具合を報告する、翻訳を改善する、既知の機能不足を補う、といった貢献を歓迎します。[Issues](https://github.com/zleo-ai/vyane-rs/issues) と[進行中の PR](https://github.com/zleo-ai/vyane-rs/pulls)を確認し、[CONTRIBUTING.md](CONTRIBUTING.md) と [AGENTS.md](AGENTS.md) を読んでください。ソースのリビジョンと機密情報を除いた出力を添え、キー、非公開プロンプト、個人のパスは含めないでください。脆弱性は [SECURITY.md](SECURITY.md) に従って報告してください。
+例を試す、再現可能な不具合を報告する、翻訳を改善する、既知の機能不足を補う、といった貢献を歓迎します。[Issues](https://github.com/eosphor-ai/vyane/issues) と[進行中の PR](https://github.com/eosphor-ai/vyane/pulls)を確認し、[CONTRIBUTING.md](CONTRIBUTING.md) と [AGENTS.md](AGENTS.md) を読んでください。ソースのリビジョンと機密情報を除いた出力を添え、キー、非公開プロンプト、個人のパスは含めないでください。脆弱性は [SECURITY.md](SECURITY.md) に従って報告してください。
 
 ## ライセンス
 

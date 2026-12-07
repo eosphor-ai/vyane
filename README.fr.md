@@ -34,8 +34,8 @@ failover: fixture: review-model; recorded attempts=2
 **1. Installez depuis les sources.** Rust/Cargo stable (Rust 1.88 minimum) et des outils de compilation C/C++ sont nécessaires. La CI vérifie les compilations et les tests sous Linux, macOS et Windows. Sous Windows, suivez la [configuration MSVC et les limites fonctionnelles](docs/WINDOWS.md) ; la parité complète sous Windows n’est pas revendiquée.
 
 ```sh
-git clone https://github.com/zleo-ai/vyane-rs.git
-cd vyane-rs
+git clone https://github.com/eosphor-ai/vyane.git
+cd vyane
 cargo install --locked --path crates/vyane-cli --root ./target/install
 VYANE="$PWD/target/install/bin/vyane"
 "$VYANE" --version
@@ -97,7 +97,7 @@ Ce dépôt est l’implémentation publique en Rust de capacités du système pr
 
 ## Contribuer et demander de l’aide
 
-Essayez un exemple, signalez un problème reproductible, améliorez une traduction ou comblez une lacune documentée. Consultez les [Issues](https://github.com/zleo-ai/vyane-rs/issues) et les [PR ouvertes](https://github.com/zleo-ai/vyane-rs/pulls), puis lisez [CONTRIBUTING.md](CONTRIBUTING.md) et [AGENTS.md](AGENTS.md). Indiquez la révision du code et une sortie expurgée ; omettez les clés, prompts privés et chemins personnels. Signalez les vulnérabilités selon [SECURITY.md](SECURITY.md).
+Essayez un exemple, signalez un problème reproductible, améliorez une traduction ou comblez une lacune documentée. Consultez les [Issues](https://github.com/eosphor-ai/vyane/issues) et les [PR ouvertes](https://github.com/eosphor-ai/vyane/pulls), puis lisez [CONTRIBUTING.md](CONTRIBUTING.md) et [AGENTS.md](AGENTS.md). Indiquez la révision du code et une sortie expurgée ; omettez les clés, prompts privés et chemins personnels. Signalez les vulnérabilités selon [SECURITY.md](SECURITY.md).
 
 ## Licence
 

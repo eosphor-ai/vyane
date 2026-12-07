@@ -34,8 +34,8 @@ failover: fixture: review-model; recorded attempts=2
 **1. 소스에서 설치합니다.** stable Rust/Cargo(최소 Rust 1.88)와 C/C++ 빌드 도구가 필요합니다. CI는 Linux, macOS, Windows 빌드와 테스트를 검증합니다. Windows에서는 [MSVC 설정 및 기능 경계](docs/WINDOWS.md)를 따르세요. Windows의 전체 기능 동등성은 보장하지 않습니다.
 
 ```sh
-git clone https://github.com/zleo-ai/vyane-rs.git
-cd vyane-rs
+git clone https://github.com/eosphor-ai/vyane.git
+cd vyane
 cargo install --locked --path crates/vyane-cli --root ./target/install
 VYANE="$PWD/target/install/bin/vyane"
 "$VYANE" --version
@@ -97,7 +97,7 @@ VYANE="$PWD/target/install/bin/vyane"
 
 ## 기여와 도움 요청
 
-예제를 실행하거나, 재현 가능한 문제를 보고하거나, 번역을 개선하거나, 문서에 기록된 기능 부족을 해결할 수 있습니다. [Issues](https://github.com/zleo-ai/vyane-rs/issues)와 [열린 PR](https://github.com/zleo-ai/vyane-rs/pulls)을 확인하고 [CONTRIBUTING.md](CONTRIBUTING.md)와 [AGENTS.md](AGENTS.md)를 읽어 주세요. 소스 리비전과 민감 정보를 제거한 출력을 포함하되 키, 비공개 프롬프트, 개인 경로는 제외하세요. 취약점은 [SECURITY.md](SECURITY.md)에 따라 보고해 주세요.
+예제를 실행하거나, 재현 가능한 문제를 보고하거나, 번역을 개선하거나, 문서에 기록된 기능 부족을 해결할 수 있습니다. [Issues](https://github.com/eosphor-ai/vyane/issues)와 [열린 PR](https://github.com/eosphor-ai/vyane/pulls)을 확인하고 [CONTRIBUTING.md](CONTRIBUTING.md)와 [AGENTS.md](AGENTS.md)를 읽어 주세요. 소스 리비전과 민감 정보를 제거한 출력을 포함하되 키, 비공개 프롬프트, 개인 경로는 제외하세요. 취약점은 [SECURITY.md](SECURITY.md)에 따라 보고해 주세요.
 
 ## 라이선스
 

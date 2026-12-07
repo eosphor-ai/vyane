@@ -11,7 +11,7 @@
 set -euo pipefail
 
 readonly CRATES_IO_API="https://crates.io/api/v1"
-readonly CRATES_IO_USER_AGENT="vyane-rs-release-workflow (github.com/zleo-ai/vyane-rs)"
+readonly CRATES_IO_USER_AGENT="vyane-release-workflow (github.com/eosphor-ai/vyane)"
 
 # This is both the publication order and the complete expected workspace set.
 # verify_workspace rejects missing, extra, duplicate, or dependency-misordered

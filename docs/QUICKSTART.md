@@ -6,8 +6,8 @@ Start with the [short quickstart](../README.md#quickstart). This page retains th
 Install stable Rust with Cargo and a platform C/C++ build toolchain. The declared minimum Rust version is 1.88. The repository selects stable with rustfmt and Clippy. Run from the repository root:
 
 ```sh
-git clone https://github.com/zleo-ai/vyane-rs.git
-cd vyane-rs
+git clone https://github.com/eosphor-ai/vyane.git
+cd vyane
 cargo install --locked --path crates/vyane-cli --root ./target/install
 VYANE="$PWD/target/install/bin/vyane"
 "$VYANE" --version

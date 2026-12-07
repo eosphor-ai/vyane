@@ -158,8 +158,7 @@ Test placement:
 ## Independent review (three tiers)
 
 Review depth follows the surfaces a change actually touches, not the
-repository. The tiers align with Eosphor review-tiering as it applies to
-`vyane-rs`. A PR that mixes tiers is reviewed at the **highest** tier it
+repository. A PR that mixes tiers is reviewed at the **highest** tier it
 touches.
 
 - **Light**: docs, samples, prototypes, comments/wording-only changes → CI

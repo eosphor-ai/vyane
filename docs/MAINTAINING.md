@@ -6,7 +6,7 @@ Keep the README source installation and credential-free first run reproducible.
 Show an expected result and distinguish configuration readiness from a real model
 response. Reports should include a source revision, OS/toolchain, exact command,
 expected behavior and sanitized output. Use existing
-[Issues](https://github.com/zleo-ai/vyane-rs/issues) for help and bug tracking;
+[Issues](https://github.com/eosphor-ai/vyane/issues) for help and bug tracking;
 GitHub Discussions was not enabled when checked on 2026-10-15.
 
 Before promoting a new workflow, verify a small real read-only run with explicit

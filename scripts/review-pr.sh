@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local independent PR review for zleo-ai/vyane-rs.
+# Local independent PR review for eosphor-ai/vyane.
 #
 # Purpose: run one independent review round on a developer machine that
 # already has model credentials, and post the result as a GitHub review
@@ -29,7 +29,7 @@ unset CLICOLOR_FORCE FORCE_COLOR GH_FORCE_TTY || true
 
 readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
-readonly REPO="zleo-ai/vyane-rs"
+readonly REPO="eosphor-ai/vyane"
 readonly VYANE_PROJECT="${VYANE_PROJECT:-}"
 readonly MAX_DIFF_BYTES=$((400 * 1024))
 readonly GITHUB_BODY_LIMIT=60000
@@ -133,7 +133,7 @@ command -v python3 >/dev/null 2>&1 || die "python3 not found"
 
 # --- workspace --------------------------------------------------------------
 
-WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/vyane-rs-review-pr.XXXXXX")"
+WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/vyane-review-pr.XXXXXX")"
 cleanup() {
   rm -rf "$WORKDIR"
 }
@@ -403,7 +403,7 @@ run_standard() {
   local agents_md="${REPO_ROOT}/AGENTS.md"
   {
     cat <<EOF
-你是 zleo-ai/vyane-rs 的独立代码审查者。只审查下面内嵌的 PR diff。
+你是 eosphor-ai/vyane 的独立代码审查者。只审查下面内嵌的 PR diff。
 不要修改任何文件。不要调用工具；diff、CONTRIBUTING.md 与 AGENTS.md 已全部内嵌，直接写审查结果。
 
 输出格式（必须遵守）：

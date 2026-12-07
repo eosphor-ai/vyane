@@ -34,8 +34,8 @@ failover: fixture: review-model; recorded attempts=2
 **1. 从源码安装。** 需要 stable Rust/Cargo（最低 Rust 1.88）和 C/C++ 构建工具链。CI 覆盖 Linux、macOS 和 Windows 的构建与测试；在 Windows 上请先查看 [MSVC 环境配置与功能边界](docs/WINDOWS.md)，目前不声明完整的 Windows 全功能等价支持。
 
 ```sh
-git clone https://github.com/zleo-ai/vyane-rs.git
-cd vyane-rs
+git clone https://github.com/eosphor-ai/vyane.git
+cd vyane
 cargo install --locked --path crates/vyane-cli --root ./target/install
 VYANE="$PWD/target/install/bin/vyane"
 "$VYANE" --version
@@ -97,7 +97,7 @@ VYANE="$PWD/target/install/bin/vyane"
 
 ## 贡献与求助
 
-可以先试一个示例、报告可复现的问题、改进翻译，或补齐已记录的能力缺口。先查看 [Issues](https://github.com/zleo-ai/vyane-rs/issues) 和[进行中的 PR](https://github.com/zleo-ai/vyane-rs/pulls)，再阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 和 [AGENTS.md](AGENTS.md)。报告中请注明源码版本并提供脱敏输出，不要附上密钥、私密提示词或个人路径。安全漏洞请按 [SECURITY.md](SECURITY.md) 披露。
+可以先试一个示例、报告可复现的问题、改进翻译，或补齐已记录的能力缺口。先查看 [Issues](https://github.com/eosphor-ai/vyane/issues) 和[进行中的 PR](https://github.com/eosphor-ai/vyane/pulls)，再阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 和 [AGENTS.md](AGENTS.md)。报告中请注明源码版本并提供脱敏输出，不要附上密钥、私密提示词或个人路径。安全漏洞请按 [SECURITY.md](SECURITY.md) 披露。
 
 ## 许可证
 
