@@ -13,13 +13,13 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use serde::Serialize;
 use vyane_protocol::{
     A2aHttpClient, A2aHttpServer, A2aHttpServerConfig, A2aStreamEvent, A2aStreamLimits,
-    AgentAuthentication, AgentCapabilities, AgentCard, AgentSkill, Artifact, Message, MessageRole,
-    Part, Task, TaskGetParams, TaskIdParams, TaskSendParams, TaskState,
+    A2aTaskEventStream, AgentAuthentication, AgentCapabilities, AgentCard, AgentSkill, Artifact,
+    Message, MessageRole, Part, Task, TaskGetParams, TaskIdParams, TaskSendParams, TaskState,
 };
 
 use crate::cli::{
-    A2aDiscoverArgs, A2aHttpAuthArgs, A2aHttpCancelArgs, A2aHttpGetArgs, A2aHttpSendArgs,
-    A2aHttpSubscribeArgs, A2aServeArgs,
+    A2aDiscoverArgs, A2aHttpAuthArgs, A2aHttpCancelArgs, A2aHttpGetArgs, A2aHttpResubscribeArgs,
+    A2aHttpSendArgs, A2aHttpSubscribeArgs, A2aServeArgs,
 };
 
 const LOOPBACK_BIND_ERROR: &str =
@@ -119,11 +119,27 @@ pub(crate) async fn http_subscribe(args: A2aHttpSubscribeArgs) -> Result<ExitCod
             .await
     }
     .map_err(|error| anyhow!("{error}"))?;
+    drain_stream(args.auth.json, &mut events).await
+}
+
+pub(crate) async fn http_resubscribe(args: A2aHttpResubscribeArgs) -> Result<ExitCode> {
+    let limits = stream_limits(args.max_events, args.max_event_bytes, args.max_total_bytes)?;
+    let id = require_task_id(args.id)?;
+    let client = open_client(&args.http, &args.auth)?;
+    let mut events = client
+        .resubscribe_task(&TaskIdParams { id }, limits)
+        .await
+        .map_err(|error| anyhow!("{error}"))?;
+    drain_stream(args.auth.json, &mut events).await
+}
+
+/// Print every stream event; fail unless the stream ends with a final event.
+async fn drain_stream(json: bool, events: &mut A2aTaskEventStream) -> Result<ExitCode> {
     let mut saw_final = false;
     while let Some(item) = events.next_event().await {
         let event = item.map_err(|error| anyhow!("{error}"))?;
         saw_final |= event.is_final();
-        write_stream_event(args.auth.json, &event)?;
+        write_stream_event(json, &event)?;
     }
     if !saw_final {
         bail!("A2A stream ended before a final event");

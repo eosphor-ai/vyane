@@ -646,7 +646,7 @@ pub fn format_a2a_http_task_line(id: &str, state: &str) -> String {
     format!("{} {}", terminal_safe(id), terminal_safe(state))
 }
 
-/// Human one-line `tasks/sendSubscribe` status event.
+/// Human one-line `tasks/sendSubscribe` or `tasks/resubscribe` status event.
 pub fn format_a2a_http_stream_status_line(id: &str, state: &str, is_final: bool) -> String {
     if is_final {
         format!("{} {} final", terminal_safe(id), terminal_safe(state))
@@ -655,7 +655,7 @@ pub fn format_a2a_http_stream_status_line(id: &str, state: &str, is_final: bool)
     }
 }
 
-/// Human one-line `tasks/sendSubscribe` artifact event.
+/// Human one-line `tasks/sendSubscribe` or `tasks/resubscribe` artifact event.
 pub fn format_a2a_http_stream_artifact_line(id: &str, label: &str) -> String {
     format!("{} artifact {}", terminal_safe(id), terminal_safe(label))
 }

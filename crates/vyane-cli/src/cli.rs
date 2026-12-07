@@ -433,6 +433,8 @@ pub enum A2aCommand {
     HttpSend(A2aHttpSendArgs),
     /// Subscribe to task events over authenticated HTTP.
     HttpSubscribe(A2aHttpSubscribeArgs),
+    /// Resume events for an existing task over authenticated HTTP.
+    HttpResubscribe(A2aHttpResubscribeArgs),
     /// Read one task over authenticated HTTP.
     HttpGet(A2aHttpGetArgs),
     /// Cancel one task over authenticated HTTP.
@@ -1041,6 +1043,44 @@ pub struct A2aHttpSubscribeArgs {
     /// How many recent messages to include in the response.
     #[arg(long, value_name = "N")]
     pub history_length: Option<u32>,
+
+    /// Maximum events accepted from one stream. Zero is rejected.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = vyane_protocol::DEFAULT_A2A_STREAM_MAX_EVENTS
+    )]
+    pub max_events: usize,
+
+    /// Maximum bytes of one stream event. Zero is rejected.
+    #[arg(
+        long,
+        value_name = "BYTES",
+        default_value_t = vyane_protocol::DEFAULT_A2A_STREAM_MAX_EVENT_BYTES
+    )]
+    pub max_event_bytes: usize,
+
+    /// Maximum bytes of the whole stream. Zero is rejected.
+    #[arg(
+        long,
+        value_name = "BYTES",
+        default_value_t = vyane_protocol::DEFAULT_A2A_STREAM_MAX_TOTAL_BYTES
+    )]
+    pub max_total_bytes: usize,
+}
+
+#[derive(Debug, Args)]
+pub struct A2aHttpResubscribeArgs {
+    /// A2A JSON-RPC endpoint URL.
+    #[arg(long, visible_alias = "url", value_name = "URL")]
+    pub http: String,
+
+    #[command(flatten)]
+    pub auth: A2aHttpAuthArgs,
+
+    /// Existing task id.
+    #[arg(long, value_name = "ID")]
+    pub id: String,
 
     /// Maximum events accepted from one stream. Zero is rejected.
     #[arg(
@@ -2678,6 +2718,64 @@ mod tests {
         assert_eq!(
             args.max_total_bytes,
             vyane_protocol::DEFAULT_A2A_STREAM_MAX_TOTAL_BYTES
+        );
+
+        let resubscribe = Cli::try_parse_from([
+            "vyane",
+            "a2a",
+            "http-resubscribe",
+            "--url",
+            "http://127.0.0.1:9/",
+            "--bearer-env",
+            "VYANE_A2A_TOKEN",
+            "--id",
+            "task-1",
+            "--max-events",
+            "4",
+            "--max-event-bytes",
+            "128",
+            "--max-total-bytes",
+            "256",
+            "--json",
+            "--bearer",
+            canary,
+        ])
+        .unwrap();
+        let Command::A2a(A2aCommand::HttpResubscribe(args)) = resubscribe.command else {
+            panic!("expected a2a http-resubscribe");
+        };
+        assert_eq!(args.http, "http://127.0.0.1:9/");
+        assert_eq!(args.auth.bearer_env, "VYANE_A2A_TOKEN");
+        assert_eq!(args.id, "task-1");
+        assert_eq!(args.max_events, 4);
+        assert_eq!(args.max_event_bytes, 128);
+        assert_eq!(args.max_total_bytes, 256);
+        assert!(args.auth.json);
+        assert_eq!(args.auth.raw_bearer, Some("discarded"));
+        assert!(!format!("{args:?}").contains(canary));
+
+        let resubscribe_defaults = Cli::try_parse_from([
+            "vyane",
+            "a2a",
+            "http-resubscribe",
+            "--http",
+            "http://127.0.0.1:9/",
+            "--bearer-env",
+            "VYANE_A2A_TOKEN",
+            "--id",
+            "task-1",
+        ])
+        .unwrap();
+        let Command::A2a(A2aCommand::HttpResubscribe(args)) = resubscribe_defaults.command else {
+            panic!("expected a2a http-resubscribe defaults");
+        };
+        assert_eq!(
+            (args.max_events, args.max_event_bytes, args.max_total_bytes),
+            (
+                vyane_protocol::DEFAULT_A2A_STREAM_MAX_EVENTS,
+                vyane_protocol::DEFAULT_A2A_STREAM_MAX_EVENT_BYTES,
+                vyane_protocol::DEFAULT_A2A_STREAM_MAX_TOTAL_BYTES,
+            )
         );
 
         let get = Cli::try_parse_from([
