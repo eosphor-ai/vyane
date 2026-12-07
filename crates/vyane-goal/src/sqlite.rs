@@ -1,6 +1,10 @@
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
+#[cfg(any(unix, windows))]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -51,18 +55,67 @@ const GOAL_COLUMNS: &str = "\
     completion_summary, failure_reason, pause_reason, cancel_reason, \
     claimed_by, claim_expires_at_ms, claim_generation, continuity_policy_json, \
     continuity_state_json";
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SqliteGoalStore {
     path: PathBuf,
     /// When true, every connection is `SQLITE_OPEN_READ_ONLY` and `query_only`.
     /// Opening this way does not create the file or run migrations.
     read_only: bool,
+    /// Serializes every same-process use of this database file.
+    ///
+    /// `SQLITE_OPEN_NO_MUTEX` plus a short-lived `Connection` per call can
+    /// deadlock SQLite's Unix VFS (`unixBigLock` vs `unixInodeInfo.pLockMutex`
+    /// when `sqlite3WalClose` overlaps `unixClose` or `findReusableFd`) past
+    /// the 5s busy timeout, wedging `unixBigLock` for the whole process.
+    op_lock: Arc<Mutex<()>>,
+}
+
+struct LockedConnection<'store> {
+    // `connection` must precede `_op` so Rust drops and closes the SQLite
+    // handle completely before releasing the per-file process mutex.
+    connection: Connection,
+    _op: MutexGuard<'store, ()>,
+}
+
+impl<'store> LockedConnection<'store> {
+    fn new(connection: Connection, op: MutexGuard<'store, ()>) -> Self {
+        Self {
+            connection,
+            _op: op,
+        }
+    }
+}
+
+impl Deref for LockedConnection<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.connection
+    }
+}
+
+impl DerefMut for LockedConnection<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.connection
+    }
+}
+
+impl std::fmt::Debug for SqliteGoalStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SqliteGoalStore")
+            .field("path", &self.path)
+            .field("read_only", &self.read_only)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SqliteGoalStore {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
         let store = Self {
-            path: path.into(),
+            op_lock: process_connection_lock(&path)?,
+            path,
             read_only: false,
         };
         store.initialize()?;
@@ -75,21 +128,26 @@ impl SqliteGoalStore {
     /// fails before any write. Callers that need a migration must use [`Self::open`].
     pub fn open_readonly(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
-        require_existing_goal_database(&path)?;
-        let connection = open_readonly_database(&path)?;
-        connection.busy_timeout(BUSY_TIMEOUT)?;
-        configure_readonly_connection(&connection)?;
-        let found = user_version(&connection)?;
-        if found != SCHEMA_VERSION {
-            return Err(GoalStoreError::UnsupportedSchema {
-                found,
-                supported: SCHEMA_VERSION,
-            });
+        let op_lock = process_connection_lock(&path)?;
+        {
+            let op = acquire_op_lock(&op_lock);
+            require_existing_goal_database(&path)?;
+            let connection = LockedConnection::new(open_readonly_database(&path)?, op);
+            connection.busy_timeout(BUSY_TIMEOUT)?;
+            configure_readonly_connection(&connection)?;
+            let found = user_version(&connection)?;
+            if found != SCHEMA_VERSION {
+                return Err(GoalStoreError::UnsupportedSchema {
+                    found,
+                    supported: SCHEMA_VERSION,
+                });
+            }
+            validate_schema(&connection)?;
         }
-        validate_schema(&connection)?;
         Ok(Self {
             path,
             read_only: true,
+            op_lock,
         })
     }
 
@@ -223,8 +281,9 @@ impl SqliteGoalStore {
     }
 
     fn initialize(&self) -> Result<()> {
+        let op = acquire_op_lock(&self.op_lock);
         prepare_database_path(&self.path)?;
-        let mut connection = open_database(&self.path)?;
+        let mut connection = LockedConnection::new(open_database(&self.path)?, op);
         connection.busy_timeout(BUSY_TIMEOUT)?;
         configure_connection(&connection)?;
         #[cfg(windows)]
@@ -284,12 +343,16 @@ impl SqliteGoalStore {
         Ok(())
     }
 
-    fn connection(&self) -> Result<Connection> {
-        let connection = if self.read_only {
-            open_readonly_database(&self.path)?
-        } else {
-            open_database(&self.path)?
-        };
+    fn connection(&self) -> Result<LockedConnection<'_>> {
+        let op = acquire_op_lock(&self.op_lock);
+        let connection = LockedConnection::new(
+            if self.read_only {
+                open_readonly_database(&self.path)?
+            } else {
+                open_database(&self.path)?
+            },
+            op,
+        );
         connection.busy_timeout(BUSY_TIMEOUT)?;
         if self.read_only {
             configure_readonly_connection(&connection)?;
@@ -946,7 +1009,8 @@ impl GoalStore for SqliteGoalStore {
     fn get(&self, owner: &str, id: &str) -> Result<Option<GoalRecord>> {
         validate_owner(owner)?;
         validate_goal_id(id)?;
-        get_in_connection(&self.connection()?, owner, id)
+        let connection = self.connection()?;
+        get_in_connection(&connection, owner, id)
     }
 
     fn continuity_projection_snapshot(
@@ -2254,7 +2318,8 @@ impl GoalStore for SqliteGoalStore {
         if let Some(goal_id) = goal_id {
             validate_goal_id(goal_id)?;
         }
-        list_takeover_approvals_in_connection(&self.connection()?, owner, goal_id)
+        let connection = self.connection()?;
+        list_takeover_approvals_in_connection(&connection, owner, goal_id)
     }
 }
 
@@ -3129,9 +3194,41 @@ fn map_create_error(error: rusqlite::Error, id: &str) -> GoalStoreError {
 
 fn configure_connection(connection: &Connection) -> Result<()> {
     connection.pragma_update(None, "foreign_keys", "ON")?;
-    connection.pragma_update(None, "journal_mode", "WAL")?;
+    enable_wal(connection)?;
     connection.pragma_update(None, "synchronous", "FULL")?;
     Ok(())
+}
+
+fn enable_wal(connection: &Connection) -> Result<()> {
+    let deadline = std::time::Instant::now() + BUSY_TIMEOUT;
+    loop {
+        match connection.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0)) {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(_) => {}
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if matches!(
+                    error.code,
+                    ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+                ) && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        match connection.pragma_update(None, "journal_mode", "WAL") {
+            Ok(()) => return Ok(()),
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if matches!(
+                    error.code,
+                    ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+                ) && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 /// Read-only connections must not change journal mode or synchronous flags.
@@ -3300,9 +3397,135 @@ fn open_database(path: &Path) -> Result<Connection> {
     Ok(Connection::open_with_flags(path, flags)?)
 }
 
+fn process_connection_lock(path: &Path) -> Result<Arc<Mutex<()>>> {
+    let key = canonical_lock_key(path)?;
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+    let mut locks = LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // The store holds the strong Arc; the registry only keeps Weak so the
+    // mutex dies with the last store handle. Sweep dead entries on lookup so
+    // transient database paths cannot accumulate.
+    locks.retain(|_, weak| weak.upgrade().is_some());
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return Ok(lock);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    Ok(lock)
+}
+
+fn acquire_op_lock(lock: &Mutex<()>) -> MutexGuard<'_, ()> {
+    lock.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Normalize a goal database path into a stable per-file lock key without
+/// creating directories or files on disk.
+///
+/// Canonicalizes the deepest existing ancestor and replays any not-yet-created
+/// trailing components so `open` (before file/parent creation) and subsequent
+/// `open` / `open_readonly` calls (after creation) map to the same shard key.
+/// On Windows and macOS, the key is case-folded so case-varied spellings of the
+/// same file share one mutex.
+fn canonical_lock_key(path: &Path) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() || path.file_name().is_none() {
+        return Err(GoalStoreError::InvalidInput(
+            "goal database path must include a file name".into(),
+        ));
+    }
+    let absolute = std::path::absolute(path)?;
+    let mut cursor = absolute.as_path();
+    let mut tail = Vec::new();
+    let canonical_base = loop {
+        match std::fs::canonicalize(cursor) {
+            Ok(canonical) => break canonical,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                let Some(parent) = cursor.parent() else {
+                    return Err(error.into());
+                };
+                let component = cursor
+                    .components()
+                    .next_back()
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+                if matches!(component, Component::RootDir | Component::Prefix(_)) {
+                    return Err(error.into());
+                }
+                tail.push(component);
+                cursor = parent;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let mut resolved = canonical_base;
+    for component in tail.into_iter().rev() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                resolved.push(name);
+            }
+            Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    Ok(fold_lock_key_case(resolved))
+}
+
+#[cfg(windows)]
+fn fold_lock_key_case(path: PathBuf) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+
+    if let Some(utf8) = path.to_str() {
+        return PathBuf::from(utf8.to_lowercase());
+    }
+    let mut folded = Vec::new();
+    for unit in path.as_os_str().encode_wide() {
+        if let Some(ch) = char::from_u32(u32::from(unit)) {
+            let mut buf = [0_u16; 2];
+            for lower in ch.to_lowercase() {
+                folded.extend_from_slice(lower.encode_utf16(&mut buf));
+            }
+        } else {
+            folded.push(unit);
+        }
+    }
+    PathBuf::from(std::ffi::OsString::from_wide(&folded))
+}
+
+#[cfg(target_os = "macos")]
+fn fold_lock_key_case(path: PathBuf) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+
+    if let Some(utf8) = path.to_str() {
+        return PathBuf::from(utf8.to_lowercase());
+    }
+    let bytes = path.as_os_str().as_bytes().to_ascii_lowercase();
+    PathBuf::from(std::ffi::OsString::from_vec(bytes))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn fold_lock_key_case(path: PathBuf) -> PathBuf {
+    path
+}
+
+#[cfg(any(unix, windows))]
+const DATABASE_CREATE_ATTEMPTS: usize = 128;
+#[cfg(any(unix, windows))]
+const DATABASE_CREATE_PREFIX: &str = ".vyane-goal-db-create";
+#[cfg(any(unix, windows))]
+static DATABASE_CREATE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 #[cfg(unix)]
 fn prepare_database_path(path: &Path) -> Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
 
     let parent = path
         .parent()
@@ -3323,6 +3546,9 @@ fn prepare_database_path(path: &Path) -> Result<()> {
             "goal database parent must not be group- or world-writable".into(),
         ));
     }
+    // Avoid opening and closing a raw descriptor on an already-published SQLite
+    // path; closing any descriptor to an inode discards this process's POSIX
+    // record locks on that inode.
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(GoalStoreError::InvalidInput(
@@ -3330,17 +3556,25 @@ fn prepare_database_path(path: &Path) -> Result<()> {
             ));
         }
         Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let candidate = create_closed_database_candidate(parent)?;
+            publish_database_candidate(&candidate, path)?;
+        }
         Err(error) => return Err(error.into()),
     }
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)?;
-    let metadata = file.metadata()?;
+    validate_unix_database_file(path)
+}
+
+#[cfg(unix)]
+fn validate_unix_database_file(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(GoalStoreError::InvalidInput(
+            "goal database path must not be a symlink".into(),
+        ));
+    }
     if !metadata.is_file() || metadata.permissions().mode() & 0o7777 != 0o600 {
         return Err(GoalStoreError::InvalidInput(
             "goal database must be a private regular file".into(),
@@ -3349,13 +3583,65 @@ fn prepare_database_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
-const DATABASE_CREATE_ATTEMPTS: usize = 128;
-#[cfg(windows)]
-const DATABASE_CREATE_PREFIX: &str = ".vyane-goal-db-create";
-#[cfg(windows)]
-static DATABASE_CREATE_SEQUENCE: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+#[cfg(unix)]
+fn create_closed_database_candidate(parent: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    for _ in 0..DATABASE_CREATE_ATTEMPTS {
+        let sequence = DATABASE_CREATE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            "{DATABASE_CREATE_PREFIX}-{}-{sequence}",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                let configured = (|| -> std::io::Result<()> {
+                    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                    let metadata = file.metadata()?;
+                    if !metadata.is_file() || metadata.permissions().mode() & 0o7777 != 0o600 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "new goal database candidate is not a private regular file",
+                        ));
+                    }
+                    Ok(())
+                })();
+                drop(file);
+                if let Err(error) = configured {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(error.into());
+                }
+                return Ok(candidate);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not reserve a unique goal database candidate",
+    )
+    .into())
+}
+
+#[cfg(unix)]
+fn publish_database_candidate(candidate: &Path, path: &Path) -> Result<()> {
+    let published = std::fs::hard_link(candidate, path);
+    let _ = std::fs::remove_file(candidate);
+    match published {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            validate_unix_database_file(path)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
 
 #[cfg(windows)]
 fn sqlite_sidecar(path: &Path, suffix: &str) -> PathBuf {
@@ -3427,7 +3713,6 @@ fn ensure_parent_directory(parent: &Path) -> Result<()> {
 
 #[cfg(windows)]
 fn create_closed_database_candidate(parent: &Path) -> Result<PathBuf> {
-    use std::sync::atomic::Ordering;
     use vyane_core::securefile::{
         OpenFlags as SecureOpenFlags, PRIVATE_FILE_MODE, SecureTarget, make_private_fd,
         open_nofollow, private_problem,
@@ -3476,9 +3761,67 @@ fn create_closed_database_candidate(parent: &Path) -> Result<PathBuf> {
 }
 
 #[cfg(windows)]
+const WINDOWS_ERROR_ACCESS_DENIED: i32 = 5;
+#[cfg(windows)]
+const WINDOWS_ERROR_SHARING_VIOLATION: i32 = 32;
+#[cfg(windows)]
+const WINDOWS_TRANSIENT_RETRY_DELAYS: [Duration; 7] = [
+    Duration::from_millis(2),
+    Duration::from_millis(5),
+    Duration::from_millis(10),
+    Duration::from_millis(20),
+    Duration::from_millis(40),
+    Duration::from_millis(80),
+    Duration::from_millis(120),
+];
+
+#[cfg(windows)]
+fn is_transient_windows_io(error: &std::io::Error, allow_access_denied: bool) -> bool {
+    match error.raw_os_error() {
+        Some(WINDOWS_ERROR_SHARING_VIOLATION) => true,
+        Some(WINDOWS_ERROR_ACCESS_DENIED) => allow_access_denied,
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn is_transient_windows_securefile(
+    error: &vyane_core::securefile::SecureFileError,
+    allow_access_denied: bool,
+) -> bool {
+    match error {
+        vyane_core::securefile::SecureFileError::Io { source, .. } => {
+            is_transient_windows_io(source, allow_access_denied)
+        }
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+fn retry_windows_transient<T, E>(
+    mut operation: impl FnMut() -> std::result::Result<T, E>,
+    is_transient: impl Fn(&E) -> bool,
+) -> std::result::Result<T, E> {
+    for delay in WINDOWS_TRANSIENT_RETRY_DELAYS {
+        match operation() {
+            Ok(value) => return Ok(value),
+            Err(error) if is_transient(&error) => std::thread::sleep(delay),
+            Err(error) => return Err(error),
+        }
+    }
+    operation()
+}
+
+#[cfg(windows)]
 fn publish_database_candidate(candidate: &Path, path: &Path) -> Result<()> {
-    let published = std::fs::hard_link(candidate, path);
-    let _ = std::fs::remove_file(candidate);
+    let published = retry_windows_transient(
+        || std::fs::hard_link(candidate, path),
+        |error| is_transient_windows_io(error, true),
+    );
+    let _ = retry_windows_transient(
+        || std::fs::remove_file(candidate),
+        |error| is_transient_windows_io(error, true),
+    );
     match published {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -3517,7 +3860,10 @@ fn reject_symlink_components(path: &Path) -> Result<()> {
         .unwrap_or_else(|| Path::new("."));
     let pinned = vyane_core::securefile::pin_directory(parent).map_err(map_securefile_error)?;
     drop(pinned);
-    match std::fs::symlink_metadata(path) {
+    match retry_windows_transient(
+        || std::fs::symlink_metadata(path),
+        |error| is_transient_windows_io(error, false),
+    ) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(GoalStoreError::InvalidInput(
             "goal database path must not be a symlink".into(),
         )),
@@ -3533,7 +3879,10 @@ fn reject_symlink_components(path: &Path) -> Result<()> {
 #[cfg(windows)]
 fn reject_existing_sidecar_symlinks(path: &Path) -> Result<()> {
     for candidate in [sqlite_sidecar(path, "-wal"), sqlite_sidecar(path, "-shm")] {
-        match std::fs::symlink_metadata(&candidate) {
+        match retry_windows_transient(
+            || std::fs::symlink_metadata(&candidate),
+            |error| is_transient_windows_io(error, true),
+        ) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(GoalStoreError::InvalidInput(
                     "goal database sidecars must not be symlinks".into(),
@@ -3569,7 +3918,10 @@ fn validate_database_files(path: &Path) -> Result<()> {
         .filter(|value| !value.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let parent_is_non_private_mode = matches!(
-        private_problem(SecureTarget::Path(parent), None, false),
+        retry_windows_transient(
+            || private_problem(SecureTarget::Path(parent), None, false),
+            |error| is_transient_windows_securefile(error, false),
+        ),
         Ok(Some(PrivateProblem::Mode))
     );
     validate_database_file(
@@ -3594,7 +3946,11 @@ fn validate_database_file(
         PRIVATE_FILE_MODE, PrivateProblem, SecureTarget, make_private, private_problem,
     };
 
-    match std::fs::symlink_metadata(path) {
+    let allow_access_denied = !required;
+    match retry_windows_transient(
+        || std::fs::symlink_metadata(path),
+        |error| is_transient_windows_io(error, allow_access_denied),
+    ) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(GoalStoreError::InvalidInput(
                 "goal database files must not be symlinks".into(),
@@ -3612,17 +3968,26 @@ fn validate_database_file(
         Err(error) => return Err(error.into()),
     }
 
-    match private_problem(SecureTarget::Path(path), None, false) {
+    match retry_windows_transient(
+        || private_problem(SecureTarget::Path(path), None, false),
+        |error| is_transient_windows_securefile(error, allow_access_denied),
+    ) {
         Ok(None) => Ok(()),
         Ok(Some(PrivateProblem::Mode)) if tighten_inherited_sidecar => {
-            match make_private(path, Some(PRIVATE_FILE_MODE)) {
+            match retry_windows_transient(
+                || make_private(path, Some(PRIVATE_FILE_MODE)),
+                |error| is_transient_windows_securefile(error, allow_access_denied),
+            ) {
                 Ok(()) => {}
                 Err(error) if !required && error.io_kind() == Some(std::io::ErrorKind::NotFound) => {
                     return Ok(());
                 }
                 Err(error) => return Err(map_securefile_error(error)),
             }
-            match private_problem(SecureTarget::Path(path), None, false) {
+            match retry_windows_transient(
+                || private_problem(SecureTarget::Path(path), None, false),
+                |error| is_transient_windows_securefile(error, allow_access_denied),
+            ) {
                 Ok(None) => Ok(()),
                 Ok(Some(PrivateProblem::Owner)) => Err(GoalStoreError::InvalidInput(
                     "goal database file must be owned by the current user and must not be a symlink or junction"
@@ -3661,6 +4026,215 @@ fn prepare_database_path(path: &Path) -> Result<()> {
         .truncate(false)
         .open(path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_lock_key_resolves_uncreated_files_aliases_and_platform_case() {
+        let directory = crate::test_support::private_tempdir();
+        let uncreated_nested = directory
+            .path()
+            .join("uncreated-a")
+            .join("uncreated-b")
+            .join("goals.sqlite3");
+        let pre_create_key =
+            canonical_lock_key(&uncreated_nested).expect("lock key for uncreated nested path");
+        assert!(
+            !directory.path().join("uncreated-a").exists(),
+            "canonical_lock_key must not create directories on disk"
+        );
+
+        let store = SqliteGoalStore::open(&uncreated_nested).expect("open nested goal store");
+        let post_create_key =
+            canonical_lock_key(&uncreated_nested).expect("lock key after nested database creation");
+        assert_eq!(
+            pre_create_key, post_create_key,
+            "lock key must remain stable before and after parent/file creation"
+        );
+        drop(store);
+
+        let direct = directory.path().join("goals.sqlite3");
+        let dotted = directory.path().join(".").join("goals.sqlite3");
+        let via_uncreated_parent = directory
+            .path()
+            .join("phantom")
+            .join("..")
+            .join("goals.sqlite3");
+        assert_eq!(
+            canonical_lock_key(&direct).expect("direct key"),
+            canonical_lock_key(&dotted).expect("dotted key")
+        );
+        assert_eq!(
+            canonical_lock_key(&direct).expect("direct key"),
+            canonical_lock_key(&via_uncreated_parent).expect("parent-traversal key")
+        );
+
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let upper = directory.path().join("GOALS.SQLITE3");
+            let mixed = directory.path().join("Goals.Sqlite3");
+            assert_eq!(
+                canonical_lock_key(&direct).expect("lowercase key"),
+                canonical_lock_key(&upper).expect("uppercase key before file creation")
+            );
+            assert_eq!(
+                canonical_lock_key(&direct).expect("lowercase key"),
+                canonical_lock_key(&mixed).expect("mixed-case key before file creation")
+            );
+            let _created = SqliteGoalStore::open(&mixed).expect("open mixed-case goal store");
+            assert_eq!(
+                canonical_lock_key(&direct).expect("lowercase key after creation"),
+                canonical_lock_key(&upper).expect("uppercase key after creation")
+            );
+        }
+
+        assert!(matches!(
+            canonical_lock_key(Path::new("")),
+            Err(GoalStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            canonical_lock_key(&directory.path().join("..")),
+            Err(GoalStoreError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn aliased_and_readonly_stores_share_process_lock_and_evict_weak_entry_on_drop() {
+        let directory = crate::test_support::private_tempdir();
+        crate::test_support::create_private_dir(&directory.path().join("nested"));
+        let direct = directory.path().join("goals.sqlite3");
+        let dotted = directory.path().join(".").join("goals.sqlite3");
+        let via_parent = directory
+            .path()
+            .join("nested")
+            .join("..")
+            .join("goals.sqlite3");
+        let other = directory.path().join("other.sqlite3");
+
+        let a = SqliteGoalStore::open(&direct).expect("open direct goal store");
+        let b = SqliteGoalStore::open(&dotted).expect("open dotted goal store");
+        let c = SqliteGoalStore::open(&via_parent).expect("open parent-aliased goal store");
+        let ro = SqliteGoalStore::open_readonly(&via_parent).expect("open readonly goal store");
+        let d = SqliteGoalStore::open(&other).expect("open distinct goal store");
+
+        assert!(Arc::ptr_eq(&a.op_lock, &b.op_lock));
+        assert!(Arc::ptr_eq(&a.op_lock, &c.op_lock));
+        assert!(Arc::ptr_eq(&a.op_lock, &ro.op_lock));
+        assert!(!Arc::ptr_eq(&a.op_lock, &d.op_lock));
+
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let case_alias = SqliteGoalStore::open_readonly(directory.path().join("GOALS.SQLITE3"))
+                .expect("open case-aliased readonly store");
+            assert!(Arc::ptr_eq(&a.op_lock, &case_alias.op_lock));
+        }
+
+        let stale = Arc::downgrade(&a.op_lock);
+        drop((a, b, c, ro));
+        assert!(
+            stale.upgrade().is_none(),
+            "registry must not retain a strong Arc after the last store handle drops"
+        );
+        let _sweep = process_connection_lock(&other).expect("sweep dead registry entries");
+        assert!(stale.upgrade().is_none());
+        let again = process_connection_lock(&direct).expect("allocate fresh lock after drop");
+        assert!(!stale.ptr_eq(&Arc::downgrade(&again)));
+    }
+
+    #[test]
+    fn poisoned_process_lock_recovers_without_wedging_subsequent_operations() {
+        let directory = crate::test_support::private_tempdir();
+        let path = directory.path().join("poisoned.sqlite3");
+        let store = SqliteGoalStore::open(&path).expect("open goal store");
+        let at = DateTime::from_timestamp(1_700_000_000, 0).expect("timestamp");
+        let mut seeded = NewGoal::new("Before poison", at);
+        seeded.id = Some("before-poison".into());
+        store.create("local", seeded).expect("seed goal");
+
+        let poisoned_lock = Arc::clone(&store.op_lock);
+        let join_result = std::thread::spawn(move || {
+            let _guard = poisoned_lock.lock().expect("lock before simulated panic");
+            panic!("simulated thread panic while holding op_lock");
+        })
+        .join();
+        assert!(join_result.is_err());
+        assert!(
+            store.op_lock.is_poisoned(),
+            "test fixture must actually poison op_lock"
+        );
+
+        let loaded = store
+            .get("local", "before-poison")
+            .expect("read must recover from poisoned op_lock")
+            .expect("seeded goal exists");
+        assert_eq!(loaded.id, "before-poison");
+
+        let mut after = NewGoal::new("After poison", at);
+        after.id = Some("after-poison".into());
+        store
+            .create("local", after)
+            .expect("write must recover from poisoned op_lock");
+
+        let reopened = SqliteGoalStore::open(&path).expect("reopen after poison");
+        let readonly = SqliteGoalStore::open_readonly(&path).expect("open_readonly after poison");
+        assert!(
+            reopened
+                .get("local", "after-poison")
+                .expect("get via reopened")
+                .is_some()
+        );
+        assert!(
+            readonly
+                .get("local", "after-poison")
+                .expect("get via readonly")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn locked_connection_closes_sqlite_handle_before_releasing_process_lock() {
+        let directory = crate::test_support::private_tempdir();
+        let path = directory.path().join("drop-order.sqlite3");
+        let store = SqliteGoalStore::open(&path).expect("open goal store");
+
+        let held = store.connection().expect("acquire locked connection");
+        held.execute_batch("BEGIN EXCLUSIVE")
+            .expect("hold exclusive SQLite lock inside LockedConnection");
+
+        let waiter_lock = Arc::clone(&store.op_lock);
+        let waiter_path = path.clone();
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            waiting_tx.send(()).expect("signal waiter ready");
+            let _guard = acquire_op_lock(&waiter_lock);
+            // If `LockedConnection` released `_op` before closing `Connection`,
+            // a zero-timeout `BEGIN EXCLUSIVE` could race the still-closing
+            // handle and fail with `SQLITE_BUSY`.
+            let raw = Connection::open_with_flags(
+                &waiter_path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+            .expect("open raw connection immediately after op_lock release");
+            raw.busy_timeout(Duration::ZERO).expect("zero busy timeout");
+            raw.execute_batch("BEGIN EXCLUSIVE")
+                .expect("exclusive lock must be free before op_lock is released");
+            raw.execute_batch("ROLLBACK").expect("rollback probe");
+        });
+
+        waiting_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiter started");
+        std::thread::sleep(Duration::from_millis(25));
+        drop(held);
+        waiter
+            .join()
+            .expect("Connection must finish closing before op_lock is released");
+    }
 }
 
 #[cfg(all(test, windows))]
