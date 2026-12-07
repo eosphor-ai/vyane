@@ -53,6 +53,7 @@ mod test_support;
 #[cfg(test)]
 mod version_format;
 mod waiting;
+mod wake_dlq;
 mod webhook;
 mod workflow_control;
 

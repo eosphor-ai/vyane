@@ -5,7 +5,7 @@
       "--help"
     ],
     "exit_code": 0,
-    "stdout": "Vyane assembles configured providers, protocols, CLI harnesses, the dispatch kernel, and local storage into one command-line tool.\n\nUsage: vyane [OPTIONS] <COMMAND>\n\nCommands:\n  check           Validate configuration and show local readiness\n  init            Generate a starter Vyane configuration file (non-interactive)\n  profile         List, show, plan, and edit configured profiles\n  dispatch        Run one task against a profile, provider/model, or auto-routed target\n  broadcast       Run one task against several targets concurrently\n  roundtable      Run an opt-in multi-participant consensus roundtable\n  history         Show recent run ledger records\n  export          Export the live run ledger as CSV, JSON, or Markdown\n  feedback        Rate your runs from 1 to 5 and list the ratings\n  clean           Delete local ledger and feedback files; never deletes history-archive/\n  archive         Rotate an oversized live ledger into monthly history archives\n  sessions        List saved session records\n  session         Inspect and safely reset local continuity sessions\n  workflow        Run, resume, and list declarative workflows\n  review          Run a built-in multi-model review pipeline (implement → review → synthesize)\n  route           Show what the router would pick for a task (dry-run, no dispatch)\n  quota-snapshot  Print a read-only view of the local quota snapshot\n  quota           Inspect configured subscription fees and local API-equivalent quota views (read-only)\n  task            Inspect and manage detached background runs\n  serve           Start the bearer-authenticated loopback HTTP API server\n  daemon          Run and control the authenticated local workflow daemon\n  a2a             Use a local SQLite inbox; this is not authenticated A2A protocol transport\n  presence        Record same-machine session presence in a local JSON table\n  goal            Create, inspect, and advance owner-scoped local goals\n  acp             Serve an Agent Client Protocol echo shell over stdio\n  waiting         List read-only items that are waiting for a human\n  liveness        Read-only process liveness views\n  mcp             Run the MCP server over stdio (default) or an opt-in loopback HTTP listener\n  mcp-smoke       Verify local MCP stdio startup with a real MCP client\n  help            Print this message or the help of the given subcommand(s)\n\nOptions:\n      --config <PATH>\n          Config file to load instead of the default user + project files\n\n  -h, --help\n          Print help (see a summary with '-h')\n\n  -V, --version\n          Print version\n",
+    "stdout": "Vyane assembles configured providers, protocols, CLI harnesses, the dispatch kernel, and local storage into one command-line tool.\n\nUsage: vyane [OPTIONS] <COMMAND>\n\nCommands:\n  check           Validate configuration and show local readiness\n  init            Generate a starter Vyane configuration file (non-interactive)\n  profile         List, show, plan, and edit configured profiles\n  dispatch        Run one task against a profile, provider/model, or auto-routed target\n  broadcast       Run one task against several targets concurrently\n  roundtable      Run an opt-in multi-participant consensus roundtable\n  history         Show recent run ledger records\n  export          Export the live run ledger as CSV, JSON, or Markdown\n  feedback        Rate your runs from 1 to 5 and list the ratings\n  clean           Delete local ledger and feedback files; never deletes history-archive/\n  archive         Rotate an oversized live ledger into monthly history archives\n  sessions        List saved session records\n  session         Inspect and safely reset local continuity sessions\n  workflow        Run, resume, and list declarative workflows\n  review          Run a built-in multi-model review pipeline (implement → review → synthesize)\n  route           Show what the router would pick for a task (dry-run, no dispatch)\n  quota-snapshot  Print a read-only view of the local quota snapshot\n  quota           Inspect configured subscription fees and local API-equivalent quota views (read-only)\n  task            Inspect and manage detached background runs\n  serve           Start the bearer-authenticated loopback HTTP API server\n  daemon          Run and control the authenticated local workflow daemon\n  a2a             Use a local SQLite inbox; this is not authenticated A2A protocol transport\n  presence        Record same-machine session presence in a local JSON table\n  goal            Create, inspect, and advance owner-scoped local goals\n  acp             Serve an Agent Client Protocol echo shell over stdio\n  waiting         List read-only items that are waiting for a human\n  wake-dlq        Inspect a persisted wake dead-letter snapshot (read-only)\n  liveness        Read-only process liveness views\n  mcp             Run the MCP server over stdio (default) or an opt-in loopback HTTP listener\n  mcp-smoke       Verify local MCP stdio startup with a real MCP client\n  help            Print this message or the help of the given subcommand(s)\n\nOptions:\n      --config <PATH>\n          Config file to load instead of the default user + project files\n\n  -h, --help\n          Print help (see a summary with '-h')\n\n  -V, --version\n          Print version\n",
     "stderr": ""
   },
   {
@@ -14,7 +14,7 @@
       "-h"
     ],
     "exit_code": 0,
-    "stdout": "Run configured AI targets with failover and a local run ledger.\n\nUsage: vyane [OPTIONS] <COMMAND>\n\nCommands:\n  check           Validate configuration and show local readiness\n  init            Generate a starter Vyane configuration file (non-interactive)\n  profile         List, show, plan, and edit configured profiles\n  dispatch        Run one task against a profile, provider/model, or auto-routed target\n  broadcast       Run one task against several targets concurrently\n  roundtable      Run an opt-in multi-participant consensus roundtable\n  history         Show recent run ledger records\n  export          Export the live run ledger as CSV, JSON, or Markdown\n  feedback        Rate your runs from 1 to 5 and list the ratings\n  clean           Delete local ledger and feedback files; never deletes history-archive/\n  archive         Rotate an oversized live ledger into monthly history archives\n  sessions        List saved session records\n  session         Inspect and safely reset local continuity sessions\n  workflow        Run, resume, and list declarative workflows\n  review          Run a built-in multi-model review pipeline (implement → review → synthesize)\n  route           Show what the router would pick for a task (dry-run, no dispatch)\n  quota-snapshot  Print a read-only view of the local quota snapshot\n  quota           Inspect configured subscription fees and local API-equivalent quota views (read-only)\n  task            Inspect and manage detached background runs\n  serve           Start the bearer-authenticated loopback HTTP API server\n  daemon          Run and control the authenticated local workflow daemon\n  a2a             Use a local SQLite inbox; this is not authenticated A2A protocol transport\n  presence        Record same-machine session presence in a local JSON table\n  goal            Create, inspect, and advance owner-scoped local goals\n  acp             Serve an Agent Client Protocol echo shell over stdio\n  waiting         List read-only items that are waiting for a human\n  liveness        Read-only process liveness views\n  mcp             Run the MCP server over stdio (default) or an opt-in loopback HTTP listener\n  mcp-smoke       Verify local MCP stdio startup with a real MCP client\n  help            Print this message or the help of the given subcommand(s)\n\nOptions:\n      --config <PATH>  Config file to load instead of the default user + project files\n  -h, --help           Print help (see more with '--help')\n  -V, --version        Print version\n",
+    "stdout": "Run configured AI targets with failover and a local run ledger.\n\nUsage: vyane [OPTIONS] <COMMAND>\n\nCommands:\n  check           Validate configuration and show local readiness\n  init            Generate a starter Vyane configuration file (non-interactive)\n  profile         List, show, plan, and edit configured profiles\n  dispatch        Run one task against a profile, provider/model, or auto-routed target\n  broadcast       Run one task against several targets concurrently\n  roundtable      Run an opt-in multi-participant consensus roundtable\n  history         Show recent run ledger records\n  export          Export the live run ledger as CSV, JSON, or Markdown\n  feedback        Rate your runs from 1 to 5 and list the ratings\n  clean           Delete local ledger and feedback files; never deletes history-archive/\n  archive         Rotate an oversized live ledger into monthly history archives\n  sessions        List saved session records\n  session         Inspect and safely reset local continuity sessions\n  workflow        Run, resume, and list declarative workflows\n  review          Run a built-in multi-model review pipeline (implement → review → synthesize)\n  route           Show what the router would pick for a task (dry-run, no dispatch)\n  quota-snapshot  Print a read-only view of the local quota snapshot\n  quota           Inspect configured subscription fees and local API-equivalent quota views (read-only)\n  task            Inspect and manage detached background runs\n  serve           Start the bearer-authenticated loopback HTTP API server\n  daemon          Run and control the authenticated local workflow daemon\n  a2a             Use a local SQLite inbox; this is not authenticated A2A protocol transport\n  presence        Record same-machine session presence in a local JSON table\n  goal            Create, inspect, and advance owner-scoped local goals\n  acp             Serve an Agent Client Protocol echo shell over stdio\n  waiting         List read-only items that are waiting for a human\n  wake-dlq        Inspect a persisted wake dead-letter snapshot (read-only)\n  liveness        Read-only process liveness views\n  mcp             Run the MCP server over stdio (default) or an opt-in loopback HTTP listener\n  mcp-smoke       Verify local MCP stdio startup with a real MCP client\n  help            Print this message or the help of the given subcommand(s)\n\nOptions:\n      --config <PATH>  Config file to load instead of the default user + project files\n  -h, --help           Print help (see more with '--help')\n  -V, --version        Print version\n",
     "stderr": ""
   },
   {
@@ -376,6 +376,74 @@
     "exit_code": 0,
     "stdout": "List read-only items that are waiting for a human\n\nUsage: vyane waiting [OPTIONS]\n\nOptions:\n      --config <PATH>      Config file to load instead of the default user + project files\n      --goal-db <PATH>     Goal database. Defaults to the goal database under the Vyane data directory\n      --kernel-db <PATH>   Kernel database. Omit it to leave the kernel sources turned off\n      --owner <OWNER>      Owner whose rows are listed [default: local]\n      --without <WITHOUT>  Turn this source off. Repeat the flag to turn off more than one [possible values: approvals, tasks, projections]\n      --json               Emit machine-readable JSON\n  -h, --help               Print help\n",
     "stderr": ""
+  },
+  {
+    "name": "wake-dlq-help",
+    "args": [
+      "wake-dlq",
+      "--help"
+    ],
+    "exit_code": 0,
+    "stdout": "Inspect a persisted wake dead-letter snapshot without changing it. Records are listed newest first, at most --limit of them. Each record shows its event id, target, failure class, attempt count, error code, and the redacted error summary; envelope summaries and idempotency keys are not printed. A missing, symlinked, non-regular, non-private, oversized, wrong-schema, or malformed file exits 2 with a fixed error that names neither the path nor any stored value. --json prints {\"status\":\"success\",\"total\":N,\"returned\":N,\"evicted_count\":N,\"records\":[...]} on success and {\"status\":\"error\",\"error\":{\"code\":...,\"message\":...}} on failure. The command never writes, creates, or repairs the file.\n\nUsage: vyane wake-dlq [OPTIONS] --path <PATH>\n\nOptions:\n      --config <PATH>\n          Config file to load instead of the default user + project files\n\n      --path <PATH>\n          Dead-letter snapshot file to inspect\n\n      --limit <N>\n          Print at most N records, newest first (1 through 128)\n          \n          [default: 50]\n\n      --json\n          Emit machine-readable JSON\n\n  -h, --help\n          Print help (see a summary with '-h')\n",
+    "stderr": ""
+  },
+  {
+    "name": "wake-dlq-missing-path",
+    "args": [
+      "wake-dlq"
+    ],
+    "exit_code": 2,
+    "stdout": "",
+    "stderr": "error: the following required arguments were not provided:\n  --path <PATH>\n\nUsage: vyane wake-dlq --path <PATH>\n\nFor more information, try '--help'.\n"
+  },
+  {
+    "name": "wake-dlq-zero-limit",
+    "args": [
+      "wake-dlq",
+      "--path",
+      "dead-letters.json",
+      "--limit",
+      "0"
+    ],
+    "exit_code": 2,
+    "stdout": "",
+    "stderr": "error: invalid value '0' for '--limit <N>': must be an integer from 1 through 128\n\nFor more information, try '--help'.\n"
+  },
+  {
+    "name": "wake-dlq-limit-over-capacity",
+    "args": [
+      "wake-dlq",
+      "--path",
+      "dead-letters.json",
+      "--limit",
+      "129"
+    ],
+    "exit_code": 2,
+    "stdout": "",
+    "stderr": "error: invalid value '129' for '--limit <N>': must be an integer from 1 through 128\n\nFor more information, try '--help'.\n"
+  },
+  {
+    "name": "wake-dlq-missing-file-json",
+    "args": [
+      "wake-dlq",
+      "--path",
+      "dead-letters.json",
+      "--json"
+    ],
+    "exit_code": 2,
+    "stdout": "{\"status\":\"error\",\"error\":{\"code\":\"not_found\",\"message\":\"wake dead-letter snapshot does not exist\"}}\n",
+    "stderr": ""
+  },
+  {
+    "name": "wake-dlq-missing-file",
+    "args": [
+      "wake-dlq",
+      "--path",
+      "dead-letters.json"
+    ],
+    "exit_code": 2,
+    "stdout": "",
+    "stderr": "error: wake dead-letter snapshot does not exist (not_found)\n"
   },
   {
     "name": "liveness-help",
@@ -1148,7 +1216,7 @@
     "args": [],
     "exit_code": 2,
     "stdout": "",
-    "stderr": "error: 'vyane' requires a subcommand but one was not provided\n  [subcommands: check, init, profile, dispatch, broadcast, roundtable, history, export, feedback, clean, archive, sessions, session, workflow, review, route, quota-snapshot, quota, task, serve, daemon, a2a, presence, goal, acp, waiting, liveness, mcp, mcp-smoke, __worker, help]\n\nUsage: vyane [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n"
+    "stderr": "error: 'vyane' requires a subcommand but one was not provided\n  [subcommands: check, init, profile, dispatch, broadcast, roundtable, history, export, feedback, clean, archive, sessions, session, workflow, review, route, quota-snapshot, quota, task, serve, daemon, a2a, presence, goal, acp, waiting, wake-dlq, liveness, mcp, mcp-smoke, __worker, help]\n\nUsage: vyane [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n"
   },
   {
     "name": "unknown-command",
