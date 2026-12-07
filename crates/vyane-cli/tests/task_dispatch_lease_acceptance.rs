@@ -1351,3 +1351,118 @@ fn cli_contract_task_commands_stay_compatible() {
 fn text_of_json(value: &Value) -> String {
     serde_json::to_string(value).unwrap()
 }
+
+#[test]
+fn schedule_list_on_a_missing_database_is_empty_and_creates_nothing() {
+    let dir = common::private_tempdir();
+    let db = dir.path().join("dispatch.db");
+
+    let human = run(
+        dir.path(),
+        &db,
+        &["task", "schedule", "list", "--now", &stamp(0)],
+    );
+    assert_success(&human);
+    assert_eq!(text(&human.stdout), "no schedules\n");
+
+    let listed = json_ok(
+        dir.path(),
+        &db,
+        &["task", "schedule", "list", "--now", &stamp(0), "--json"],
+    );
+    assert_eq!(listed["count"], 0);
+    assert_eq!(listed["schedules"], serde_json::json!([]));
+    assert_eq!(listed["db"], db.to_string_lossy().as_ref());
+    assert!(
+        !db.exists(),
+        "listing must not create the dispatch database"
+    );
+
+    let nested = dir.path().join("missing-parent").join("dispatch.db");
+    let listed = json_ok(
+        dir.path(),
+        &nested,
+        &["task", "schedule", "list", "--now", &stamp(0), "--json"],
+    );
+    assert_eq!(listed["count"], 0);
+    assert!(
+        !dir.path().join("missing-parent").exists(),
+        "listing must not create a missing parent directory"
+    );
+}
+
+#[test]
+fn schedule_list_rejects_a_newer_schema_without_mutating_it() {
+    let dir = common::private_tempdir();
+    let db = dir.path().join("dispatch.db");
+    SqliteDispatchStore::open(&db).unwrap();
+    {
+        let connection = rusqlite::Connection::open(&db).unwrap();
+        connection
+            .pragma_update(
+                None,
+                "user_version",
+                vyane_task::DISPATCH_SCHEMA_VERSION + 1,
+            )
+            .unwrap();
+    }
+    let before = fs::read(&db).unwrap();
+    let error = json_err(
+        dir.path(),
+        &db,
+        &["task", "schedule", "list", "--now", &stamp(0), "--json"],
+    );
+    assert_eq!(error["error"]["code"], "unsupported_schema");
+    assert_eq!(fs::read(&db).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn schedule_list_rejects_a_symlinked_database() {
+    let dir = common::private_tempdir();
+    let db = dir.path().join("dispatch.db");
+    let store = SqliteDispatchStore::open(&db).unwrap();
+    store
+        .create_schedule("local", ScheduleSpec::new("job", 60, moment(0)), moment(0))
+        .unwrap();
+    drop(store);
+    let link = dir.path().join("dispatch-link.db");
+    std::os::unix::fs::symlink(&db, &link).unwrap();
+
+    let output = run(
+        dir.path(),
+        &link,
+        &["task", "schedule", "list", "--now", &stamp(0), "--json"],
+    );
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output.stderr));
+    let value: Value = serde_json::from_slice(&output.stdout).expect("json error");
+    assert_eq!(value["status"], "error");
+}
+
+#[test]
+fn schedule_list_redacts_control_characters_in_human_output() {
+    let dir = common::private_tempdir();
+    let db = dir.path().join("dispatch.db");
+    let store = SqliteDispatchStore::open(&db).unwrap();
+    store
+        .create_schedule(
+            "local",
+            ScheduleSpec::new("job\u{1b}[31m", 60, moment(0)),
+            moment(0),
+        )
+        .unwrap();
+    drop(store);
+
+    let human = run(
+        dir.path(),
+        &db,
+        &["task", "schedule", "list", "--now", &stamp(0)],
+    );
+    assert_success(&human);
+    let stdout = text(&human.stdout);
+    assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
+    assert!(
+        stdout.starts_with("schedule job\\u{1b}[31m interval 60s "),
+        "{stdout:?}"
+    );
+}
