@@ -249,10 +249,10 @@ pub use task::{
     build_task_spec, parse_labels, validate_user_routing_labels,
 };
 pub use vyane_broker::{
-    DeadLetterRecord, FailureClass, RetryPolicy, TokioWakeSleeper, ValidatedWakeEnvelope,
-    WAKE_MESSAGE_KIND, WakeAllowlist, WakeCategory, WakeDenyReason, WakeDispatch, WakeEnvelope,
-    WakePolicyConfig, WakePolicyError, WakeRequest, WakeSink, WakeSinkError, WakeSinkReceipt,
-    WakeSleeper, WakeStoreError,
+    DeadLetterRecord, FailureClass, RetryPolicy, SnapshotCommitOutcome, TokioWakeSleeper,
+    ValidatedWakeEnvelope, WAKE_MESSAGE_KIND, WakeAllowlist, WakeCategory, WakeDenyReason,
+    WakeDispatch, WakeEnvelope, WakePolicyConfig, WakePolicyError, WakeRequest, WakeSink,
+    WakeSinkError, WakeSinkReceipt, WakeSleeper, WakeStoreError, WakeStoreMetrics,
 };
 pub use vyane_config::{BrokerError, Policy, SecretBroker, SecretMaterial, SecurityPolicyConfig};
 pub use vyane_kernel::DispatchExecutionOptions;
@@ -264,6 +264,6 @@ pub use waiting::{
     waits_for_human_decision,
 };
 pub use wake::{
-    DEFAULT_WAKE_DELIVERY_TIMEOUT, DurableWakeConfig, DurableWakeError, DurableWakeService,
-    MAX_WAKE_DELIVERY_TIMEOUT, WakeReplayOutcome, WakeServiceOutcome,
+    DEFAULT_WAKE_DELIVERY_TIMEOUT, DurableWakeConfig, DurableWakeError, DurableWakeMetrics,
+    DurableWakeService, MAX_WAKE_DELIVERY_TIMEOUT, WakeReplayOutcome, WakeServiceOutcome,
 };
