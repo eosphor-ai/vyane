@@ -638,3 +638,305 @@ fn restored_policy_respects_smaller_limits() {
     assert_eq!(state.dedup[0].idempotency_key, "evt-2");
     assert_eq!(state.storm[0].admitted_at, vec![at(1)]);
 }
+
+// ---------------------------------------------------------------------------
+// Atomic rename commit boundary & post-rename directory fsync semantics
+// ---------------------------------------------------------------------------
+
+fn write_failing_dir_sync(
+    kind: io::ErrorKind,
+) -> impl FnOnce(&Path, &[u8]) -> Result<SnapshotCommitOutcome, WakeStoreError> {
+    move |path, bytes| {
+        write_private_snapshot_with(path, bytes, write_and_sync, replace_snapshot, |_parent| {
+            Err(SecureFileError::from(io::Error::new(
+                kind,
+                "injected parent dir fsync failure",
+            )))
+        })
+    }
+}
+
+#[test]
+fn write_private_snapshot_reports_synced_on_normal_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store_path(&dir, "snapshot.json");
+
+    let outcome = write_private_snapshot(&path, b"{}\n").unwrap();
+    assert_eq!(outcome, SnapshotCommitOutcome::Synced);
+    assert_eq!(std::fs::read(&path).unwrap(), b"{}\n");
+    assert_eq!(
+        private_problem(SecureTarget::Path(&path), None, false).unwrap(),
+        None
+    );
+    assert_eq!(entries_in(dir.path()), vec!["snapshot.json".to_string()]);
+}
+
+#[test]
+fn pre_rename_failures_preserve_disk_and_roll_back_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let dlq_path = store_path(&dir, "dead-letters.json");
+    let mut store = FileDeadLetterStore::load(&dlq_path, 4).unwrap();
+    let first = store.push_and_save(dead_letter("evt-1")).unwrap();
+    let disk_before = std::fs::read(&dlq_path).unwrap();
+    let next_id_before = store.queue().next_id();
+    let evicted_before = store.queue().evicted_count();
+
+    // Inject failure during temp-file write/sync (before rename).
+    let push_err = store
+        .push_and_save_with(dead_letter("evt-2"), |path, bytes| {
+            write_private_snapshot_with(
+                path,
+                bytes,
+                |_file, _bytes| {
+                    Err(WakeStoreError::Io {
+                        operation: "sync",
+                        source: io::Error::other("injected file sync failure"),
+                    })
+                },
+                replace_snapshot,
+                sync_parent_dir,
+            )
+        })
+        .unwrap_err();
+    assert!(matches!(
+        push_err,
+        WakeStoreError::Io {
+            operation: "sync",
+            ..
+        }
+    ));
+    assert_eq!(store.len(), 1);
+    assert_eq!(store.list()[0].id, first.id);
+    assert_eq!(store.queue().next_id(), next_id_before);
+    assert_eq!(store.queue().evicted_count(), evicted_before);
+    assert_eq!(std::fs::read(&dlq_path).unwrap(), disk_before);
+    assert_eq!(
+        entries_in(dir.path()),
+        vec!["dead-letters.json".to_string()],
+        "failed pre-rename write must clean up its temp file"
+    );
+
+    // Inject failure during atomic rename itself.
+    let remove_err = store
+        .remove_by_event_id_with("evt-1", |path, bytes| {
+            write_private_snapshot_with(
+                path,
+                bytes,
+                write_and_sync,
+                |_src, _dst| {
+                    Err(SecureFileError::from(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "injected rename failure",
+                    )))
+                },
+                sync_parent_dir,
+            )
+        })
+        .unwrap_err();
+    assert!(matches!(
+        remove_err,
+        WakeStoreError::Io {
+            operation: "rename",
+            ..
+        }
+    ));
+    assert_eq!(store.len(), 1);
+    assert_eq!(store.list()[0].id, first.id);
+    assert_eq!(std::fs::read(&dlq_path).unwrap(), disk_before);
+    assert_eq!(
+        entries_in(dir.path()),
+        vec!["dead-letters.json".to_string()],
+        "failed rename must clean up its temp file"
+    );
+
+    // Same pre-rename guarantee for FileWakePolicyStore: disk stays untouched
+    // and caller receives Err so rolling back in-memory WakePolicy is exact.
+    let policy_path = store_path(&dir, "policy.json");
+    let policy_store = FileWakePolicyStore::new(&policy_path);
+    let mut live_policy = policy();
+    assert!(evaluate(&mut live_policy, "evt-1", at(0)).is_allow());
+    policy_store.save(&live_policy).unwrap();
+    let policy_disk_before = std::fs::read(&policy_path).unwrap();
+
+    assert!(evaluate(&mut live_policy, "evt-2", at(10)).is_allow());
+    let policy_err = policy_store
+        .save_with(&live_policy, |path, bytes| {
+            write_private_snapshot_with(
+                path,
+                bytes,
+                write_and_sync,
+                |_src, _dst| Err(SecureFileError::from(io::Error::other("rename failed"))),
+                sync_parent_dir,
+            )
+        })
+        .unwrap_err();
+    assert!(matches!(
+        policy_err,
+        WakeStoreError::Io {
+            operation: "rename",
+            ..
+        }
+    ));
+    assert_eq!(std::fs::read(&policy_path).unwrap(), policy_disk_before);
+    let mut reloaded_policy = policy();
+    assert!(
+        policy_store
+            .load_into(&mut reloaded_policy, at(20))
+            .unwrap()
+    );
+    assert_eq!(reloaded_policy.dedup_len(), 1);
+    assert_eq!(
+        entries_in(dir.path()),
+        vec!["dead-letters.json".to_string(), "policy.json".to_string()]
+    );
+}
+
+#[test]
+fn post_rename_dir_sync_failure_keeps_dead_letter_memory_and_disk_in_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store_path(&dir, "dead-letters.json");
+    let mut store = FileDeadLetterStore::load(&path, 4).unwrap();
+    let first = store.push_and_save(dead_letter("evt-1")).unwrap();
+
+    // Direct save reports CommittedWithoutDirSync without failing the commit.
+    let outcome = store
+        .save_with(write_failing_dir_sync(io::ErrorKind::InvalidInput))
+        .unwrap();
+    assert_eq!(outcome, SnapshotCommitOutcome::CommittedWithoutDirSync);
+
+    // push_and_save: atomic rename committed evt-2 on disk, so dir-sync
+    // failure must NOT roll back in-memory state.
+    let second = store
+        .push_and_save_with(
+            dead_letter("evt-2"),
+            write_failing_dir_sync(io::ErrorKind::InvalidInput),
+        )
+        .unwrap();
+    assert_eq!(second.envelope.event_id, "evt-2");
+    assert_eq!(store.len(), 2);
+    let reloaded = FileDeadLetterStore::load(&path, 4).unwrap();
+    assert_eq!(reloaded.list(), store.list());
+    assert_eq!(reloaded.queue().next_id(), store.queue().next_id());
+    assert_eq!(
+        reloaded.queue().evicted_count(),
+        store.queue().evicted_count()
+    );
+
+    // Redaction and privacy invariants remain intact on the committed file.
+    let disk_text = std::fs::read_to_string(&path).unwrap();
+    assert!(!disk_text.contains(RAW_SECRET));
+    assert_eq!(
+        private_problem(SecureTarget::Path(&path), None, false).unwrap(),
+        None
+    );
+
+    // remove_by_event_id: atomic rename removed evt-1 on disk, so dir-sync
+    // failure (e.g., EIO / Other) must NOT re-insert evt-1 in memory.
+    let removed = store
+        .remove_by_event_id_with("evt-1", write_failing_dir_sync(io::ErrorKind::Other))
+        .unwrap();
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].id, first.id);
+    assert_eq!(store.len(), 1);
+    assert_eq!(store.list()[0].id, second.id);
+    let reloaded = FileDeadLetterStore::load(&path, 4).unwrap();
+    assert_eq!(reloaded.list(), store.list());
+
+    // remove(id): atomic rename removed evt-2 on disk, so dir-sync failure
+    // must keep memory empty to match disk.
+    let removed_second = store
+        .remove_with(
+            second.id,
+            write_failing_dir_sync(io::ErrorKind::PermissionDenied),
+        )
+        .unwrap();
+    assert_eq!(removed_second.map(|r| r.id), Some(second.id));
+    assert!(store.is_empty());
+    let reloaded = FileDeadLetterStore::load(&path, 4).unwrap();
+    assert!(reloaded.is_empty());
+    assert_eq!(
+        entries_in(dir.path()),
+        vec!["dead-letters.json".to_string()]
+    );
+}
+
+#[test]
+fn post_rename_dir_sync_failure_keeps_policy_store_memory_and_disk_in_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store_path(&dir, "policy.json");
+    let store = FileWakePolicyStore::new(&path);
+
+    let mut live_policy = policy();
+    assert!(evaluate(&mut live_policy, "evt-1", at(0)).is_allow());
+    store.save(&live_policy).unwrap();
+    let prior_state = live_policy.export_state();
+
+    // Forward commit: admit evt-2 and save with a failing post-rename dir sync.
+    // Because the rename already committed on disk, save succeeds so callers
+    // do not falsely roll back their in-memory WakePolicy.
+    assert!(evaluate(&mut live_policy, "evt-2", at(10)).is_allow());
+    let outcome = store
+        .save_with(&live_policy, write_failing_dir_sync(io::ErrorKind::Other))
+        .unwrap();
+    assert_eq!(outcome, SnapshotCommitOutcome::CommittedWithoutDirSync);
+
+    let mut reloaded = policy();
+    assert!(store.load_into(&mut reloaded, at(20)).unwrap());
+    assert_eq!(reloaded.dedup_len(), 2);
+    assert_eq!(
+        evaluate(&mut reloaded, "evt-2", at(30)),
+        WakeDecision::Deny {
+            reason: WakeDenyReason::Duplicate
+        }
+    );
+
+    // Rollback commit: save the rebuilt prior snapshot with a failing
+    // post-rename dir sync. Save still reports Ok so the caller commits the
+    // in-memory rollback instead of diverging from the already-renamed disk file.
+    let mut rolled_back = policy();
+    rolled_back
+        .restore_state(prior_state, at(0))
+        .expect("restore prior state");
+    let rollback_outcome = store
+        .save_with(
+            &rolled_back,
+            write_failing_dir_sync(io::ErrorKind::InvalidInput),
+        )
+        .unwrap();
+    assert_eq!(
+        rollback_outcome,
+        SnapshotCommitOutcome::CommittedWithoutDirSync
+    );
+
+    let mut reloaded_after_rollback = policy();
+    assert!(
+        store
+            .load_into(&mut reloaded_after_rollback, at(20))
+            .unwrap()
+    );
+    assert_eq!(reloaded_after_rollback.dedup_len(), 1);
+    assert!(evaluate(&mut reloaded_after_rollback, "evt-2", at(30)).is_allow());
+    assert_eq!(
+        private_problem(SecureTarget::Path(&path), None, false).unwrap(),
+        None
+    );
+    assert_eq!(entries_in(dir.path()), vec!["policy.json".to_string()]);
+}
+
+#[test]
+fn symlink_refusal_runs_before_rename_even_when_dir_sync_would_fail() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = store_path(&dir, "real.json");
+    write_raw(&real, b"{\"keep\":true}\n");
+    let before = std::fs::read(&real).unwrap();
+
+    let link = store_path(&dir, "link.json");
+    if try_symlink(&real, &link).is_none() {
+        eprintln!("skipping: symlinks are not available to this account");
+        return;
+    }
+
+    let err = write_failing_dir_sync(io::ErrorKind::Other)(&link, b"{}\n").unwrap_err();
+    assert!(matches!(err, WakeStoreError::Symlink));
+    assert_eq!(std::fs::read(&real).unwrap(), before);
+}

@@ -16,8 +16,13 @@
 //! * **No symlinks.** A symlink (or Windows junction) at the snapshot path is
 //!   refused on load and on save, and the file is opened without following one.
 //! * **Atomic.** A save writes a new private temporary file in the same
-//!   directory, syncs it, renames it over the snapshot, and syncs the
-//!   directory. A crash leaves either the old or the new snapshot.
+//!   directory, tightens its permissions, syncs the file, atomically renames
+//!   it over the snapshot, and then performs a best-effort parent directory
+//!   `fsync`. The atomic rename is the commit boundary: any failure before
+//!   rename leaves the existing snapshot untouched and rolls back in-memory
+//!   state; once rename succeeds, the new snapshot is committed on disk and a
+//!   parent directory sync failure is logged without rolling back in-memory
+//!   state. A crash leaves either the old or the new snapshot.
 //! * **Bounded and versioned.** The file size, record counts, and every text
 //!   field are bounded, and the schema name and version must match exactly.
 //! * **Fail-closed.** A malformed, oversized, wrong-version, non-private, or
@@ -213,23 +218,47 @@ impl FileDeadLetterStore {
     }
 
     /// Write the current queue to disk atomically.
+    ///
+    /// Any failure before the atomic rename leaves the existing snapshot
+    /// untouched and returns an error. Once the rename commits the new
+    /// snapshot on disk, parent directory `fsync` is best-effort.
     pub fn save(&self) -> Result<(), WakeStoreError> {
+        self.save_with(write_private_snapshot).map(|_| ())
+    }
+
+    fn save_with<F>(&self, write_snapshot: F) -> Result<SnapshotCommitOutcome, WakeStoreError>
+    where
+        F: FnOnce(&Path, &[u8]) -> Result<SnapshotCommitOutcome, WakeStoreError>,
+    {
         let bytes = encode_dead_letters(&self.queue)?;
-        write_private_snapshot(&self.path, &bytes)
+        write_snapshot(&self.path, &bytes)
     }
 
     /// Enqueue `item` (redacting its error summary, evicting the oldest
     /// record when full) and save.
     ///
-    /// When the save fails the in-memory queue is rolled back, so memory and
-    /// disk never disagree about an acknowledged record.
+    /// When saving fails before the atomic rename commits, the in-memory queue
+    /// is rolled back so memory and disk never disagree. Once the atomic
+    /// rename succeeds, the new snapshot is live on disk and a best-effort
+    /// parent directory `fsync` failure does not roll back in-memory state.
     pub fn push_and_save(
         &mut self,
         item: NewDeadLetter,
     ) -> Result<DeadLetterRecord, WakeStoreError> {
+        self.push_and_save_with(item, write_private_snapshot)
+    }
+
+    fn push_and_save_with<F>(
+        &mut self,
+        item: NewDeadLetter,
+        write_snapshot: F,
+    ) -> Result<DeadLetterRecord, WakeStoreError>
+    where
+        F: FnOnce(&Path, &[u8]) -> Result<SnapshotCommitOutcome, WakeStoreError>,
+    {
         let before = self.snapshot_queue();
         let record = self.queue.push(item);
-        if let Err(error) = self.save() {
+        if let Err(error) = self.save_with(write_snapshot) {
             self.queue = before;
             return Err(error);
         }
@@ -252,26 +281,63 @@ impl FileDeadLetterStore {
     /// Remove every record for `event_id` and save. Returns the removed
     /// records, oldest first. Nothing is written when none matched.
     ///
-    /// When the save fails the records are kept in memory as well.
+    /// When saving fails before the atomic rename commits, the records are
+    /// kept in memory as well. Once the atomic rename succeeds, the updated
+    /// snapshot is live on disk and a best-effort parent directory `fsync`
+    /// failure does not roll back in-memory state.
     pub fn remove_by_event_id(
         &mut self,
         event_id: &str,
     ) -> Result<Vec<DeadLetterRecord>, WakeStoreError> {
+        self.remove_by_event_id_with(event_id, write_private_snapshot)
+    }
+
+    fn remove_by_event_id_with<F>(
+        &mut self,
+        event_id: &str,
+        write_snapshot: F,
+    ) -> Result<Vec<DeadLetterRecord>, WakeStoreError>
+    where
+        F: FnOnce(&Path, &[u8]) -> Result<SnapshotCommitOutcome, WakeStoreError>,
+    {
         let ids: Vec<u64> = self
             .take_for_replay(event_id)
             .iter()
             .map(|record| record.id)
             .collect();
-        self.remove_ids(&ids)
+        self.remove_ids_with(&ids, write_snapshot)
     }
 
     /// Remove the record with `id` and save. Nothing is written when it is
     /// not present.
+    ///
+    /// Follows the same commit boundary as [`Self::remove_by_event_id`].
     pub fn remove(&mut self, id: u64) -> Result<Option<DeadLetterRecord>, WakeStoreError> {
-        Ok(self.remove_ids(&[id])?.into_iter().next())
+        self.remove_with(id, write_private_snapshot)
     }
 
-    fn remove_ids(&mut self, ids: &[u64]) -> Result<Vec<DeadLetterRecord>, WakeStoreError> {
+    fn remove_with<F>(
+        &mut self,
+        id: u64,
+        write_snapshot: F,
+    ) -> Result<Option<DeadLetterRecord>, WakeStoreError>
+    where
+        F: FnOnce(&Path, &[u8]) -> Result<SnapshotCommitOutcome, WakeStoreError>,
+    {
+        Ok(self
+            .remove_ids_with(&[id], write_snapshot)?
+            .into_iter()
+            .next())
+    }
+
+    fn remove_ids_with<F>(
+        &mut self,
+        ids: &[u64],
+        write_snapshot: F,
+    ) -> Result<Vec<DeadLetterRecord>, WakeStoreError>
+    where
+        F: FnOnce(&Path, &[u8]) -> Result<SnapshotCommitOutcome, WakeStoreError>,
+    {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -280,7 +346,7 @@ impl FileDeadLetterStore {
         if removed.is_empty() {
             return Ok(removed);
         }
-        if let Err(error) = self.save() {
+        if let Err(error) = self.save_with(write_snapshot) {
             self.queue = before;
             return Err(error);
         }
@@ -350,9 +416,27 @@ impl FileWakePolicyStore {
     }
 
     /// Write the live state of `policy` to disk atomically.
+    ///
+    /// Any failure before the atomic rename leaves the existing snapshot
+    /// untouched and returns an error so callers can roll back in-memory
+    /// policy state. Once the atomic rename succeeds, the new snapshot is live
+    /// on disk and a best-effort parent directory `fsync` failure is logged
+    /// without returning an error that would cause callers to falsely roll
+    /// back in-memory state.
     pub fn save(&self, policy: &WakePolicy) -> Result<(), WakeStoreError> {
+        self.save_with(policy, write_private_snapshot).map(|_| ())
+    }
+
+    fn save_with<F>(
+        &self,
+        policy: &WakePolicy,
+        write_snapshot: F,
+    ) -> Result<SnapshotCommitOutcome, WakeStoreError>
+    where
+        F: FnOnce(&Path, &[u8]) -> Result<SnapshotCommitOutcome, WakeStoreError>,
+    {
         let bytes = encode_policy_state(&policy.export_state())?;
-        write_private_snapshot(&self.path, &bytes)
+        write_snapshot(&self.path, &bytes)
     }
 }
 
@@ -449,7 +533,50 @@ fn read_private_snapshot(path: &Path) -> Result<Option<Vec<u8>>, WakeStoreError>
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn write_private_snapshot(path: &Path, bytes: &[u8]) -> Result<(), WakeStoreError> {
+/// Result of writing a private snapshot across the atomic rename commit
+/// boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotCommitOutcome {
+    /// The atomic rename succeeded and the parent directory `fsync` succeeded.
+    Synced,
+    /// The atomic rename succeeded (so disk holds the new snapshot), but the
+    /// subsequent best-effort parent directory `fsync` failed.
+    CommittedWithoutDirSync,
+}
+
+fn replace_snapshot(src: &Path, dst: &Path) -> Result<(), SecureFileError> {
+    replace(src, dst)
+}
+
+fn sync_parent_dir(parent: &Path) -> Result<(), SecureFileError> {
+    fsync_directory(parent)
+}
+
+fn write_private_snapshot(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<SnapshotCommitOutcome, WakeStoreError> {
+    write_private_snapshot_with(
+        path,
+        bytes,
+        write_and_sync,
+        replace_snapshot,
+        sync_parent_dir,
+    )
+}
+
+fn write_private_snapshot_with<W, R, S>(
+    path: &Path,
+    bytes: &[u8],
+    write_temp: W,
+    rename_temp: R,
+    sync_parent: S,
+) -> Result<SnapshotCommitOutcome, WakeStoreError>
+where
+    W: FnOnce(File, &[u8]) -> Result<(), WakeStoreError>,
+    R: FnOnce(&Path, &Path) -> Result<(), SecureFileError>,
+    S: FnOnce(&Path) -> Result<(), SecureFileError>,
+{
     if bytes.len() as u64 > MAX_WAKE_STORE_FILE_BYTES {
         return Err(WakeStoreError::TooLarge {
             limit: MAX_WAKE_STORE_FILE_BYTES,
@@ -477,15 +604,35 @@ fn write_private_snapshot(path: &Path, bytes: &[u8]) -> Result<(), WakeStoreErro
         PRIVATE_FILE_MODE,
     )
     .map_err(secure_error("create"))?;
-    let written = write_and_sync(file, bytes).and_then(|()| {
-        replace(&temp, path).map_err(secure_error("rename"))?;
-        Ok(())
-    });
-    if let Err(error) = written {
+    // Pre-commit phase: any failure before `rename_temp` leaves the target
+    // snapshot untouched so callers may safely roll back in-memory state.
+    let committed = write_temp(file, bytes)
+        .and_then(|()| rename_temp(&temp, path).map_err(secure_error("rename")));
+    if let Err(error) = committed {
         let _ = std::fs::remove_file(&temp);
         return Err(error);
     }
-    fsync_directory(&parent).map_err(secure_error("sync directory"))
+
+    // Commit boundary crossed: `rename_temp` has already replaced `path` with
+    // the file-synced private snapshot. Treat parent directory `fsync` as
+    // best-effort so callers never falsely roll back in-memory state after
+    // disk already committed.
+    match sync_parent(&parent) {
+        Ok(()) => Ok(SnapshotCommitOutcome::Synced),
+        Err(error) => {
+            log_post_rename_dir_sync_failure(&error);
+            Ok(SnapshotCommitOutcome::CommittedWithoutDirSync)
+        }
+    }
+}
+
+fn log_post_rename_dir_sync_failure(error: &SecureFileError) {
+    // Log only the coarse I/O error kind, never the path or stored contents.
+    tracing::warn!(
+        operation = "sync_directory",
+        error_kind = ?error.io_kind(),
+        "wake store snapshot committed by atomic rename, but parent directory fsync failed"
+    );
 }
 
 fn write_and_sync(mut file: File, bytes: &[u8]) -> Result<(), WakeStoreError> {
