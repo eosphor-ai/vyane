@@ -2763,7 +2763,13 @@ fn signal_group(pgid: i32, sig: i32) {
 /// scrubbed environment, its own process group on Unix, and a Windows Job
 /// Object that owns the whole process tree. Dropping the value kills that
 /// tree synchronously. [`Self::shutdown`] is the graceful path.
-pub(crate) struct ResidentChild {
+///
+/// [`Self::spawn_with_sandbox`] applies an optional [`SandboxWrapConfig`].
+/// `None` and a disabled configuration keep the original program and
+/// arguments. An enabled configuration is prepared before any child is
+/// created. Preparation failure does not start a process, and the error does
+/// not include argument text or environment values.
+pub struct ResidentChild {
     child: Child,
     guard: ProcessGroupDropGuard,
     program: String,
@@ -2771,6 +2777,9 @@ pub(crate) struct ResidentChild {
 
 impl ResidentChild {
     /// Spawn `program` with piped stdin, stdout, and stderr.
+    ///
+    /// This path does not apply a sandbox. [`Self::spawn_with_sandbox`] with
+    /// `None` is the same launch.
     pub(crate) async fn spawn(
         program: &str,
         args: &[String],
@@ -2778,7 +2787,29 @@ impl ResidentChild {
         env: &BTreeMap<String, String>,
         cancel: &CancellationToken,
     ) -> Result<Self> {
-        let mut cmd = harness_command(program, args, false, None)?;
+        Self::spawn_with_sandbox(program, args, cwd, env, cancel, None).await
+    }
+
+    /// Spawn `program` with piped stdin, stdout, and stderr.
+    ///
+    /// `None` and [`SandboxWrapConfig::disabled`] keep the original program and
+    /// arguments, the same launch as an unsandboxed resident child. An enabled
+    /// configuration is resolved through
+    /// [`prepare_sandboxed_command`] before any child is created. On macOS
+    /// that launches `/usr/bin/sandbox-exec` with the profile and the original
+    /// program as separate argv entries. On any other host, and when the
+    /// policy or the command is invalid, this returns an error and does not
+    /// start a process. The error names the failure and does not include
+    /// argument text or environment values.
+    pub async fn spawn_with_sandbox(
+        program: &str,
+        args: &[String],
+        cwd: Option<&std::path::Path>,
+        env: &BTreeMap<String, String>,
+        cancel: &CancellationToken,
+        sandbox: Option<&SandboxWrapConfig>,
+    ) -> Result<Self> {
+        let mut cmd = harness_command(program, args, false, sandbox)?;
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -2840,7 +2871,7 @@ impl ResidentChild {
     /// Wait up to `grace` for the child to exit on its own (the caller closes
     /// stdin first), then kill the whole tree and reap the direct child.
     /// Returns whether the tree was observed empty afterwards.
-    pub(crate) async fn shutdown(mut self, grace: Duration) -> Result<bool> {
+    pub async fn shutdown(mut self, grace: Duration) -> Result<bool> {
         let exited = match tokio::time::timeout(grace, self.child.wait()).await {
             Ok(result) => self.guard.leader_wait_returned(result).is_ok(),
             Err(_) => false,
@@ -2879,6 +2910,95 @@ impl ResidentChild {
             self.guard.disarm(empty);
         }
         reaped.map(|()| empty)
+    }
+
+    /// Drain both pipes and wait up to `grace` for the child to exit.
+    ///
+    /// A non-zero exit is [`CommandOutput`], not an error. If the child is
+    /// still running after `grace`, the process tree is killed and this
+    /// returns an error. That error does not include argument text or
+    /// environment values.
+    pub async fn collect_output(mut self, grace: Duration) -> Result<CommandOutput> {
+        drop(self.child.stdin.take());
+        let stdout_buf: SharedOutput = Arc::new(Mutex::new(Vec::new()));
+        let stderr_buf: SharedOutput = Arc::new(Mutex::new(Vec::new()));
+        let drain_out = spawn_drain(
+            self.child.stdout.take(),
+            Arc::clone(&stdout_buf),
+            UNBOUNDED_CAPTURE,
+        );
+        let drain_err = spawn_drain(
+            self.child.stderr.take(),
+            Arc::clone(&stderr_buf),
+            UNBOUNDED_CAPTURE,
+        );
+
+        let status = match tokio::time::timeout(grace, self.child.wait()).await {
+            Ok(result) => match self.guard.leader_wait_returned(result) {
+                Ok(status) => Some(status),
+                Err(source) => {
+                    let error = leader_identity_error(&self.program, source);
+                    let _ =
+                        wait_for_post_exit_drains(drain_out, drain_err, &self.guard, false).await;
+                    self.release_resident_tree().await;
+                    return Err(error);
+                }
+            },
+            Err(_) => None,
+        };
+
+        let reaped = if status.is_some() {
+            Ok(())
+        } else {
+            let outcome = terminate_and_reap(
+                &mut self.child,
+                self.guard.pgid(),
+                &self.program,
+                false,
+                &mut self.guard,
+            )
+            .await;
+            outcome.result.map(|_| ())
+        };
+        let _ = wait_for_post_exit_drains(drain_out, drain_err, &self.guard, false).await;
+        let stdout = captured_string(&stdout_buf).await;
+        let stderr = captured_string(&stderr_buf).await;
+        if reaped.is_ok() {
+            self.release_resident_tree().await;
+        }
+        reaped?;
+        let Some(status) = status else {
+            return Err(VyaneError::new(
+                ErrorKind::Timeout,
+                "resident child exceeded its time limit",
+            ));
+        };
+        Ok(CommandOutput {
+            exit_code: exit_code_of(status),
+            stdout,
+            stderr,
+        })
+    }
+
+    async fn release_resident_tree(&mut self) {
+        #[cfg(unix)]
+        let empty = match self.guard.pgid().filter(|pgid| *pgid > 0) {
+            Some(pgid) => terminate_residual_group(pgid).await,
+            None => true,
+        };
+        #[cfg(windows)]
+        let empty = match self.guard.job() {
+            Some(job) => {
+                if !job_is_empty(job) {
+                    let _ = job.terminate();
+                }
+                wait_for_job_exit(job, POST_KILL_SETTLE_GRACE).await
+            }
+            None => true,
+        };
+        #[cfg(not(any(unix, windows)))]
+        let empty = true;
+        self.guard.disarm(empty);
     }
 }
 
