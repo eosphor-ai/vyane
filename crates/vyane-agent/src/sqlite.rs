@@ -250,8 +250,19 @@ pub struct SqliteAgentStore {
 }
 
 struct LockedConnection<'store> {
+    // `connection` must precede `_op` so Rust drops and closes the SQLite
+    // handle completely before releasing the per-file process mutex.
     connection: Connection,
     _op: MutexGuard<'store, ()>,
+}
+
+impl<'store> LockedConnection<'store> {
+    fn new(connection: Connection, op: MutexGuard<'store, ()>) -> Self {
+        Self {
+            connection,
+            _op: op,
+        }
+    }
 }
 
 impl Deref for LockedConnection<'_> {
@@ -345,9 +356,9 @@ impl SqliteAgentStore {
     }
 
     fn initialize(&self) -> Result<()> {
-        let _op = acquire_op_lock(&self.op_lock);
+        let op = acquire_op_lock(&self.op_lock);
         prepare_database_path(&self.path)?;
-        let mut connection = open_database(&self.path)?;
+        let mut connection = LockedConnection::new(open_database(&self.path)?, op);
         connection.busy_timeout(BUSY_TIMEOUT)?;
         let found = user_version(&connection)?;
         if found > SCHEMA_VERSION {
@@ -356,10 +367,10 @@ impl SqliteAgentStore {
                 supported: SCHEMA_VERSION,
             });
         }
-        connection.pragma_update(None, "journal_mode", "WAL")?;
+        enable_wal(&connection)?;
         configure_connection(&connection)?;
         validate_database_files(&self.path)?;
-        let transaction = self.begin_locked_transaction(&mut connection)?;
+        let transaction = self.begin_locked_transaction(&mut connection.connection)?;
         let found = user_version(transaction.transaction())?;
         if found > SCHEMA_VERSION {
             return Err(AgentStoreError::UnsupportedSchema {
@@ -408,7 +419,7 @@ impl SqliteAgentStore {
 
     fn connection(&self) -> Result<LockedConnection<'_>> {
         let op = acquire_op_lock(&self.op_lock);
-        let connection = open_database(&self.path)?;
+        let connection = LockedConnection::new(open_database(&self.path)?, op);
         connection.busy_timeout(BUSY_TIMEOUT)?;
         configure_connection(&connection)?;
         let found = user_version(&connection)?;
@@ -420,10 +431,7 @@ impl SqliteAgentStore {
         }
         validate_schema_definition(&connection)?;
         validate_database_files(&self.path)?;
-        Ok(LockedConnection {
-            connection,
-            _op: op,
-        })
+        Ok(connection)
     }
 
     fn begin_locked_transaction<'connection>(
@@ -4239,6 +4247,36 @@ fn configure_connection(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Switch the database to WAL and require SQLite to report `wal` back.
+///
+/// `PRAGMA journal_mode = WAL` returns the resulting mode instead of failing
+/// when the VFS cannot use WAL, so the returned row is checked rather than
+/// discarded. Busy and locked errors are retried until [`BUSY_TIMEOUT`].
+fn enable_wal(connection: &Connection) -> Result<()> {
+    let deadline = Instant::now() + BUSY_TIMEOUT;
+    loop {
+        match connection
+            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0))
+        {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(_) => {
+                return Err(AgentStoreError::CorruptData(
+                    "agent database did not switch to WAL journal mode".into(),
+                ));
+            }
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if matches!(
+                    error.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 fn user_version(connection: &Connection) -> Result<u32> {
     let value: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     u32::try_from(value)
@@ -5221,15 +5259,69 @@ fn process_connection_lock(path: &Path) -> Result<Arc<Mutex<()>>> {
 /// `.` / `..` and relative vs absolute spellings. Symlink aliases are rejected
 /// later by `reject_symlink_components`. A failed normalization is returned as
 /// a store error; the raw path is never used as a fallback.
+///
+/// On Windows the path is first made absolute, which applies the Win32 rules
+/// that strip trailing dots and spaces from every component, so `x.sqlite3.`
+/// and `x.sqlite3` share a key. On Windows and macOS the key is then
+/// case-folded so case-varied spellings of one file share a mutex whether or
+/// not the file exists yet. Other platforms keep exact-case keys.
 fn connection_lock_key(path: &Path) -> Result<PathBuf> {
-    let parent = database_parent(path);
-    ensure_parent_directory(parent)?;
+    if path.file_name().is_none() {
+        return Err(AgentStoreError::InvalidInput(
+            "agent database path must include a file name".into(),
+        ));
+    }
+    #[cfg(windows)]
+    let absolute = std::path::absolute(path)?;
+    #[cfg(windows)]
+    let path = absolute.as_path();
     let Some(file_name) = path.file_name() else {
         return Err(AgentStoreError::InvalidInput(
             "agent database path must include a file name".into(),
         ));
     };
-    Ok(std::fs::canonicalize(parent)?.join(file_name))
+    let parent = database_parent(path);
+    ensure_parent_directory(parent)?;
+    Ok(fold_lock_key_case(
+        std::fs::canonicalize(parent)?.join(file_name),
+    ))
+}
+
+#[cfg(windows)]
+fn fold_lock_key_case(path: PathBuf) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+
+    if let Some(utf8) = path.to_str() {
+        return PathBuf::from(utf8.to_lowercase());
+    }
+    let mut folded = Vec::new();
+    for unit in path.as_os_str().encode_wide() {
+        if let Some(ch) = char::from_u32(u32::from(unit)) {
+            let mut buf = [0_u16; 2];
+            for lower in ch.to_lowercase() {
+                folded.extend_from_slice(lower.encode_utf16(&mut buf));
+            }
+        } else {
+            folded.push(unit);
+        }
+    }
+    PathBuf::from(std::ffi::OsString::from_wide(&folded))
+}
+
+#[cfg(target_os = "macos")]
+fn fold_lock_key_case(path: PathBuf) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+
+    if let Some(utf8) = path.to_str() {
+        return PathBuf::from(utf8.to_lowercase());
+    }
+    let bytes = path.as_os_str().as_bytes().to_ascii_lowercase();
+    PathBuf::from(std::ffi::OsString::from_vec(bytes))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn fold_lock_key_case(path: PathBuf) -> PathBuf {
+    path
 }
 
 fn database_parent(path: &Path) -> &Path {
@@ -6185,5 +6277,193 @@ mod windows_securefile_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+#[allow(clippy::unwrap_used)]
+mod lock_key_tests {
+    use std::sync::{Arc, Barrier};
+
+    use super::*;
+
+    fn private_tempdir() -> tempfile::TempDir {
+        let directory = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("restrict tempdir permissions");
+        }
+        #[cfg(windows)]
+        vyane_core::securefile::make_private(
+            directory.path(),
+            Some(vyane_core::securefile::PRIVATE_DIR_MODE),
+        )
+        .expect("restrict tempdir permissions");
+        directory
+    }
+
+    #[test]
+    fn lock_key_is_stable_before_and_after_database_creation() {
+        let directory = private_tempdir();
+        let path = directory
+            .path()
+            .join("uncreated")
+            .join("nested")
+            .join("agents.sqlite3");
+        let before = connection_lock_key(&path).unwrap();
+        let store = SqliteAgentStore::open(&path).unwrap();
+        let after = connection_lock_key(&path).unwrap();
+        assert_eq!(before, after);
+        drop(store);
+
+        assert!(matches!(
+            connection_lock_key(Path::new("")),
+            Err(AgentStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            connection_lock_key(&directory.path().join("..")),
+            Err(AgentStoreError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn lock_key_case_aliases_follow_platform_case_sensitivity() {
+        let directory = private_tempdir();
+        let lower = directory.path().join("agents.sqlite3");
+        let upper = directory.path().join("AGENTS.SQLITE3");
+        let mixed_parent = directory.path().join("Parent").join("agents.sqlite3");
+        let lower_parent = directory.path().join("parent").join("agents.sqlite3");
+
+        let lower_before = connection_lock_key(&lower).unwrap();
+        let upper_before = connection_lock_key(&upper).unwrap();
+        let mixed_parent_key = connection_lock_key(&mixed_parent).unwrap();
+        let lower_parent_key = connection_lock_key(&lower_parent).unwrap();
+
+        if cfg!(any(windows, target_os = "macos")) {
+            assert_eq!(lower_before, upper_before, "uncreated case alias");
+            assert_eq!(mixed_parent_key, lower_parent_key, "parent case alias");
+
+            let store = SqliteAgentStore::open(&upper).unwrap();
+            let alias = SqliteAgentStore::open(&lower).unwrap();
+            assert!(Arc::ptr_eq(&store.op_lock, &alias.op_lock));
+            assert_eq!(lower_before, connection_lock_key(&lower).unwrap());
+            assert_eq!(lower_before, connection_lock_key(&upper).unwrap());
+        } else {
+            assert_ne!(lower_before, upper_before, "exact-case keys on Linux");
+
+            let store = SqliteAgentStore::open(&upper).unwrap();
+            let other = SqliteAgentStore::open(&lower).unwrap();
+            assert!(!Arc::ptr_eq(&store.op_lock, &other.op_lock));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lock_key_collapses_windows_trailing_dot_aliases() {
+        let directory = private_tempdir();
+        let plain = directory.path().join("agents.sqlite3");
+        let dotted_file = directory.path().join("agents.sqlite3.");
+        let dotted_parent = directory.path().join("nested.").join("agents.sqlite3");
+        let plain_parent = directory.path().join("nested").join("agents.sqlite3");
+
+        assert_eq!(
+            connection_lock_key(&plain).unwrap(),
+            connection_lock_key(&dotted_file).unwrap()
+        );
+        assert_eq!(
+            connection_lock_key(&plain_parent).unwrap(),
+            connection_lock_key(&dotted_parent).unwrap()
+        );
+
+        let store = SqliteAgentStore::open(&plain).unwrap();
+        let alias = process_connection_lock(&dotted_file).unwrap();
+        assert!(Arc::ptr_eq(&store.op_lock, &alias));
+    }
+
+    #[test]
+    fn concurrent_aliased_stores_open_and_close_without_deadlock() {
+        let directory = private_tempdir();
+        std::fs::create_dir(directory.path().join("nested")).unwrap();
+        let mut aliases = vec![
+            directory.path().join("agents.sqlite3"),
+            directory.path().join(".").join("agents.sqlite3"),
+            directory
+                .path()
+                .join("nested")
+                .join("..")
+                .join("agents.sqlite3"),
+        ];
+        if cfg!(any(windows, target_os = "macos")) {
+            aliases.push(directory.path().join("AGENTS.SQLITE3"));
+        }
+        let seed = SqliteAgentStore::open(&aliases[0]).unwrap();
+
+        let threads = aliases.len() * 2;
+        let barrier = Arc::new(Barrier::new(threads));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handles: Vec<_> = (0..threads)
+            .map(|index| {
+                let path = aliases[index % aliases.len()].clone();
+                let barrier = Arc::clone(&barrier);
+                let done_tx = done_tx.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..5 {
+                        let store = SqliteAgentStore::open(&path).unwrap();
+                        store.audit_integrity().unwrap();
+                        drop(store);
+                    }
+                    done_tx.send(()).unwrap();
+                })
+            })
+            .collect();
+        drop(done_tx);
+        for _ in 0..threads {
+            done_rx
+                .recv_timeout(Duration::from_secs(60))
+                .expect("aliased stores must not deadlock");
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        seed.audit_integrity().unwrap();
+    }
+
+    #[test]
+    fn locked_connection_closes_sqlite_handle_before_releasing_process_lock() {
+        let directory = private_tempdir();
+        let path = directory.path().join("drop-order.sqlite3");
+        let store = SqliteAgentStore::open(&path).unwrap();
+
+        let held = store.connection().unwrap();
+        held.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+        let waiter_lock = Arc::clone(&store.op_lock);
+        let waiter_path = path.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            let _guard = acquire_op_lock(&waiter_lock);
+            // Releasing `_op` before closing `Connection` would let this
+            // zero-timeout `BEGIN EXCLUSIVE` race the still-open handle.
+            let raw = Connection::open_with_flags(
+                &waiter_path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+            .unwrap();
+            raw.busy_timeout(Duration::ZERO).unwrap();
+            raw.execute_batch("BEGIN EXCLUSIVE")
+                .expect("exclusive lock must be free once op_lock is released");
+            raw.execute_batch("ROLLBACK").unwrap();
+        });
+
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(25));
+        drop(held);
+        waiter.join().unwrap();
     }
 }
