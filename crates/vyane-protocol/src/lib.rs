@@ -16,7 +16,8 @@
 //! validation and the default-off `VYANE_ACP_MCP_HTTP` gate on top of it.
 //!
 //! [`a2a_http`] speaks the public A2A JSON-RPC task methods over HTTP,
-//! including bounded `tasks/sendSubscribe` event streams, and serves a
+//! including bounded `tasks/sendSubscribe` and `tasks/resubscribe` event
+//! streams, and serves a
 //! loopback Agent Card. It does not implement the local mailbox CLI.
 
 pub mod a2a_http;
@@ -36,12 +37,12 @@ mod wire;
 
 pub use a2a_http::{
     A2A_AGENT_CARD_PATH, A2A_ERROR_TASK_NOT_CANCELABLE, A2A_ERROR_TASK_NOT_FOUND,
-    A2A_METHOD_TASKS_CANCEL, A2A_METHOD_TASKS_GET, A2A_METHOD_TASKS_SEND,
-    A2A_METHOD_TASKS_SEND_SUBSCRIBE, A2A_RPC_PATH, A2aHttpClient, A2aHttpError, A2aHttpServer,
-    A2aHttpServerConfig, A2aHttpServerError, A2aSseDecoder, A2aStreamEvent, A2aStreamEventSource,
-    A2aStreamLimits, A2aTaskError, A2aTaskEventStream, A2aTaskHandler, AgentAuthentication,
-    AgentCapabilities, AgentCard, AgentProvider, AgentSkill, Artifact,
-    DEFAULT_A2A_STREAM_MAX_EVENT_BYTES, DEFAULT_A2A_STREAM_MAX_EVENTS,
+    A2A_METHOD_TASKS_CANCEL, A2A_METHOD_TASKS_GET, A2A_METHOD_TASKS_RESUBSCRIBE,
+    A2A_METHOD_TASKS_SEND, A2A_METHOD_TASKS_SEND_SUBSCRIBE, A2A_RPC_PATH, A2aHttpClient,
+    A2aHttpError, A2aHttpServer, A2aHttpServerConfig, A2aHttpServerError, A2aSseDecoder,
+    A2aStreamEvent, A2aStreamEventSource, A2aStreamLimits, A2aTaskError, A2aTaskEventStream,
+    A2aTaskHandler, AgentAuthentication, AgentCapabilities, AgentCard, AgentProvider, AgentSkill,
+    Artifact, DEFAULT_A2A_STREAM_MAX_EVENT_BYTES, DEFAULT_A2A_STREAM_MAX_EVENTS,
     DEFAULT_A2A_STREAM_MAX_TOTAL_BYTES, FileContent, JSON_RPC_INTERNAL_ERROR,
     JSON_RPC_INVALID_PARAMS, JSON_RPC_INVALID_REQUEST, JSON_RPC_METHOD_NOT_FOUND,
     JSON_RPC_PARSE_ERROR, MAX_A2A_HTTP_BODY_BYTES, MemoryTaskHandler, Message, MessageRole, Part,

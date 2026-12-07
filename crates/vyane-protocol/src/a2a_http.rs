@@ -1,7 +1,7 @@
 //! Authenticated HTTP transport for the public A2A JSON-RPC task methods.
 //!
-//! The client calls `tasks/send`, `tasks/get`, `tasks/cancel`, and
-//! `tasks/sendSubscribe`, and reads an Agent Card from `/.well-known/agent.json`. By default it dials only
+//! The client calls `tasks/send`, `tasks/get`, `tasks/cancel`,
+//! `tasks/sendSubscribe`, and `tasks/resubscribe`, and reads an Agent Card from `/.well-known/agent.json`. By default it dials only
 //! `127.0.0.1`, `localhost` (pinned to `127.0.0.1`), and `[::1]`. An explicit
 //! host allowlist may add other hosts, and those hosts are accepted only over
 //! `https`. Userinfo, query strings, fragments, redirects, and environment
@@ -14,9 +14,9 @@
 //! optional port 1-65535). A missing or repeated `Host` is 400, and any other
 //! host is 403. The server stores tasks in memory for the life of the process.
 //!
-//! `tasks/sendSubscribe` streams bounded `text/event-stream` events in both
-//! directions; see [`A2aSseDecoder`] and [`A2aStreamLimits`]. Push
-//! notifications and `tasks/resubscribe` are not implemented.
+//! `tasks/sendSubscribe` and `tasks/resubscribe` stream bounded
+//! `text/event-stream` events in both directions; see [`A2aSseDecoder`] and
+//! [`A2aStreamLimits`]. Push notifications are not implemented.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -41,8 +41,8 @@ use vyane_core::Secret;
 mod stream;
 
 pub use stream::{
-    A2A_METHOD_TASKS_SEND_SUBSCRIBE, A2aSseDecoder, A2aStreamEvent, A2aStreamEventSource,
-    A2aStreamLimits, A2aTaskEventStream, DEFAULT_A2A_STREAM_MAX_EVENT_BYTES,
+    A2A_METHOD_TASKS_RESUBSCRIBE, A2A_METHOD_TASKS_SEND_SUBSCRIBE, A2aSseDecoder, A2aStreamEvent,
+    A2aStreamEventSource, A2aStreamLimits, A2aTaskEventStream, DEFAULT_A2A_STREAM_MAX_EVENT_BYTES,
     DEFAULT_A2A_STREAM_MAX_EVENTS, DEFAULT_A2A_STREAM_MAX_TOTAL_BYTES, TaskArtifactUpdateEvent,
     TaskStatusUpdateEvent, decode_jsonrpc_stream_event, encode_jsonrpc_stream_event,
 };
@@ -500,8 +500,8 @@ pub enum A2aTaskError {
     Internal,
 }
 
-/// In-memory `tasks/send`, `tasks/get`, `tasks/cancel`, and
-/// `tasks/sendSubscribe` dispatcher.
+/// In-memory `tasks/send`, `tasks/get`, `tasks/cancel`,
+/// `tasks/sendSubscribe`, and `tasks/resubscribe` dispatcher.
 pub trait A2aTaskHandler: Send + Sync {
     /// Submit a new task or append a message to a non-terminal task.
     fn send_task(&self, params: TaskSendParams) -> Result<Task, A2aTaskError>;
@@ -527,6 +527,25 @@ pub trait A2aTaskHandler: Send + Sync {
         params: TaskSendParams,
     ) -> Result<A2aStreamEventSource, A2aTaskError> {
         self.send_task(params).map(stream::snapshot_events)
+    }
+
+    /// Return the update events of an existing task for `tasks/resubscribe`.
+    ///
+    /// The server validates the task id before calling this method, then
+    /// applies the same per-event validation, caps, and deadline as
+    /// `tasks/sendSubscribe`. The default calls [`A2aTaskHandler::get_task`]
+    /// without history and replays the snapshot: one artifact event per
+    /// artifact, then one final status event.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`A2aTaskHandler::get_task`].
+    fn resubscribe_task(&self, params: TaskIdParams) -> Result<A2aStreamEventSource, A2aTaskError> {
+        self.get_task(TaskGetParams {
+            id: params.id,
+            history_length: None,
+        })
+        .map(stream::snapshot_events)
     }
 }
 
@@ -1025,14 +1044,16 @@ impl A2aHttpServerConfig {
         Ok(self)
     }
 
-    /// Set the caps applied to each `tasks/sendSubscribe` response.
+    /// Set the caps applied to each `tasks/sendSubscribe` and
+    /// `tasks/resubscribe` response.
     #[must_use]
     pub const fn with_stream_limits(mut self, limits: A2aStreamLimits) -> Self {
         self.stream_limits = limits;
         self
     }
 
-    /// Set the longest time one `tasks/sendSubscribe` response may stay open.
+    /// Set the longest time one `tasks/sendSubscribe` or `tasks/resubscribe`
+    /// response may stay open.
     ///
     /// The default is 300 seconds. When it passes, the server writes one
     /// JSON-RPC error event and closes the connection.
@@ -1057,7 +1078,8 @@ impl A2aHttpServerConfig {
 /// `[::1]`, optional valid port); a missing or repeated `Host` is 400 and any
 /// other host is 403. A present `Origin` must be an exact loopback HTTP
 /// origin, otherwise the response is 403. Bodies above the configured cap
-/// receive 413. `tasks/sendSubscribe` passes the same checks, then answers
+/// receive 413. `tasks/sendSubscribe` and `tasks/resubscribe` pass the same
+/// checks, then answer
 /// with a close-delimited `text/event-stream` body bounded by the configured
 /// [`A2aStreamLimits`] and stream timeout.
 pub struct A2aHttpServer {
@@ -1184,6 +1206,7 @@ fn is_task_method(method: &str) -> bool {
             | A2A_METHOD_TASKS_GET
             | A2A_METHOD_TASKS_CANCEL
             | A2A_METHOD_TASKS_SEND_SUBSCRIBE
+            | A2A_METHOD_TASKS_RESUBSCRIBE
     )
 }
 
@@ -2354,6 +2377,12 @@ fn dispatch_jsonrpc(handler: &Arc<dyn A2aTaskHandler>, body: &[u8]) -> Reply {
     };
     if method == A2A_METHOD_TASKS_SEND_SUBSCRIBE {
         return match stream::subscribe(handler, id, params) {
+            Ok(reply) => Reply::Stream(reply),
+            Err((id, code, message)) => jsonrpc_response(200, "OK", id, code, message).into(),
+        };
+    }
+    if method == A2A_METHOD_TASKS_RESUBSCRIBE {
+        return match stream::resubscribe(handler, id, params) {
             Ok(reply) => Reply::Stream(reply),
             Err((id, code, message)) => jsonrpc_response(200, "OK", id, code, message).into(),
         };
