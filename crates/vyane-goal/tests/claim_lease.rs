@@ -823,3 +823,737 @@ fn pause_releases_the_lease_and_resumed_goals_are_unleased() {
     assert_eq!(reclaimed.claimed_by.as_deref(), Some("worker-2"));
     assert_eq!(reclaimed.claim_generation, 2);
 }
+
+// --- same-process multi-instance contention & VFS lock safety --------------
+
+const CLAIM_CHILD_MODE_ENV: &str = "VYANE_GOAL_CLAIM_CHILD_MODE";
+const CLAIM_CHILD_DB_ENV: &str = "VYANE_GOAL_CLAIM_CHILD_DB";
+const CLAIM_CHILD_WORKER_ENV: &str = "VYANE_GOAL_CLAIM_CHILD_WORKER";
+
+#[test]
+fn same_process_goal_connections_serialize_across_aliased_and_readonly_handles() {
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Duration;
+
+    struct ExternalWriterGuard(Option<Connection>);
+    impl Drop for ExternalWriterGuard {
+        fn drop(&mut self) {
+            if let Some(connection) = self.0.take() {
+                let _ = connection.execute_batch("ROLLBACK");
+                drop(connection);
+            }
+        }
+    }
+
+    let directory = common::private_tempdir();
+    std::fs::create_dir(directory.path().join("nested")).expect("create nested alias directory");
+    let direct = directory.path().join("goals.sqlite3");
+    let dotted = directory.path().join(".").join("goals.sqlite3");
+    let via_parent = directory
+        .path()
+        .join("nested")
+        .join("..")
+        .join("goals.sqlite3");
+    #[cfg(any(windows, target_os = "macos"))]
+    let mixed_case = directory.path().join("Goals.SQLITE3");
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let mixed_case = directory.path().join(".").join(".").join("goals.sqlite3");
+    let other = directory.path().join("other.sqlite3");
+
+    let base = timestamp(1_700_000_000);
+    let store_direct = SqliteGoalStore::open(&direct).expect("open direct goal store");
+    let store_via_parent = SqliteGoalStore::open(&via_parent).expect("open parent-aliased store");
+    let store_readonly =
+        SqliteGoalStore::open_readonly(&mixed_case).expect("open readonly aliased store");
+    let store_other = SqliteGoalStore::open(&other).expect("open distinct goal store");
+
+    queued_goal(&store_direct, "seeded-1", base);
+    queued_goal(&store_other, "other-1", base);
+
+    let external_connection = Connection::open(&direct).expect("open external writer connection");
+    external_connection
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("hold external WAL writer lock");
+    let mut external_guard = ExternalWriterGuard(Some(external_connection));
+
+    let (writer_started_tx, writer_started_rx) = std::sync::mpsc::channel();
+    let (writer_done_tx, writer_done_rx) = std::sync::mpsc::channel();
+    let writer_store = store_direct.clone();
+    let writer = std::thread::spawn(move || {
+        writer_started_tx.send(()).expect("signal writer start");
+        let claimed = writer_store.claim(
+            OWNER,
+            "seeded-1",
+            "worker-a",
+            TTL,
+            base + TimeDelta::seconds(1),
+        );
+        writer_done_tx.send(claimed).expect("send writer result");
+    });
+    writer_started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer thread started");
+    // Give the writer thread a moment to enter `SqliteGoalStore::connection`
+    // and block on `BEGIN IMMEDIATE` inside SQLite's busy handler.
+    std::thread::sleep(Duration::from_millis(60));
+
+    // A distinct database file must remain completely independent and unblocked.
+    let other_claimed = store_other
+        .claim(
+            OWNER,
+            "other-1",
+            "worker-other",
+            TTL,
+            base + TimeDelta::seconds(1),
+        )
+        .expect("distinct goal database must not share the same-process lock");
+    assert_eq!(other_claimed.claim_generation, 1);
+
+    let (rw_read_tx, rw_read_rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        rw_read_tx
+            .send(store_via_parent.get(OWNER, "seeded-1"))
+            .expect("send aliased read result");
+    });
+    let rw_read_overlap = rw_read_rx.recv_timeout(Duration::from_millis(80));
+
+    let (ro_read_tx, ro_read_rx) = std::sync::mpsc::channel();
+    let ro_reader = std::thread::spawn(move || {
+        ro_read_tx
+            .send(store_readonly.get(OWNER, "seeded-1"))
+            .expect("send readonly read result");
+    });
+    let ro_read_overlap = ro_read_rx.recv_timeout(Duration::from_millis(80));
+
+    let (reopen_tx, reopen_rx) = std::sync::mpsc::channel();
+    let reopener = std::thread::spawn(move || {
+        reopen_tx
+            .send(SqliteGoalStore::open(&dotted).map(|_| ()))
+            .expect("send reopen result");
+    });
+    let reopen_overlap = reopen_rx.recv_timeout(Duration::from_millis(80));
+
+    let (ro_open_tx, ro_open_rx) = std::sync::mpsc::channel();
+    let ro_open_path = directory
+        .path()
+        .join("nested")
+        .join("..")
+        .join("goals.sqlite3");
+    let ro_reopener = std::thread::spawn(move || {
+        ro_open_tx
+            .send(SqliteGoalStore::open_readonly(&ro_open_path).map(|_| ()))
+            .expect("send readonly reopen result");
+    });
+    let ro_open_overlap = ro_open_rx.recv_timeout(Duration::from_millis(80));
+
+    // Release the external writer before asserting so all spawned threads drain
+    // cleanly even when a pre-fix baseline fails the overlap assertions below.
+    drop(external_guard.0.take());
+
+    assert!(
+        matches!(rw_read_overlap, Err(RecvTimeoutError::Timeout)),
+        "aliased same-process read opened an overlapping SQLite connection while another handle was live: {rw_read_overlap:?}"
+    );
+    assert!(
+        matches!(ro_read_overlap, Err(RecvTimeoutError::Timeout)),
+        "readonly same-process read opened an overlapping SQLite connection while another handle was live: {ro_read_overlap:?}"
+    );
+    assert!(
+        matches!(reopen_overlap, Err(RecvTimeoutError::Timeout)),
+        "aliased same-process open ran while another handle to the same database was live: {reopen_overlap:?}"
+    );
+    assert!(
+        matches!(ro_open_overlap, Err(RecvTimeoutError::Timeout)),
+        "readonly same-process open ran while another handle to the same database was live: {ro_open_overlap:?}"
+    );
+
+    let claimed = writer_done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer must complete after external lock releases")
+        .expect("writer claim must succeed");
+    assert_eq!(claimed.claim_generation, 1);
+
+    let rw_loaded = rw_read_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("aliased read must unblock once held connection closes")
+        .expect("aliased read succeeded")
+        .expect("seeded goal exists");
+    assert_eq!(rw_loaded.claim_generation, 1);
+
+    let ro_loaded = ro_read_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("readonly read must unblock once held connection closes")
+        .expect("readonly read succeeded")
+        .expect("seeded goal exists");
+    assert_eq!(ro_loaded.claim_generation, 1);
+
+    reopen_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("aliased open must unblock once held connection closes")
+        .expect("aliased open succeeded");
+    ro_open_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("readonly open must unblock once held connection closes")
+        .expect("readonly open succeeded");
+
+    writer.join().expect("join writer");
+    reader.join().expect("join aliased reader");
+    ro_reader.join().expect("join readonly reader");
+    reopener.join().expect("join reopener");
+    ro_reopener.join().expect("join readonly reopener");
+}
+
+fn aliased_goal_db_paths(directory: &std::path::Path, count: usize) -> Vec<std::path::PathBuf> {
+    let nested = directory.join("nested");
+    if !nested.exists() {
+        std::fs::create_dir(&nested).expect("create nested alias directory");
+    }
+    let direct = directory.join("goals.sqlite3");
+    let dotted = directory.join(".").join("goals.sqlite3");
+    let via_parent = directory.join("nested").join("..").join("goals.sqlite3");
+    #[cfg(any(windows, target_os = "macos"))]
+    let mixed_case = directory.join("Goals.SQLITE3");
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let mixed_case = directory.join(".").join(".").join("goals.sqlite3");
+
+    let variants = [direct, dotted, via_parent, mixed_case];
+    (0..count)
+        .map(|index| variants[index % variants.len()].clone())
+        .collect()
+}
+
+fn run_contenders_from_paths<T, F>(
+    paths: Vec<std::path::PathBuf>,
+    action: F,
+) -> Vec<vyane_goal::Result<T>>
+where
+    T: Send + 'static,
+    F: Fn(usize, &SqliteGoalStore) -> vyane_goal::Result<T> + Send + Sync + 'static,
+{
+    let barrier = std::sync::Arc::new(Barrier::new(paths.len()));
+    let action = std::sync::Arc::new(action);
+    let handles = paths
+        .into_iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let barrier = std::sync::Arc::clone(&barrier);
+            let action = std::sync::Arc::clone(&action);
+            std::thread::spawn(move || {
+                let opened = SqliteGoalStore::open(path);
+                // Every contender must arrive at the barrier even if setup
+                // failed; unwrapping before `wait()` strands peer threads.
+                barrier.wait();
+                let store = opened?;
+                action(index, &store)
+            })
+        })
+        .collect::<Vec<_>>();
+    handles
+        .into_iter()
+        .map(|handle| handle.join().expect("contender thread panicked"))
+        .collect()
+}
+
+#[test]
+fn contender_open_failure_releases_barrier_and_propagates_error_without_hanging() {
+    const CONTENDERS: usize = 8;
+    let (directory, store) = fixture();
+    let base = timestamp(1_700_000_000);
+    queued_goal(&store, "barrier-goal", base);
+
+    let invalid_dir_as_db = directory.path().join("not-a-regular-file.sqlite3");
+    std::fs::create_dir(&invalid_dir_as_db).expect("create directory fixture");
+
+    let mut paths = aliased_goal_db_paths(directory.path(), CONTENDERS);
+    paths[3] = invalid_dir_as_db;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let runner = std::thread::spawn(move || {
+        let results = run_contenders_from_paths(paths, move |index, contender_store| {
+            contender_store.claim(
+                OWNER,
+                "barrier-goal",
+                &format!("worker-{index}"),
+                TTL,
+                base + TimeDelta::seconds(1),
+            )
+        });
+        tx.send(results).expect("report contender outcomes");
+    });
+
+    let results = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("contender open failure must not strand peer threads at the barrier");
+    runner.join().expect("join contender runner");
+
+    assert!(
+        matches!(
+            results[3],
+            Err(GoalStoreError::InvalidInput(_) | GoalStoreError::Io(_))
+        ),
+        "expected open failure on directory fixture, got {:?}",
+        results[3]
+    );
+    let winners = results.iter().filter(|result| result.is_ok()).count();
+    assert_eq!(winners, 1, "expected exactly one claim winner: {results:?}");
+    let expected_rejections = results
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != 3)
+        .filter(|(_, result)| {
+            matches!(
+                result,
+                Err(GoalStoreError::LeaseHeld { .. } | GoalStoreError::InvalidStatus { .. })
+            )
+        })
+        .count();
+    assert_eq!(
+        expected_rejections,
+        CONTENDERS - 2,
+        "unexpected non-winner errors: {results:?}"
+    );
+}
+
+#[test]
+fn concurrent_claims_and_reclaims_from_separate_aliased_stores_have_one_winner() {
+    const CONTENDERS: usize = 12;
+    const ROUNDS: i64 = 5;
+
+    let (directory, store) = fixture();
+    let base = timestamp(1_700_000_000);
+
+    for round in 0..ROUNDS {
+        let goal_id = format!("aliased-contested-{round}");
+        let created_at = base + TimeDelta::seconds(round * 200);
+        queued_goal(&store, &goal_id, created_at);
+
+        let claim_goal_id = goal_id.clone();
+        let claim_at = created_at + TimeDelta::seconds(1);
+        let claim_results = run_contenders_from_paths(
+            aliased_goal_db_paths(directory.path(), CONTENDERS),
+            move |index, contender_store| {
+                contender_store.claim(
+                    OWNER,
+                    &claim_goal_id,
+                    &format!("worker-{index}"),
+                    TTL,
+                    claim_at,
+                )
+            },
+        );
+        let claim_winners: Vec<_> = claim_results
+            .iter()
+            .filter_map(|result| result.as_ref().ok())
+            .collect();
+        assert_eq!(
+            claim_winners.len(),
+            1,
+            "round {round} claim must have one winner: {claim_results:?}"
+        );
+        assert_eq!(claim_winners[0].claim_generation, 1);
+        for result in &claim_results {
+            if let Err(error) = result {
+                assert!(
+                    matches!(
+                        error,
+                        GoalStoreError::LeaseHeld { .. } | GoalStoreError::InvalidStatus { .. }
+                    ),
+                    "round {round} unexpected claim error: {error:?}"
+                );
+            }
+        }
+
+        let reclaim_goal_id = goal_id.clone();
+        let reclaim_at = claim_at + TimeDelta::seconds(61);
+        let reclaim_results = run_contenders_from_paths(
+            aliased_goal_db_paths(directory.path(), CONTENDERS),
+            move |index, contender_store| {
+                contender_store.reclaim(
+                    OWNER,
+                    &reclaim_goal_id,
+                    &format!("reclaimer-{index}"),
+                    TTL,
+                    reclaim_at,
+                )
+            },
+        );
+        let reclaim_winners: Vec<_> = reclaim_results
+            .iter()
+            .filter_map(|result| result.as_ref().ok())
+            .collect();
+        assert_eq!(
+            reclaim_winners.len(),
+            1,
+            "round {round} reclaim must have one winner: {reclaim_results:?}"
+        );
+        assert_eq!(reclaim_winners[0].claim_generation, 2);
+        for result in &reclaim_results {
+            if let Err(error) = result {
+                assert!(
+                    matches!(error, GoalStoreError::LeaseHeld { .. }),
+                    "round {round} unexpected reclaim error: {error:?}"
+                );
+            }
+        }
+
+        let ro = SqliteGoalStore::open_readonly(directory.path().join("goals.sqlite3"))
+            .expect("open readonly goal store");
+        let events = ro.events(OWNER, &goal_id).expect("read events");
+        assert_eq!(
+            events.iter().map(|event| event.kind).collect::<Vec<_>>(),
+            [
+                GoalEventKind::Created,
+                GoalEventKind::Claimed,
+                GoalEventKind::Reclaimed,
+            ]
+        );
+    }
+}
+
+#[test]
+fn two_child_processes_claiming_the_same_goal_have_one_winner() {
+    let (directory, store) = fixture();
+    let path = directory.path().join("goals.sqlite3");
+    let base = timestamp(1_700_000_000);
+    queued_goal(&store, "cross-process-goal", base);
+
+    let exe = std::env::current_exe().expect("resolve test executable");
+    let mut first = std::process::Command::new(&exe)
+        .args(["--exact", "goal_claim_child_process_helper", "--nocapture"])
+        .env(CLAIM_CHILD_MODE_ENV, "claim")
+        .env(CLAIM_CHILD_DB_ENV, &path)
+        .env(CLAIM_CHILD_WORKER_ENV, "child-a")
+        .spawn()
+        .expect("spawn first child");
+    let mut second = std::process::Command::new(&exe)
+        .args(["--exact", "goal_claim_child_process_helper", "--nocapture"])
+        .env(CLAIM_CHILD_MODE_ENV, "claim")
+        .env(CLAIM_CHILD_DB_ENV, &path)
+        .env(CLAIM_CHILD_WORKER_ENV, "child-b")
+        .spawn()
+        .expect("spawn second child");
+
+    let first_code = first.wait().expect("wait first child").code();
+    let second_code = second.wait().expect("wait second child").code();
+    let mut codes = [first_code, second_code];
+    codes.sort();
+    assert_eq!(
+        codes,
+        [Some(0), Some(42)],
+        "expected one cross-process claim winner (0) and one lease-rejected loser (42)"
+    );
+
+    let record = store
+        .get(OWNER, "cross-process-goal")
+        .expect("get goal")
+        .expect("goal exists");
+    assert_eq!(record.claim_generation, 1);
+    assert!(matches!(
+        record.claimed_by.as_deref(),
+        Some("child-a" | "child-b")
+    ));
+}
+
+#[test]
+fn goal_claim_child_process_helper() {
+    let Some(mode) = std::env::var_os(CLAIM_CHILD_MODE_ENV) else {
+        return;
+    };
+    assert_eq!(mode.to_str(), Some("claim"));
+    let path = std::path::PathBuf::from(
+        std::env::var_os(CLAIM_CHILD_DB_ENV).expect("goal child database path"),
+    );
+    let worker = std::env::var(CLAIM_CHILD_WORKER_ENV).expect("goal child worker");
+    let store = SqliteGoalStore::open(path).expect("open child goal store");
+    let at = timestamp(1_700_000_001);
+    match store.claim(OWNER, "cross-process-goal", &worker, TTL, at) {
+        Ok(_) => {}
+        Err(GoalStoreError::LeaseHeld { .. } | GoalStoreError::InvalidStatus { .. }) => {
+            std::process::exit(42);
+        }
+        Err(error) => panic!("unexpected cross-process goal claim error: {error:?}"),
+    }
+}
+
+#[test]
+fn same_process_multi_instance_open_close_and_lease_claim_hammer() {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct WorkerProbe {
+        last_start_ms: AtomicU64,
+        in_op: AtomicBool,
+        op: Mutex<&'static str>,
+    }
+
+    struct HammerShared {
+        stop: AtomicBool,
+        stalled: AtomicBool,
+        in_flight: AtomicUsize,
+        max_in_flight: AtomicUsize,
+        completed: AtomicU64,
+        seq: AtomicU64,
+        lease_tick: AtomicU64,
+        origin: Instant,
+        stall_ms: u64,
+        unexpected_errors: Mutex<Vec<String>>,
+        winning_tenures: Mutex<HashSet<(String, u64)>>,
+    }
+
+    fn elapsed_ms(origin: Instant) -> u64 {
+        u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn is_expected_lease_contention(error: &GoalStoreError) -> bool {
+        matches!(
+            error,
+            GoalStoreError::LeaseHeld { .. }
+                | GoalStoreError::LeaseExpired { .. }
+                | GoalStoreError::InvalidStatus { .. }
+        )
+    }
+
+    fn record_error(shared: &HammerShared, context: &str, error: &GoalStoreError) {
+        let mut errors = shared
+            .unexpected_errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if errors.len() < 32 {
+            errors.push(format!("{context}: {error:?}"));
+        }
+    }
+
+    fn record_tenure(shared: &HammerShared, goal_id: &str, generation: u64) {
+        let mut tenures = shared
+            .winning_tenures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let inserted = tenures.insert((goal_id.to_string(), generation));
+        assert!(
+            inserted,
+            "duplicate winning tenure observed for ({goal_id}, generation {generation})"
+        );
+    }
+
+    fn run_hammer_op(
+        shared: &HammerShared,
+        probe: &WorkerProbe,
+        name: &'static str,
+        body: impl FnOnce(),
+    ) {
+        if shared.stalled.load(Ordering::SeqCst) {
+            return;
+        }
+        probe
+            .last_start_ms
+            .store(elapsed_ms(shared.origin), Ordering::SeqCst);
+        *probe
+            .op
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = name;
+        probe.in_op.store(true, Ordering::SeqCst);
+        let in_flight = shared.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        shared.max_in_flight.fetch_max(in_flight, Ordering::SeqCst);
+        body();
+        shared.in_flight.fetch_sub(1, Ordering::SeqCst);
+        probe.in_op.store(false, Ordering::SeqCst);
+        shared.completed.fetch_add(1, Ordering::SeqCst);
+    }
+
+    let threads = std::env::var("VYANE_STORE_HAMMER_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(8)
+        .clamp(4, 16);
+    let duration_ms = std::env::var("VYANE_STORE_HAMMER_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(1_200);
+    let stall_ms = std::env::var("VYANE_STORE_HAMMER_STALL_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(20_000);
+
+    let (directory, store) = fixture();
+    let base = timestamp(1_700_000_000);
+    queued_goal(&store, "shared-lease-goal", base);
+
+    let aliased_paths = aliased_goal_db_paths(directory.path(), threads);
+    let shared = Arc::new(HammerShared {
+        stop: AtomicBool::new(false),
+        stalled: AtomicBool::new(false),
+        in_flight: AtomicUsize::new(0),
+        max_in_flight: AtomicUsize::new(0),
+        completed: AtomicU64::new(0),
+        seq: AtomicU64::new(0),
+        lease_tick: AtomicU64::new(1),
+        origin: Instant::now(),
+        stall_ms,
+        unexpected_errors: Mutex::new(Vec::new()),
+        winning_tenures: Mutex::new(HashSet::new()),
+    });
+    let probes: Vec<Arc<WorkerProbe>> = (0..threads)
+        .map(|_| {
+            Arc::new(WorkerProbe {
+                last_start_ms: AtomicU64::new(0),
+                in_op: AtomicBool::new(false),
+                op: Mutex::new("idle"),
+            })
+        })
+        .collect();
+
+    let mut joins = Vec::with_capacity(threads);
+    for (worker, probe) in probes.iter().enumerate() {
+        let store = store.clone();
+        let path = aliased_paths[worker].clone();
+        let shared = Arc::clone(&shared);
+        let probe = Arc::clone(probe);
+        joins.push(std::thread::spawn(move || {
+            let holder = format!("hammer-worker-{worker}");
+            while !shared.stop.load(Ordering::SeqCst) && !shared.stalled.load(Ordering::SeqCst) {
+                match worker % 4 {
+                    0 => run_hammer_op(&shared, &probe, "reopen_rw_and_read", || {
+                        match SqliteGoalStore::open(&path) {
+                            Ok(reopened) => {
+                                if let Err(error) = reopened.get(OWNER, "shared-lease-goal") {
+                                    record_error(&shared, "reopen.get", &error);
+                                }
+                                if let Err(error) = reopened.next_queued(OWNER) {
+                                    record_error(&shared, "reopen.next_queued", &error);
+                                }
+                            }
+                            Err(error) => record_error(&shared, "SqliteGoalStore::open", &error),
+                        }
+                    }),
+                    1 => run_hammer_op(&shared, &probe, "reopen_ro_and_inspect", || {
+                        match SqliteGoalStore::open_readonly(&path) {
+                            Ok(readonly) => {
+                                if let Err(error) = readonly.get(OWNER, "shared-lease-goal") {
+                                    record_error(&shared, "readonly.get", &error);
+                                }
+                                if let Err(error) = readonly.events(OWNER, "shared-lease-goal") {
+                                    record_error(&shared, "readonly.events", &error);
+                                }
+                            }
+                            Err(error) => {
+                                record_error(&shared, "SqliteGoalStore::open_readonly", &error);
+                            }
+                        }
+                    }),
+                    2 => run_hammer_op(&shared, &probe, "create_claim_next_complete", || {
+                        let seq = shared.seq.fetch_add(1, Ordering::SeqCst);
+                        let id = format!("queue-item-{seq}");
+                        let at =
+                            base + TimeDelta::seconds(i64::try_from(seq % 10_000).unwrap_or(0));
+                        let mut goal = NewGoal::new(format!("Queue {id}"), at);
+                        goal.id = Some(id);
+                        if let Err(error) = store.create(OWNER, goal) {
+                            record_error(&shared, "store.create", &error);
+                            return;
+                        }
+                        match store.claim_next(OWNER, &holder, TTL, at + TimeDelta::seconds(1)) {
+                            Ok(Some(claimed)) => {
+                                record_tenure(&shared, &claimed.id, claimed.claim_generation);
+                                if let Err(error) = store.done(
+                                    OWNER,
+                                    &claimed.id,
+                                    Some(&holder),
+                                    Some("settled"),
+                                    None,
+                                    at + TimeDelta::seconds(2),
+                                ) && !is_expected_lease_contention(&error)
+                                {
+                                    record_error(&shared, "store.done", &error);
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => record_error(&shared, "store.claim_next", &error),
+                        }
+                    }),
+                    _ => run_hammer_op(&shared, &probe, "contend_shared_lease", || {
+                        let tick = shared.lease_tick.fetch_add(1, Ordering::SeqCst);
+                        let offset = i64::try_from(tick).unwrap_or(1) * 35;
+                        let now = base + TimeDelta::seconds(offset);
+                        match store.claim(OWNER, "shared-lease-goal", &holder, TTL, now) {
+                            Ok(claimed) => {
+                                record_tenure(&shared, &claimed.id, claimed.claim_generation);
+                            }
+                            Err(error) if is_expected_lease_contention(&error) => {}
+                            Err(error) => record_error(&shared, "store.claim", &error),
+                        }
+                        match store.reclaim(OWNER, "shared-lease-goal", &holder, TTL, now) {
+                            Ok(reclaimed) => {
+                                record_tenure(&shared, &reclaimed.id, reclaimed.claim_generation);
+                                if let Err(error) = store.renew_lease(
+                                    OWNER,
+                                    "shared-lease-goal",
+                                    &holder,
+                                    TTL,
+                                    now + TimeDelta::seconds(5),
+                                ) && !is_expected_lease_contention(&error)
+                                {
+                                    record_error(&shared, "store.renew_lease", &error);
+                                }
+                            }
+                            Err(error) if is_expected_lease_contention(&error) => {}
+                            Err(error) => record_error(&shared, "store.reclaim", &error),
+                        }
+                    }),
+                }
+            }
+        }));
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(duration_ms);
+    while Instant::now() < deadline {
+        let now = elapsed_ms(shared.origin);
+        for (index, probe) in probes.iter().enumerate() {
+            let start = probe.last_start_ms.load(Ordering::SeqCst);
+            if probe.in_op.load(Ordering::SeqCst) && now.saturating_sub(start) >= shared.stall_ms {
+                shared.stalled.store(true, Ordering::SeqCst);
+                shared.stop.store(true, Ordering::SeqCst);
+                let op = *probe
+                    .op
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                panic!(
+                    "worker {index} stalled in `{op}` for {}ms (budget {}ms)",
+                    now.saturating_sub(start),
+                    shared.stall_ms
+                );
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    shared.stop.store(true, Ordering::SeqCst);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for join in joins {
+            join.join().expect("hammer worker panicked");
+        }
+        let _ = tx.send(());
+    });
+    assert!(
+        rx.recv_timeout(Duration::from_millis(stall_ms)).is_ok(),
+        "same-process goal-store workers stalled past shutdown budget"
+    );
+
+    let unexpected = shared
+        .unexpected_errors
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(
+        unexpected.is_empty(),
+        "hammer observed unexpected store/SQLite errors: {unexpected:?}"
+    );
+    let completed = shared.completed.load(Ordering::SeqCst);
+    let max_in_flight = shared.max_in_flight.load(Ordering::SeqCst);
+    assert!(completed > 0, "hammer completed no operations");
+    assert!(
+        max_in_flight >= 2,
+        "hammer never overlapped store operations (max_in_flight={max_in_flight})"
+    );
+}
