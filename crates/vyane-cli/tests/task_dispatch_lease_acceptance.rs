@@ -997,6 +997,190 @@ fn schedule_list_reads_rows_created_outside_the_cli() {
 }
 
 #[test]
+fn schedule_list_preserves_empty_disabled_busy_and_error_contracts() {
+    let dir = common::private_tempdir();
+    let db = dir.path().join("dispatch.db");
+
+    // Empty/fresh dispatch DB: human and JSON outputs succeed with exit 0.
+    let empty_human = run(
+        dir.path(),
+        &db,
+        &["task", "schedule", "list", "--now", &stamp(0)],
+    );
+    assert_success(&empty_human);
+    assert_eq!(text(&empty_human.stdout), "no schedules\n");
+    assert!(!dir.path().join("tasks.sqlite3").exists());
+
+    let empty_json = json_ok(
+        dir.path(),
+        &db,
+        &["task", "schedule", "list", "--now", &stamp(0), "--json"],
+    );
+    assert_eq!(empty_json["status"], "success");
+    assert_eq!(empty_json["count"], 0);
+    assert_eq!(empty_json["schedules"], serde_json::json!([]));
+    assert_eq!(empty_json["db"], db.to_string_lossy().as_ref());
+
+    // Populate enabled, disabled, in-flight-full, and other-owner schedules.
+    json_ok(
+        dir.path(),
+        &db,
+        &[
+            "task",
+            "schedule",
+            "add",
+            "zeta",
+            "--interval-secs",
+            "60",
+            "--first-due",
+            &stamp(100),
+            "--now",
+            &stamp(0),
+            "--json",
+        ],
+    );
+    json_ok(
+        dir.path(),
+        &db,
+        &[
+            "task",
+            "schedule",
+            "add",
+            "alpha",
+            "--interval-secs",
+            "30",
+            "--disabled",
+            "--now",
+            &stamp(0),
+            "--json",
+        ],
+    );
+    json_ok(
+        dir.path(),
+        &db,
+        &[
+            "task",
+            "schedule",
+            "add",
+            "busy",
+            "--interval-secs",
+            "60",
+            "--first-due",
+            &stamp(0),
+            "--now",
+            &stamp(0),
+            "--json",
+        ],
+    );
+    json_ok(
+        dir.path(),
+        &db,
+        &[
+            "task",
+            "schedule",
+            "trigger",
+            "busy",
+            "--revision",
+            "0",
+            "--now",
+            &stamp(0),
+            "--json",
+        ],
+    );
+    json_ok(
+        dir.path(),
+        &db,
+        &[
+            "task",
+            "schedule",
+            "add",
+            "hidden",
+            "--owner",
+            "beta",
+            "--interval-secs",
+            "60",
+            "--now",
+            &stamp(0),
+            "--json",
+        ],
+    );
+
+    let listed = json_ok(
+        dir.path(),
+        &db,
+        &["task", "schedule", "list", "--now", &stamp(0), "--json"],
+    );
+    assert_eq!(listed["count"], 3);
+    assert_eq!(listed["schedules"][0]["id"], "alpha");
+    assert_eq!(listed["schedules"][0]["enabled"], false);
+    assert_eq!(listed["schedules"][1]["id"], "busy");
+    assert_eq!(listed["schedules"][1]["in_flight"], 1);
+    assert_eq!(listed["schedules"][2]["id"], "zeta");
+
+    let human = run(
+        dir.path(),
+        &db,
+        &["task", "schedule", "list", "--now", &stamp(0)],
+    );
+    assert_success(&human);
+    let human_stdout = text(&human.stdout);
+    let lines: Vec<&str> = human_stdout.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].starts_with("schedule alpha interval 30s "));
+    assert!(lines[1].starts_with("schedule busy interval 60s "));
+    assert!(lines[2].starts_with("schedule zeta interval 60s "));
+
+    // Invalid owner exits 2 with invalid_input.
+    let bad_owner = json_err(
+        dir.path(),
+        &db,
+        &[
+            "task",
+            "schedule",
+            "list",
+            "--owner",
+            "",
+            "--now",
+            &stamp(0),
+            "--json",
+        ],
+    );
+    assert_eq!(bad_owner["error"]["code"], "invalid_input");
+
+    // Listing against a non-dispatch database exits 2 with corrupt_data without mutating it.
+    let task_dir = common::private_tempdir();
+    let task_db = task_dir.path().join("tasks.sqlite3");
+    SqliteTaskStore::open(&task_db).unwrap();
+    let before = file_snapshot(task_dir.path());
+    let corrupt = json_err(
+        task_dir.path(),
+        &task_db,
+        &["task", "schedule", "list", "--now", &stamp(0), "--json"],
+    );
+    assert_eq!(corrupt["error"]["code"], "corrupt_data");
+    assert_eq!(file_snapshot(task_dir.path()), before);
+
+    // Subsequent writes and store opens continue working after read-only listing.
+    json_ok(
+        dir.path(),
+        &db,
+        &[
+            "task",
+            "schedule",
+            "add",
+            "post-list",
+            "--interval-secs",
+            "60",
+            "--now",
+            &stamp(1),
+            "--json",
+        ],
+    );
+    let store = SqliteDispatchStore::open(&db).unwrap();
+    assert!(store.get_schedule("local", "post-list").unwrap().is_some());
+}
+
+#[test]
 fn disabled_schedule_is_listed_but_not_due() {
     let dir = common::private_tempdir();
     let db = dir.path().join("dispatch.db");
