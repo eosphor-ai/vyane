@@ -1531,42 +1531,59 @@ fn reject_existing_sidecar_symlinks(path: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn validate_database_files_strict(path: &Path) -> Result<()> {
-    validate_database_file(path, true, false)?;
-    validate_database_file(&sqlite_sidecar(path, "-wal"), false, false)?;
-    validate_database_file(&sqlite_sidecar(path, "-shm"), false, false)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidecarModePolicy {
+    Strict,
+    AwaitInheritedTightening,
+    TightenInherited,
 }
 
 #[cfg(windows)]
-pub(crate) fn validate_database_files(path: &Path) -> Result<()> {
+fn parent_has_non_private_mode(path: &Path) -> bool {
     use vyane_core::securefile::{PrivateProblem, SecureTarget, private_problem};
 
-    validate_database_file(path, true, false)?;
     let parent = path
         .parent()
         .filter(|value| !value.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let parent_is_non_private_mode = matches!(
-        private_problem(SecureTarget::Path(parent), None, false),
+    matches!(
+        retry_windows_transient(
+            || private_problem(SecureTarget::Path(parent), None, false),
+            |error| is_transient_windows_securefile(error, false),
+        ),
         Ok(Some(PrivateProblem::Mode))
-    );
-    validate_database_file(
-        &sqlite_sidecar(path, "-wal"),
-        false,
-        parent_is_non_private_mode,
-    )?;
-    validate_database_file(
-        &sqlite_sidecar(path, "-shm"),
-        false,
-        parent_is_non_private_mode,
     )
+}
+
+#[cfg(windows)]
+fn validate_database_files_strict(path: &Path) -> Result<()> {
+    validate_database_file(path, true, SidecarModePolicy::Strict)?;
+    let sidecar_policy = if parent_has_non_private_mode(path) {
+        SidecarModePolicy::AwaitInheritedTightening
+    } else {
+        SidecarModePolicy::Strict
+    };
+    validate_database_file(&sqlite_sidecar(path, "-wal"), false, sidecar_policy)?;
+    validate_database_file(&sqlite_sidecar(path, "-shm"), false, sidecar_policy)
+}
+
+#[cfg(windows)]
+pub(crate) fn validate_database_files(path: &Path) -> Result<()> {
+    validate_database_file(path, true, SidecarModePolicy::Strict)?;
+    let sidecar_policy = if parent_has_non_private_mode(path) {
+        SidecarModePolicy::TightenInherited
+    } else {
+        SidecarModePolicy::Strict
+    };
+    validate_database_file(&sqlite_sidecar(path, "-wal"), false, sidecar_policy)?;
+    validate_database_file(&sqlite_sidecar(path, "-shm"), false, sidecar_policy)
 }
 
 #[cfg(windows)]
 fn validate_database_file(
     path: &Path,
     required: bool,
-    tighten_inherited_sidecar: bool,
+    sidecar_mode_policy: SidecarModePolicy,
 ) -> Result<()> {
     use vyane_core::securefile::{
         PRIVATE_FILE_MODE, PrivateProblem, SecureTarget, make_private, private_problem,
@@ -1601,51 +1618,105 @@ fn validate_database_file(
         Err(error) => return Err(error.into()),
     }
 
-    match retry_windows_transient(
-        || private_problem(SecureTarget::Path(path), None, false),
-        |error| is_transient_windows_securefile(error, allow_access_denied),
-    ) {
-        Ok(None) => Ok(()),
-        Ok(Some(PrivateProblem::Mode)) if tighten_inherited_sidecar => {
-            match retry_windows_transient(
-                || make_private(path, Some(PRIVATE_FILE_MODE)),
-                |error| is_transient_windows_securefile(error, allow_access_denied),
-            ) {
-                Ok(()) => {}
-                Err(error) if !required && error.io_kind() == Some(std::io::ErrorKind::NotFound) => {
-                    return Ok(());
-                }
-                Err(error) => return Err(map_securefile_error(error)),
+    let mut attempt = 0usize;
+    loop {
+        let problem = match private_problem(SecureTarget::Path(path), None, false) {
+            Ok(problem) => problem,
+            Err(error) if !required && error.io_kind() == Some(std::io::ErrorKind::NotFound) => {
+                return Ok(());
             }
-            match retry_windows_transient(
-                || private_problem(SecureTarget::Path(path), None, false),
-                |error| is_transient_windows_securefile(error, allow_access_denied),
-            ) {
-                Ok(None) => Ok(()),
-                Ok(Some(PrivateProblem::Owner)) => Err(TaskStoreError::InvalidInput(
+            Err(error) if is_transient_windows_securefile(&error, allow_access_denied) => {
+                if let Some(&delay) = WINDOWS_TRANSIENT_RETRY_DELAYS.get(attempt) {
+                    attempt += 1;
+                    std::thread::sleep(delay);
+                    continue;
+                }
+                return Err(map_securefile_error(error));
+            }
+            Err(error) => return Err(map_securefile_error(error)),
+        };
+
+        match problem {
+            None => return Ok(()),
+            Some(PrivateProblem::Owner) => {
+                return Err(TaskStoreError::InvalidInput(
                     "task database file must be owned by the current user and must not be a symlink or junction"
                         .into(),
-                )),
-                Ok(Some(PrivateProblem::Mode)) => Err(TaskStoreError::InvalidInput(
-                    "task database file permissions must be private; repair them while the store is offline"
-                        .into(),
-                )),
-                Err(error) if !required && error.io_kind() == Some(std::io::ErrorKind::NotFound) => {
-                    Ok(())
-                }
-                Err(error) => Err(map_securefile_error(error)),
+                ));
             }
+            Some(PrivateProblem::Mode) => match sidecar_mode_policy {
+                SidecarModePolicy::Strict => {
+                    return Err(TaskStoreError::InvalidInput(
+                        "task database file permissions must be private; repair them while the store is offline"
+                            .into(),
+                    ));
+                }
+                SidecarModePolicy::AwaitInheritedTightening => {
+                    if let Some(&delay) = WINDOWS_TRANSIENT_RETRY_DELAYS.get(attempt) {
+                        attempt += 1;
+                        std::thread::sleep(delay);
+                        continue;
+                    }
+                    return Err(TaskStoreError::InvalidInput(
+                        "task database file permissions must be private; repair them while the store is offline"
+                            .into(),
+                    ));
+                }
+                SidecarModePolicy::TightenInherited => {
+                    match make_private(path, Some(PRIVATE_FILE_MODE)) {
+                        Ok(()) => {
+                            if let Some(&delay) = WINDOWS_TRANSIENT_RETRY_DELAYS.get(attempt) {
+                                attempt += 1;
+                                if attempt > 1 {
+                                    std::thread::sleep(delay);
+                                }
+                                continue;
+                            }
+                            match private_problem(SecureTarget::Path(path), None, false) {
+                                Ok(None) => return Ok(()),
+                                Ok(Some(PrivateProblem::Owner)) => {
+                                    return Err(TaskStoreError::InvalidInput(
+                                        "task database file must be owned by the current user and must not be a symlink or junction"
+                                            .into(),
+                                    ));
+                                }
+                                Ok(Some(PrivateProblem::Mode)) => {
+                                    return Err(TaskStoreError::InvalidInput(
+                                        "task database file permissions must be private; repair them while the store is offline"
+                                            .into(),
+                                    ));
+                                }
+                                Err(error)
+                                    if !required
+                                        && error.io_kind()
+                                            == Some(std::io::ErrorKind::NotFound) =>
+                                {
+                                    return Ok(());
+                                }
+                                Err(error) => return Err(map_securefile_error(error)),
+                            }
+                        }
+                        Err(error)
+                            if !required
+                                && error.io_kind() == Some(std::io::ErrorKind::NotFound) =>
+                        {
+                            return Ok(());
+                        }
+                        Err(error)
+                            if is_transient_windows_securefile(&error, allow_access_denied) =>
+                        {
+                            if let Some(&delay) = WINDOWS_TRANSIENT_RETRY_DELAYS.get(attempt) {
+                                attempt += 1;
+                                std::thread::sleep(delay);
+                                continue;
+                            }
+                            return Err(map_securefile_error(error));
+                        }
+                        Err(error) => return Err(map_securefile_error(error)),
+                    }
+                }
+            },
         }
-        Ok(Some(PrivateProblem::Owner)) => Err(TaskStoreError::InvalidInput(
-            "task database file must be owned by the current user and must not be a symlink or junction"
-                .into(),
-        )),
-        Ok(Some(PrivateProblem::Mode)) => Err(TaskStoreError::InvalidInput(
-            "task database file permissions must be private; repair them while the store is offline"
-                .into(),
-        )),
-        Err(error) if !required && error.io_kind() == Some(std::io::ErrorKind::NotFound) => Ok(()),
-        Err(error) => Err(map_securefile_error(error)),
     }
 }
 
@@ -3325,5 +3396,108 @@ mod windows_securefile_tests {
         for handle in handles {
             handle.join().unwrap();
         }
+    }
+
+    #[test]
+    fn concurrent_creates_in_non_private_parent_tolerate_sidecar_tightening_race() {
+        use std::sync::{Arc, Barrier};
+
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 8;
+
+        let root = tempfile::tempdir().unwrap();
+        grant_everyone_read(root.path(), true);
+        assert_eq!(
+            private_problem(SecureTarget::Path(root.path()), None, false).unwrap(),
+            Some(PrivateProblem::Mode)
+        );
+
+        let path = root.path().join("concurrent-non-private-parent.sqlite");
+        let store = Arc::new(SqliteTaskStore::open(&path).unwrap());
+
+        for round in 0..ROUNDS {
+            let barrier = Arc::new(Barrier::new(THREADS));
+            let created_at = DateTime::<Utc>::from_timestamp_millis(1_781_640_000_000).unwrap();
+            let handles = (0..THREADS)
+                .map(|worker| {
+                    let store = Arc::clone(&store);
+                    let barrier = Arc::clone(&barrier);
+                    let id = format!("workflow-race-{round}");
+                    std::thread::spawn(move || {
+                        let task = NewTask {
+                            id: id.clone(),
+                            kind: crate::TaskKind::Workflow,
+                            origin: crate::TaskOrigin::Daemon,
+                            task_digest: "b".repeat(64),
+                            target_key: "workflow".into(),
+                            created_at,
+                        };
+                        barrier.wait();
+                        if worker > 0 {
+                            std::thread::sleep(Duration::from_micros(
+                                u64::try_from(worker).unwrap() * 200,
+                            ));
+                        }
+                        match store.create("local", task) {
+                            Ok(record) => (true, record),
+                            Err(TaskStoreError::AlreadyExists { .. }) => {
+                                let existing = store.get("local", &id).unwrap().unwrap();
+                                (false, existing)
+                            }
+                            Err(error) => panic!("unexpected store error: {error}"),
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+
+            let results = handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                results.iter().filter(|(created, _)| *created).count(),
+                1,
+                "round {round} should have exactly one creator"
+            );
+            assert_eq!(
+                results.iter().filter(|(created, _)| !*created).count(),
+                THREADS - 1,
+                "round {round} should have THREADS - 1 idempotent readers"
+            );
+        }
+    }
+
+    #[test]
+    fn offline_non_private_wal_sidecar_still_fails_closed_in_non_private_parent() {
+        let root = tempfile::tempdir().unwrap();
+        grant_everyone_read(root.path(), true);
+        assert_eq!(
+            private_problem(SecureTarget::Path(root.path()), None, false).unwrap(),
+            Some(PrivateProblem::Mode)
+        );
+
+        let path = root.path().join("offline-tampered-wal.sqlite");
+        let store = SqliteTaskStore::open(&path).unwrap();
+        let wal_path = sqlite_sidecar(&path, "-wal");
+        std::fs::write(&wal_path, b"offline-wal-fixture").unwrap();
+        grant_everyone_read(&wal_path, false);
+        assert_eq!(
+            private_problem(SecureTarget::Path(&wal_path), None, false).unwrap(),
+            Some(PrivateProblem::Mode)
+        );
+
+        assert!(matches!(
+            SqliteTaskStore::open(&path),
+            Err(TaskStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.get("local", "any"),
+            Err(TaskStoreError::InvalidInput(_))
+        ));
+        assert_eq!(
+            private_problem(SecureTarget::Path(&wal_path), None, false).unwrap(),
+            Some(PrivateProblem::Mode),
+            "read-only strict validation must not silently rewrite offline non-private sidecars"
+        );
     }
 }
