@@ -1,18 +1,21 @@
 //! # vyane-mcp
 //!
 //! An MCP (Model Context Protocol) server that exposes vyane's execution,
-//! history, session, and static diagnostic operations as callable tools.
+//! consensus, history, session, and static diagnostic operations as callable tools.
 //!
 //! The server is transport-agnostic: it wraps a [`vyane_service::VyaneService`]
-//! and registers ten base tools (`vyane_dispatch`, `vyane_broadcast`,
-//! `vyane_history`, `vyane_sessions`, `vyane_session_inspect`, `vyane_route`,
-//! `vyane_check`, `vyane_workflow_plan`, `vyane_feedback`, and `vyane_outcomes`).
-//! `vyane_check` accepts an optional `include_capabilities` flag that appends a
-//! path-free runtime capability summary (host sandbox backends, rules-manifest
-//! counts and digest, per-profile transport identity) to the static report.
-//! An embedding process may inject an authenticated [`WorkflowControl`] port to
-//! add workflow submit/status/cancel without giving this crate daemon discovery
-//! or credentials. The `vyane mcp` CLI injects that port and exposes thirteen tools.
+//! and registers eleven base tools (`vyane_dispatch`, `vyane_broadcast`,
+//! `vyane_roundtable`, `vyane_history`, `vyane_sessions`, `vyane_session_inspect`,
+//! `vyane_route`, `vyane_check`, `vyane_workflow_plan`, `vyane_feedback`, and
+//! `vyane_outcomes`). `vyane_roundtable` runs the service roundtable runner over
+//! two to eight `id=provider/model` targets. It does not accept a workdir, a
+//! host path, or a caller-supplied stance prompt. `vyane_check` accepts an
+//! optional `include_capabilities` flag that appends a path-free runtime
+//! capability summary (host sandbox backends, rules-manifest counts and digest,
+//! per-profile transport identity) to the static report. An embedding process
+//! may inject an authenticated [`WorkflowControl`] port to add workflow
+//! submit/status/cancel without giving this crate daemon discovery or
+//! credentials. The `vyane mcp` CLI injects that port and exposes fourteen tools.
 //!
 //! ## Tool result contract
 //!
@@ -63,7 +66,11 @@ use tokio_util::sync::CancellationToken;
 use vyane_core::{ErrorKind, RunStatus, VyaneError};
 use vyane_service::{
     BroadcastParams, DEFAULT_OUTCOME_GROUP_BY, DIAGNOSTIC_MAX_OUTPUT_BYTES, DiagnosticError,
-    DiagnosticErrorKind, DispatchParams, HistoryFilter, RoutePreviewParams, RunView, SessionView,
+    DiagnosticErrorKind, DispatchParams, HistoryFilter, MAX_ROUNDTABLE_TOPIC_BYTES,
+    MAX_SERVICE_ROUNDTABLE_PARTICIPANTS, MAX_SERVICE_ROUNDTABLE_ROUNDS, ParticipantStatus,
+    RoundTranscript, RoundtableConsensusState, RoundtableError, RoundtableOutcome,
+    RoundtableParticipant, RoundtableRequest, RoundtableRequestError, RoundtableRunError,
+    RoundtableRunner, RoutePreviewParams, RunView, ServiceRoundtableExecutor, SessionView,
     VyaneService, parse_outcome_group_by,
 };
 use vyane_workflow::{
@@ -77,6 +84,7 @@ use vyane_workflow::{
 const BASE_SERVER_INSTRUCTIONS: &str = "Vyane multi-model dispatch server. \
     Use vyane_dispatch to run a task against a configured target (profile name, provider/model, or auto), \
     vyane_broadcast to fan one task out to several targets concurrently, \
+    vyane_roundtable to collect bounded stances from two to eight id=provider/model targets and return a consensus verdict without the topic, \
     vyane_history to query the run ledger, vyane_sessions to list saved sessions, \
     vyane_session_inspect to inspect one saved session without transcript or native binding details, \
     vyane_route to preview deterministic routing, and vyane_check for a static-only redacted config check (include_capabilities=true adds path-free sandbox, rules-manifest, and transport capability summaries). \
@@ -85,7 +93,7 @@ const BASE_SERVER_INSTRUCTIONS: &str = "Vyane multi-model dispatch server. \
     A result with operation_status=completed is final even when detail_omitted=true; use its run receipt and never retry it as an execution failure.";
 
 const WORKFLOW_SERVER_INSTRUCTIONS: &str = "Vyane multi-model dispatch and durable workflow server. \
-    The execution, history, session, route, check, feedback, and outcomes tools retain their base contracts. \
+    The execution, history, session, route, check, feedback, outcomes, and roundtable tools retain their base contracts. \
     Use vyane_workflow_plan for static compilation without execution; it returns supplied prompts, system text, and workdirs. \
     Use vyane_workflow_submit with a caller-owned canonical UUIDv7 and bounded source bundle; \
     use workflow status before retrying an outcome_unknown submission, and workflow cancel for idempotent cancellation. \
@@ -369,6 +377,31 @@ pub struct BroadcastArgs {
     /// Per-attempt timeout in seconds. Absent = no timeout.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+}
+
+/// Arguments for `vyane_roundtable`.
+///
+/// The stance prompt is fixed by the service runner. Host paths, workdirs, and
+/// a caller-supplied system prompt are not fields of this object.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RoundtableArgs {
+    /// Topic posed to every participant. It is not returned. At most 8192 UTF-8 bytes.
+    #[schemars(length(min = 1, max = 8192))]
+    pub task: String,
+    /// Two to eight participant specs: `id=provider/model` or `id=provider/model@role`.
+    /// Each spec is one selector, not a host path.
+    #[schemars(length(min = 2, max = 8), inner(length(min = 1, max = 512)))]
+    pub targets: Vec<String>,
+    /// Rounds to allow, from 1 through 8. Omitted means 1.
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 8))]
+    pub max_rounds: Option<u32>,
+    /// Support votes required to converge. Omitted means every target.
+    /// Must be from 1 through the target count.
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 8))]
+    pub converge_threshold: Option<u32>,
 }
 
 /// Arguments for `vyane_history`.
@@ -726,6 +759,27 @@ struct BroadcastReceiptItem<'a> {
 }
 
 #[derive(Serialize)]
+struct RoundtableToolOutput<'a> {
+    operation_status: &'static str,
+    consensus_state: RoundtableConsensusState,
+    rounds: usize,
+    participants: &'a [ParticipantStatus],
+    transcript: &'a [RoundTranscript],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot: Option<serde_json::Value>,
+    detail_omitted: bool,
+}
+
+#[derive(Serialize)]
+struct RoundtableReceipt {
+    operation_status: &'static str,
+    consensus_state: RoundtableConsensusState,
+    rounds: usize,
+    participant_count: usize,
+    detail_omitted: bool,
+}
+
+#[derive(Serialize)]
 struct ToolErrorEnvelope {
     status: &'static str,
     error: SafeToolError,
@@ -1016,6 +1070,35 @@ impl VyaneMcpServer {
                 Ok(execution_success_json(&payload, &receipt))
             }
             Err(error) => Ok(error_json(classify_service_error(&error))),
+        }
+    }
+
+    /// Collect bounded stances and return the consensus verdict.
+    ///
+    /// The topic is not part of the result. A finished table is
+    /// `operation_status=completed` even when the transcript is replaced by a
+    /// receipt.
+    #[tool(
+        description = "Run a bounded consensus roundtable for 2 to 8 targets (id=provider/model or id=provider/model@role). max_rounds is 1 through 8 and converge_threshold is the support votes required. The stance prompt is fixed; host paths and workdirs are rejected. Returns operation_status=completed with the verdict, or a receipt with detail_omitted=true when the transcript exceeds the tool budget. Never retry a completed receipt.",
+        input_schema = rmcp::handler::server::tool::schema_for_type::<RoundtableArgs>()
+    )]
+    async fn vyane_roundtable(
+        &self,
+        arguments: JsonObject,
+        cancel: CancellationToken,
+    ) -> Result<CallToolResult, McpError> {
+        let args: RoundtableArgs = match parse_arguments(arguments) {
+            Ok(args) => args,
+            Err(error) => return Ok(error_json(error)),
+        };
+        let request = match roundtable_request(args) {
+            Ok(request) => request,
+            Err(error) => return Ok(error_json(error)),
+        };
+        let executor = ServiceRoundtableExecutor::new(&self.service, cancel.clone());
+        match RoundtableRunner::new(executor).run(request, cancel).await {
+            Ok(outcome) => Ok(roundtable_success_json(&outcome)),
+            Err(error) => Ok(error_json(roundtable_public_error(error))),
         }
     }
 
@@ -1635,6 +1718,188 @@ fn validate_broadcast_inputs(args: &BroadcastArgs) -> std::result::Result<(), Sa
     validate_optional_execution_text(args.workdir.as_deref(), MAX_EXECUTION_WORKDIR_BYTES)?;
     validate_optional_execution_text(args.system.as_deref(), MAX_EXECUTION_SYSTEM_BYTES)?;
     Ok(())
+}
+
+const MAX_ROUNDTABLE_TARGET_SPEC_BYTES: usize = 512;
+
+fn roundtable_request(
+    args: RoundtableArgs,
+) -> std::result::Result<RoundtableRequest, SafeToolError> {
+    let topic = args.task.trim();
+    if topic.is_empty() {
+        return Err(SafeToolError::invalid_argument("roundtable task is empty"));
+    }
+    if topic.len() > MAX_ROUNDTABLE_TOPIC_BYTES {
+        return Err(SafeToolError::invalid_argument(
+            "roundtable task is too long or not allowed",
+        ));
+    }
+    let count = args.targets.len();
+    if count < 2 {
+        return Err(SafeToolError::invalid_argument(
+            "roundtable requires at least 2 targets",
+        ));
+    }
+    if count > MAX_SERVICE_ROUNDTABLE_PARTICIPANTS {
+        return Err(SafeToolError::invalid_argument(
+            "roundtable allows at most 8 targets",
+        ));
+    }
+    let max_rounds = args.max_rounds.unwrap_or(1);
+    if max_rounds == 0 || max_rounds > MAX_SERVICE_ROUNDTABLE_ROUNDS {
+        return Err(SafeToolError::invalid_argument(
+            "max_rounds must be from 1 through 8",
+        ));
+    }
+    if let Some(threshold) = args.converge_threshold {
+        let threshold_len = usize::try_from(threshold).unwrap_or(usize::MAX);
+        if threshold == 0 || threshold_len > count {
+            return Err(SafeToolError::invalid_argument(
+                "converge_threshold must be from 1 through the target count",
+            ));
+        }
+    }
+    let mut participants = Vec::with_capacity(count);
+    let mut ids = Vec::with_capacity(count);
+    for spec in &args.targets {
+        let participant = parse_roundtable_target(spec)?;
+        if ids.iter().any(|id| id == &participant.id) {
+            return Err(SafeToolError::invalid_argument(
+                "roundtable target is empty or not allowed",
+            ));
+        }
+        ids.push(participant.id.clone());
+        participants.push(participant);
+    }
+    Ok(RoundtableRequest {
+        topic: topic.to_owned(),
+        participants,
+        max_rounds,
+        quorum: args
+            .converge_threshold
+            .map(|value| usize::try_from(value).unwrap_or(usize::MAX)),
+        opinion_byte_limit: None,
+    })
+}
+
+fn parse_roundtable_target(
+    spec: &str,
+) -> std::result::Result<RoundtableParticipant, SafeToolError> {
+    let rejected = SafeToolError::invalid_argument("roundtable target is empty or not allowed");
+    let spec = spec.trim();
+    if spec.is_empty()
+        || spec.len() > MAX_ROUNDTABLE_TARGET_SPEC_BYTES
+        || spec.contains('\\')
+        || spec.contains(':')
+        || spec.chars().any(|ch| ch.is_ascii_control())
+    {
+        return Err(rejected);
+    }
+    let Some((id, rest)) = spec.split_once('=') else {
+        return Err(rejected);
+    };
+    if roundtable_part_rejected(id) || id.contains('/') || id.contains('@') || id.contains('=') {
+        return Err(rejected);
+    }
+    let (target, role) = match rest.split_once('@') {
+        Some((target, role)) => (target, role),
+        None => (rest, "participant"),
+    };
+    if roundtable_part_rejected(role)
+        || role.contains('/')
+        || role.contains('@')
+        || role.contains('=')
+    {
+        return Err(rejected);
+    }
+    let Some((provider, model)) = target.split_once('/') else {
+        return Err(rejected);
+    };
+    if roundtable_part_rejected(provider)
+        || roundtable_part_rejected(model)
+        || provider.contains('/')
+        || model.contains('/')
+        || provider.contains('=')
+        || model.contains('=')
+        || provider.contains('@')
+        || model.contains('@')
+    {
+        return Err(rejected);
+    }
+    Ok(RoundtableParticipant {
+        id: id.to_owned(),
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+        role: role.to_owned(),
+    })
+}
+
+fn roundtable_part_rejected(part: &str) -> bool {
+    part.is_empty()
+        || part == "."
+        || part == ".."
+        || part.starts_with('.')
+        || part
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_ascii_control())
+}
+
+fn roundtable_public_error(error: RoundtableError) -> SafeToolError {
+    match error {
+        RoundtableError::Request(error) => roundtable_request_error(error),
+        RoundtableError::Run(error) => roundtable_run_error(error),
+    }
+}
+
+fn roundtable_request_error(error: RoundtableRequestError) -> SafeToolError {
+    let message = match error {
+        RoundtableRequestError::EmptyTopic => "roundtable task is empty",
+        RoundtableRequestError::TopicNotAllowed => "roundtable task is too long or not allowed",
+        RoundtableRequestError::TooFewParticipants => "roundtable requires at least 2 targets",
+        RoundtableRequestError::TooManyParticipants => "roundtable allows at most 8 targets",
+        RoundtableRequestError::InvalidMaxRounds => "max_rounds must be from 1 through 8",
+        RoundtableRequestError::InvalidQuorum => {
+            "converge_threshold must be from 1 through the target count"
+        }
+        RoundtableRequestError::InvalidParticipant
+        | RoundtableRequestError::DuplicateParticipant
+        | RoundtableRequestError::InvalidTarget
+        | RoundtableRequestError::InvalidRole => "roundtable target is empty or not allowed",
+        RoundtableRequestError::InvalidOpinionLimit | RoundtableRequestError::InvalidTimeout => {
+            "roundtable request is invalid"
+        }
+    };
+    SafeToolError::invalid_argument(message)
+}
+
+fn roundtable_run_error(error: RoundtableRunError) -> SafeToolError {
+    match error {
+        RoundtableRunError::Cancelled => SafeToolError::from_kind(ErrorKind::Cancelled),
+        RoundtableRunError::StateRejected { .. } | RoundtableRunError::SnapshotFailed => {
+            SafeToolError::from_kind(ErrorKind::Other)
+        }
+    }
+}
+
+fn roundtable_success_json(outcome: &RoundtableOutcome) -> CallToolResult {
+    let snapshot = serde_json::from_str(&outcome.snapshot_json).ok();
+    let payload = RoundtableToolOutput {
+        operation_status: "completed",
+        consensus_state: outcome.consensus_state,
+        rounds: outcome.transcript.len(),
+        participants: &outcome.participants,
+        transcript: &outcome.transcript,
+        snapshot,
+        detail_omitted: false,
+    };
+    let receipt = RoundtableReceipt {
+        operation_status: "completed",
+        consensus_state: outcome.consensus_state,
+        rounds: outcome.transcript.len(),
+        participant_count: outcome.participants.len(),
+        detail_omitted: true,
+    };
+    execution_success_json(&payload, &receipt)
 }
 
 fn validate_broadcast_targets(raw: &str) -> std::result::Result<(), SafeToolError> {
@@ -2842,7 +3107,7 @@ mod tests {
             <() as rmcp::ServiceExt<rmcp::RoleClient>>::serve((), client_transport).await?;
 
         let tools = client.list_all_tools().await?;
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
         for tool in &tools {
             let expected = match tool.name.as_ref() {
                 "vyane_dispatch" => rmcp::handler::server::tool::schema_for_type::<
@@ -2862,6 +3127,9 @@ mod tests {
                 }
                 "vyane_route" => rmcp::handler::server::tool::schema_for_type::<
                     rmcp::handler::server::wrapper::Parameters<RouteArgs>,
+                >(),
+                "vyane_roundtable" => rmcp::handler::server::tool::schema_for_type::<
+                    rmcp::handler::server::wrapper::Parameters<RoundtableArgs>,
                 >(),
                 "vyane_check" => rmcp::handler::server::tool::schema_for_type::<
                     rmcp::handler::server::wrapper::Parameters<CheckArgs>,
@@ -3169,5 +3437,68 @@ mod tests {
             "outcome_unknown"
         );
         assert_eq!(WorkflowControlError::Internal.as_str(), "internal");
+    }
+
+    #[test]
+    fn roundtable_detail_fits_and_oversized_transcript_becomes_a_completed_receipt() {
+        use vyane_service::{ParticipantRunStatus, RoundtableStance, TurnRecord};
+
+        let participant = ParticipantStatus {
+            id: "ada".into(),
+            provider: "local".into(),
+            model: "model-a".into(),
+            role: "participant".into(),
+            status: ParticipantRunStatus::Completed,
+            ballots: 1,
+            failed_turns: 0,
+            last_fault: None,
+        };
+        let turn = TurnRecord {
+            participant: "ada".into(),
+            round: 1,
+            stance: RoundtableStance::Support,
+            reason: "ship it".into(),
+            fault: None,
+        };
+        let detailed = RoundtableOutcome {
+            snapshot_json: r#"{"verdict":"consensus"}"#.into(),
+            transcript: vec![RoundTranscript {
+                round: 1,
+                turns: vec![turn],
+            }],
+            consensus_state: RoundtableConsensusState::Consensus,
+            participants: vec![participant],
+        };
+        let detailed_text = tool_text(roundtable_success_json(&detailed));
+        let detailed_payload: serde_json::Value = serde_json::from_str(&detailed_text).unwrap();
+        assert_eq!(detailed_payload["operation_status"], "completed");
+        assert_eq!(detailed_payload["consensus_state"], "consensus");
+        assert_eq!(detailed_payload["detail_omitted"], false);
+        assert_eq!(
+            detailed_payload["transcript"][0]["turns"][0]["reason"],
+            "ship it"
+        );
+        assert!(detailed_payload.get("topic").is_none());
+
+        let mut oversized = detailed;
+        oversized.transcript[0].turns[0].reason = "CANARY_TRANSCRIPT_SECRET".into();
+        oversized.snapshot_json = format!("\"{}\"", "x".repeat(MAX_TOOL_OUTPUT_BYTES));
+        let receipt_text = tool_text(roundtable_success_json(&oversized));
+        let receipt: serde_json::Value = serde_json::from_str(&receipt_text).unwrap();
+        assert_eq!(receipt["operation_status"], "completed");
+        assert_eq!(receipt["consensus_state"], "consensus");
+        assert_eq!(receipt["rounds"], 1);
+        assert_eq!(receipt["participant_count"], 1);
+        assert_eq!(receipt["detail_omitted"], true);
+        assert!(receipt.get("transcript").is_none());
+        assert!(receipt.get("snapshot").is_none());
+        assert!(!receipt_text.contains("CANARY_TRANSCRIPT_SECRET"));
+        assert!(!receipt_text.contains(&"x".repeat(32)));
+        assert!(receipt_text.len() < MAX_TOOL_OUTPUT_BYTES);
+    }
+
+    fn tool_text(result: CallToolResult) -> String {
+        let wire = serde_json::to_value(result).unwrap();
+        wire["content"][0]["text"].as_str().unwrap().to_owned()
     }
 }
