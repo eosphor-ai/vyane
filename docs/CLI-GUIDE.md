@@ -15,12 +15,15 @@ exposes a different subset of operations; they are not interchangeable:
 | **REST API** | `vyane serve --addr 127.0.0.1:9721` | programmatic access from any HTTP client |
 | **MCP** | `vyane mcp` (or `vyane mcp --http 127.0.0.1:8765`) | let other agents (Claude, Codex, …) call vyane as a tool over stdio or loopback HTTP |
 
-The production CLI MCP surface contains thirteen tools: dispatch, broadcast,
-history, sessions, session inspect, `vyane_route`, `vyane_check`,
+The production CLI MCP surface contains fourteen tools: dispatch, broadcast,
+`vyane_roundtable`, history, sessions, session inspect, `vyane_route`, `vyane_check`,
 `vyane_workflow_plan`, `vyane_feedback`, `vyane_outcomes`, and authenticated
-durable workflow submit/status/cancel. The library's base server contains ten
+durable workflow submit/status/cancel. The library's base server contains eleven
 tools; only submit/status/cancel require an injected control port.
-Generic success payloads have a 1 MiB cap;
+`vyane_roundtable` runs `RoundtableRunner` over two to eight `id=provider/model[@role]`
+targets (`task`, `targets`, optional `max_rounds` 1–8, optional `converge_threshold`),
+accepts no workdir, host path, or custom stance prompt, and omits the topic from
+its response. Generic success payloads have a 1 MiB cap;
 the two new diagnostics use stricter, smaller bounds. `vyane_route` is a
 Rust-side deterministic preview extension, not a same-name parity claim
 against the fixed reference baseline. `vyane_check` performs static
@@ -171,7 +174,8 @@ vyane mcp-smoke --json --tool-limit 2 --timeout 10
 
 `--timeout` is the client read timeout in seconds. The default is 10.
 `--tool-limit` is how many tool names to keep after sorting them. The default
-is 13. A limit of zero or less keeps an empty `tools` list; `tool_count` is
+is 13 (`vyane mcp` advertises 14 tools, so pass `--tool-limit 14` or higher to
+print every name). A limit of zero or less keeps an empty `tools` list; `tool_count` is
 still the number of names the server advertised. `--json` prints one JSON
 object for scripts.
 
@@ -184,7 +188,7 @@ With `--tool-limit 2` the shape is:
 {
   "status": "success",
   "transport": "stdio",
-  "tool_count": 13,
+  "tool_count": 14,
   "tools": [
     "vyane_broadcast",
     "vyane_check"
@@ -196,7 +200,7 @@ With `--tool-limit 2` the shape is:
 `elapsed_ms` varies from run to run. Without `--json` the same result prints:
 
 ```text
-MCP stdio smoke OK: 13 tool(s), 40ms
+MCP stdio smoke OK: 14 tool(s), 40ms
   vyane_broadcast, vyane_check
 ```
 
@@ -387,11 +391,12 @@ the local inbox directly as a hostile multi-user service. See
 VYANE_A2A_TOKEN="example-token" vyane a2a serve --bind 127.0.0.1:9730 --bearer-env VYANE_A2A_TOKEN
 VYANE_A2A_TOKEN="example-token" vyane a2a discover --url http://127.0.0.1:9730 --bearer-env VYANE_A2A_TOKEN --json
 VYANE_A2A_TOKEN="example-token" vyane a2a http-send --http http://127.0.0.1:9730 --bearer-env VYANE_A2A_TOKEN --id task-1 --text "summarize status" --json
+VYANE_A2A_TOKEN="example-token" vyane a2a http-subscribe --http http://127.0.0.1:9730 --bearer-env VYANE_A2A_TOKEN --id task-1 --text "summarize status" --json
 VYANE_A2A_TOKEN="example-token" vyane a2a http-get --http http://127.0.0.1:9730 --bearer-env VYANE_A2A_TOKEN --id task-1 --json
 VYANE_A2A_TOKEN="example-token" vyane a2a http-cancel --http http://127.0.0.1:9730 --bearer-env VYANE_A2A_TOKEN --id task-1 --json
 ```
 
-Shared client flags (`discover`, `http-send`, `http-get`, `http-cancel`):
+Shared client flags (`discover`, `http-send`, `http-subscribe`, `http-get`, `http-cancel`):
 
 - `--bearer-env <ENV_NAME>` (required): environment variable holding the bearer
   token. A raw `--bearer <TOKEN>` flag is discarded and rejected without echoing
@@ -400,7 +405,7 @@ Shared client flags (`discover`, `http-send`, `http-get`, `http-cancel`):
   `http` stays restricted to loopback hosts.
 - `--timeout-seconds <SECONDS>`: whole-second request timeout (default `30`; `0`
   is rejected).
-- `--json`: emit machine-readable JSON.
+- `--json`: emit machine-readable JSON (NDJSON event lines for `http-subscribe`).
 
 Command-specific flags:
 
@@ -409,6 +414,17 @@ Command-specific flags:
 - `http-send`: `--http <URL>`, `--id <ID>`, optional `--session-id <ID>`,
   optional `--text <TEXT>` (reads stdin when omitted), and optional
   `--history-length <N>`.
+- `http-subscribe`: calls `tasks/sendSubscribe` with `--http <URL>`,
+  `--id <ID>`, optional `--session-id <ID>`, optional `--text <TEXT>` (reads
+  stdin when omitted), optional `--history-length <N>`, and pre-socket
+  validated stream caps `--max-events <N>` (default `1024`),
+  `--max-event-bytes <BYTES>` (default `200000`), and `--max-total-bytes <BYTES>`
+  (default `4194304`); zero or out-of-range caps fail before opening a socket.
+  Human output prints one terminal-sanitized line per event (`<id> <state>`,
+  `<id> <state> final`, or `<id> artifact <label>`); `--json` prints one NDJSON
+  object per event (`{"status":"event","type":"status",...}` or
+  `{"status":"event","type":"artifact",...}`). Fails closed if the stream ends
+  before a final event.
 - `http-get`: `--http <URL>`, `--id <ID>`, and optional `--history-length <N>`.
 - `http-cancel`: `--http <URL>` and `--id <ID>`.
 - `serve`: `--bind <ADDR>` (`127.0.0.1:<port>` or `[::1]:<port>`; port `0` is
@@ -417,9 +433,10 @@ Command-specific flags:
   `"Vyane loopback A2A task endpoint"`), and `--agent-version <VERSION>`
   (default `"0.1.0"`).
 
-Bounded `tasks/sendSubscribe` SSE streaming is implemented in
-`vyane-protocol::a2a_http` for Rust callers, while CLI subscribe wiring is not
-yet exposed (and push delivery remains unimplemented).
+Bounded `tasks/resubscribe` SSE streaming (`A2aHttpClient::resubscribe_task`) is
+implemented in `vyane-protocol::a2a_http` for Rust callers, while CLI
+`http-resubscribe` wiring is not yet exposed (and push delivery remains
+unimplemented).
 
 ## Local presence table
 
