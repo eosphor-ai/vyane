@@ -21,7 +21,9 @@
 //! [`AssemblerFactory::make_codex_app_server`] is a separate explicit
 //! constructor for the resident Codex app-server adapter. It runs the same
 //! endpoint-identity and capability checks. The default [`ExecutorFactory`]
-//! pool does not call it.
+//! pool does not call it. [`AssemblerFactory::make_codex_app_server_with_sandbox`]
+//! is the opt-in variant that confines the resident child with an OS sandbox
+//! wrap and fails closed before spawn when the host cannot enforce it.
 
 use std::sync::Arc;
 
@@ -37,6 +39,7 @@ use vyane_core::{
 use vyane_harness::{
     AgyHarness, ClaudeCodeHarness, CodebuddyHarness, CodexAppServerHarness, CodexCliHarness,
     CursorCliHarness, GrokBuildHarness, KimiCodeHarness, OpencodeHarness,
+    sandbox::SandboxWrapConfig,
 };
 use vyane_kernel::{CapabilityManifest, Executor, ExecutorFactory, IsolationStrength};
 use vyane_protocol::{
@@ -307,6 +310,34 @@ impl AssemblerFactory {
         trace_assembly(&self.endpoint_identity(bound));
         let env = self.codex_app_server_env(bound)?;
         let harness = Arc::new(CodexAppServerHarness::new());
+        Ok(Executor::Agent(Arc::new(EnvPolicyHarness::new(
+            harness, env,
+        ))))
+    }
+
+    /// Build the resident Codex app-server adapter confined by `sandbox`.
+    ///
+    /// Opt-in variant of [`Self::make_codex_app_server`]: it runs the same
+    /// endpoint-identity, support, and capability checks, then hands
+    /// `sandbox` to [`CodexAppServerHarness::with_sandbox_wrap`].
+    /// [`SandboxWrapConfig::disabled`] launches the original program. An
+    /// enabled policy is resolved before any child process exists; on a host
+    /// that cannot enforce it, or when the policy is invalid, the run fails
+    /// closed without starting a process, and the error carries no argument
+    /// text, environment values, or policy paths.
+    ///
+    /// Like [`Self::make_codex_app_server`], the default and explicit
+    /// executor pools never call this method.
+    pub fn make_codex_app_server_with_sandbox(
+        &self,
+        bound: &BoundTarget,
+        sandbox: SandboxWrapConfig,
+    ) -> Result<Executor> {
+        validate_codex_app_server_target(bound).map_err(assembler_support_error)?;
+        self.check_target_capability(bound)?;
+        trace_assembly(&self.endpoint_identity(bound));
+        let env = self.codex_app_server_env(bound)?;
+        let harness = Arc::new(CodexAppServerHarness::new().with_sandbox_wrap(sandbox));
         Ok(Executor::Agent(Arc::new(EnvPolicyHarness::new(
             harness, env,
         ))))
@@ -2094,5 +2125,197 @@ mod tests {
             panic!("app-server assembly does not require a provider entry");
         };
         assert_eq!(agent.kind().as_str(), "codex-app-server");
+    }
+
+    /// An enabled sandbox policy whose backend the current host cannot
+    /// enforce, so resolving it must fail before any child is spawned.
+    fn unsupported_host_sandbox(
+        workspace: &std::path::Path,
+        home: &std::path::Path,
+    ) -> SandboxWrapConfig {
+        #[cfg(target_os = "macos")]
+        {
+            SandboxWrapConfig::enabled(
+                vyane_harness::sandbox::landlock::LandlockPolicy::new(
+                    workspace.to_string_lossy().into_owned(),
+                    6,
+                )
+                .home_dir(home.to_string_lossy().into_owned()),
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            SandboxWrapConfig::enabled(
+                vyane_harness::sandbox::seatbelt::SeatbeltPolicy::new(workspace).home_dir(home),
+            )
+        }
+    }
+
+    fn app_server_job(workdir: &std::path::Path) -> HarnessJob {
+        HarnessJob {
+            prompt: "should-not-start".into(),
+            model: ModelId::new("model"),
+            protocol: Protocol::OpenaiResponses,
+            endpoint: None,
+            params: GenParams::default(),
+            workdir: Some(workdir.to_path_buf()),
+            sandbox: Sandbox::Write,
+            resume: None,
+            env: EnvPolicy::scrubbed().inject("SECRET_TOKEN", "TEST_FACTORY_SECRET_CANARY"),
+            timeout: Some(Duration::from_secs(30)),
+            harness_lifecycle_reporter: None,
+        }
+    }
+
+    #[test]
+    fn make_codex_app_server_with_sandbox_mirrors_validation_and_passes_disabled_through() {
+        let factory = AssemblerFactory::new(config_with_provider(
+            Protocol::OpenaiResponses,
+            Some("TEST_API_KEY_ENV"),
+            &[],
+        ));
+        let app = endpoint_bound_target(
+            AdapterTransport::CliWrap,
+            Some(codex_app_server_kind()),
+            Protocol::OpenaiResponses,
+            "https://provider.example.invalid/v1?token=TEST_URL_QUERY_TOKEN_CANARY",
+        );
+        let logs = crate::test_support::capture_tracing(|| {
+            let Executor::Agent(plain) = factory.make_codex_app_server(&app).unwrap() else {
+                panic!("default app-server target must build an agent");
+            };
+            let Executor::Agent(wrapped) = factory
+                .make_codex_app_server_with_sandbox(&app, SandboxWrapConfig::disabled())
+                .unwrap()
+            else {
+                panic!("disabled sandbox must build the same agent");
+            };
+            assert_eq!(plain.kind(), wrapped.kind());
+            assert_eq!(wrapped.kind().as_str(), "codex-app-server");
+        });
+        assert_no_canary(&logs);
+
+        // Every rejection matches the unsandboxed constructor exactly.
+        let dir = tempfile::tempdir().unwrap();
+        let enabled = || unsupported_host_sandbox(dir.path(), dir.path());
+        let mismatch_factory = AssemblerFactory::new(config_with_provider(
+            Protocol::OpenaiChat,
+            None,
+            &[(ADAPTER_PROVIDER_EXTRA_KEY, serde_json::json!("mimo"))],
+        ));
+        let cases = [
+            (
+                &mismatch_factory,
+                endpoint_bound_target(
+                    AdapterTransport::CliWrap,
+                    Some(codex_app_server_kind()),
+                    Protocol::OpenaiChat,
+                    credential_url(),
+                ),
+            ),
+            (
+                &mismatch_factory,
+                endpoint_bound_target(
+                    AdapterTransport::CliWrap,
+                    Some(codex_app_server_kind()),
+                    Protocol::OpenaiChat,
+                    "https://provider.example.invalid/v1",
+                ),
+            ),
+            (
+                &factory,
+                bound_target(
+                    AdapterTransport::CliWrap,
+                    Some(codex_app_server_kind()),
+                    Protocol::AnthropicMessages,
+                ),
+            ),
+            (
+                &factory,
+                bound_target(
+                    AdapterTransport::DirectHttp,
+                    Some(codex_app_server_kind()),
+                    Protocol::OpenaiChat,
+                ),
+            ),
+            (
+                &factory,
+                bound_target(
+                    AdapterTransport::CliWrap,
+                    Some(HarnessKind::CodexCli),
+                    Protocol::OpenaiResponses,
+                ),
+            ),
+            (
+                &factory,
+                bound_target(AdapterTransport::CliWrap, None, Protocol::OpenaiChat),
+            ),
+        ];
+        for (factory, bound) in cases {
+            let expected = factory
+                .make_codex_app_server(&bound)
+                .err()
+                .expect("unsandboxed constructor must reject");
+            for sandbox in [SandboxWrapConfig::disabled(), enabled()] {
+                let actual = factory
+                    .make_codex_app_server_with_sandbox(&bound, sandbox)
+                    .err()
+                    .expect("sandboxed constructor must reject the same target");
+                assert_eq!(actual.kind, expected.kind);
+                assert_eq!(actual.message, expected.message);
+                assert_no_canary(&format!("{actual} {actual:?}"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn make_codex_app_server_with_enabled_sandbox_fails_closed_before_any_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("secret-workspace-hunter2");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        let factory = AssemblerFactory::new(config_with_provider(
+            Protocol::OpenaiResponses,
+            Some("TEST_API_KEY_ENV"),
+            &[],
+        ));
+        let app = endpoint_bound_target(
+            AdapterTransport::CliWrap,
+            Some(codex_app_server_kind()),
+            Protocol::OpenaiResponses,
+            "https://provider.example.invalid/v1",
+        );
+        let Executor::Agent(agent) = factory
+            .make_codex_app_server_with_sandbox(&app, unsupported_host_sandbox(&work, &home))
+            .unwrap()
+        else {
+            panic!("an enabled sandbox must still assemble an agent");
+        };
+        assert_eq!(agent.kind().as_str(), "codex-app-server");
+
+        let error = agent
+            .run(app_server_job(&work), CancellationToken::new())
+            .await
+            .expect_err("an unenforceable sandbox must fail closed");
+        // `Unsupported` (not `SpawnFailed`) proves the refusal happened while
+        // resolving the policy, before any process launch was attempted.
+        assert_eq!(error.kind, ErrorKind::Unsupported, "{}", error.message);
+        let rendered = format!("{error} {error:?}");
+        assert_no_canary(&rendered);
+        assert!(!rendered.contains("hunter2"), "{rendered}");
+        assert!(!rendered.contains("SECRET_TOKEN"), "{rendered}");
+
+        // Zero child side effect: nothing appeared in the workspace or home.
+        assert_eq!(std::fs::read_dir(&work).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+
+        // A second run is refused the same way; no child was cached.
+        let again = agent
+            .run(app_server_job(&work), CancellationToken::new())
+            .await
+            .expect_err("refusal must be stable");
+        assert_eq!(again.kind, ErrorKind::Unsupported);
     }
 }

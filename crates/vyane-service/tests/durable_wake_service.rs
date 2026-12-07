@@ -10,10 +10,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
 use vyane_service::{
-    DurableWakeConfig, DurableWakeError, DurableWakeService, FailureClass, RetryPolicy,
-    WAKE_MESSAGE_KIND, WakeAllowlist, WakeCategory, WakeDenyReason, WakeDispatch, WakeEnvelope,
-    WakePolicyConfig, WakeReplayOutcome, WakeRequest, WakeServiceOutcome, WakeSink, WakeSinkError,
-    WakeSinkReceipt, WakeSleeper, WakeStoreError,
+    DurableWakeConfig, DurableWakeError, DurableWakeMetrics, DurableWakeService, FailureClass,
+    RetryPolicy, WAKE_MESSAGE_KIND, WakeAllowlist, WakeCategory, WakeDenyReason, WakeDispatch,
+    WakeEnvelope, WakePolicyConfig, WakeReplayOutcome, WakeRequest, WakeServiceOutcome, WakeSink,
+    WakeSinkError, WakeSinkReceipt, WakeSleeper, WakeStoreError, WakeStoreMetrics,
 };
 
 fn at(seconds: i64) -> DateTime<Utc> {
@@ -604,4 +604,167 @@ async fn replay_dead_letter_returns_replay_ack_persist_with_receipt_on_store_fai
         reopened.dead_letters()[0].envelope.event_id,
         "evt-replay-ack"
     );
+}
+
+#[tokio::test]
+async fn store_metrics_track_commits_per_store_without_leaking_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("private-state-hunter2");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let policy_path = state_dir.join("policy-snapshot.json");
+    let dlq_path = state_dir.join("dead-letter-snapshot.json");
+    let allowlist = WakeAllowlist::new()
+        .allow("agent-a", "owner", WakeCategory::Milestone)
+        .unwrap();
+    let config = DurableWakeConfig::new(
+        policy_path.clone(),
+        dlq_path.clone(),
+        WakePolicyConfig::new(allowlist),
+    )
+    .with_retry_policy(RetryPolicy::new(1, 50, 200).unwrap());
+    let mut service = DurableWakeService::open(config, at(0))
+        .unwrap()
+        .with_sleeper(Arc::new(NoopSleeper));
+
+    // A freshly opened service has committed nothing to either store.
+    let fresh = service.store_metrics();
+    assert_eq!(fresh, DurableWakeMetrics::default());
+    assert_eq!(fresh.policy(), WakeStoreMetrics::default());
+    assert_eq!(fresh.dead_letter(), WakeStoreMetrics::default());
+    assert!(fresh.policy.last_commit_outcome.is_none());
+
+    // A denied dispatch (sender not allowlisted) commits nothing anywhere.
+    let env_denied = build_envelope("evt-denied", "key-denied");
+    let denied_req = WakeRequest {
+        sender: "agent-unknown",
+        target: "owner",
+        envelope: &env_denied,
+    };
+    let unused = MockSink::new(vec![]);
+    let denied = service
+        .dispatch(&denied_req, at(1), Arc::clone(&unused) as Arc<dyn WakeSink>)
+        .await
+        .unwrap();
+    assert!(matches!(denied, WakeServiceOutcome::Denied(_)));
+    assert_eq!(unused.calls(), 0);
+    assert_eq!(service.store_metrics(), DurableWakeMetrics::default());
+
+    // An allowed, delivered dispatch commits the policy store exactly once
+    // and leaves the dead-letter store untouched.
+    let env_ok = build_envelope("evt-ok", "key-ok");
+    let ok_req = WakeRequest {
+        sender: "agent-a",
+        target: "owner",
+        envelope: &env_ok,
+    };
+    let delivered = service
+        .dispatch(
+            &ok_req,
+            at(2),
+            MockSink::new(vec![Ok(())]) as Arc<dyn WakeSink>,
+        )
+        .await
+        .unwrap();
+    assert_eq!(delivered.as_str(), "delivered");
+    let after_ok = service.store_metrics();
+    assert_eq!(after_ok.policy.commits_total, 1);
+    assert!(after_ok.policy.last_commit_outcome.is_some());
+    assert!(after_ok.policy.post_rename_dir_sync_failures <= after_ok.policy.commits_total);
+    assert_eq!(after_ok.dead_letter, WakeStoreMetrics::default());
+
+    // A duplicate is denied and commits nothing further.
+    let duplicate = service
+        .dispatch(&ok_req, at(3), Arc::clone(&unused) as Arc<dyn WakeSink>)
+        .await
+        .unwrap();
+    assert_eq!(
+        duplicate,
+        WakeServiceOutcome::Denied(WakeDenyReason::Duplicate)
+    );
+    assert_eq!(service.store_metrics(), after_ok);
+
+    // A terminal delivery failure commits policy state once more and
+    // persists one dead letter.
+    let env_fail = build_envelope("evt-fail", "key-fail");
+    let fail_req = WakeRequest {
+        sender: "agent-a",
+        target: "owner",
+        envelope: &env_fail,
+    };
+    let dead = service
+        .dispatch(
+            &fail_req,
+            at(4),
+            MockSink::new(vec![Err(WakeSinkError::Rejected {
+                code: "wake_sink_rejected",
+            })]) as Arc<dyn WakeSink>,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dead.as_str(), "dead_lettered");
+    let after_dead = service.store_metrics();
+    assert_eq!(after_dead.policy.commits_total, 2);
+    assert_eq!(after_dead.dead_letter.commits_total, 1);
+    assert!(after_dead.dead_letter.last_commit_outcome.is_some());
+
+    // A failed replay keeps the record and commits nothing.
+    let failed_replay = service
+        .replay_dead_letter(
+            "evt-fail",
+            at(5),
+            MockSink::new(vec![Err(WakeSinkError::Rejected {
+                code: "wake_sink_rejected",
+            })]) as Arc<dyn WakeSink>,
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed_replay.as_str(), "failed");
+    assert_eq!(service.store_metrics(), after_dead);
+
+    // A successful replay ack commits the dead-letter removal only.
+    let replayed = service
+        .replay_dead_letter(
+            "evt-fail",
+            at(6),
+            MockSink::new(vec![Ok(())]) as Arc<dyn WakeSink>,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(replayed, WakeReplayOutcome::Delivered { .. }));
+    assert_eq!(service.dead_letter_len(), 0);
+    let after_replay = service.store_metrics();
+    assert_eq!(after_replay.policy, after_dead.policy);
+    assert_eq!(after_replay.dead_letter.commits_total, 2);
+
+    // Debug output is counters and outcome tags only: no paths, file names,
+    // directory names, or envelope payload text.
+    let rendered = format!("{after_replay:?} {:?}", after_replay.policy);
+    for forbidden in [
+        state_dir.to_string_lossy().as_ref(),
+        dir.path().to_string_lossy().as_ref(),
+        "hunter2",
+        "policy-snapshot",
+        "dead-letter-snapshot",
+        "evt-fail",
+        "key-fail",
+        "Milestone reached",
+    ] {
+        assert!(
+            !rendered.contains(forbidden),
+            "{forbidden} leaked into {rendered}"
+        );
+    }
+    assert!(rendered.contains("commits_total"), "{rendered}");
+
+    // Counters are per service instance and restart at zero after reopen.
+    drop(service);
+    let allowlist = WakeAllowlist::new()
+        .allow("agent-a", "owner", WakeCategory::Milestone)
+        .unwrap();
+    let reopened = DurableWakeService::open(
+        DurableWakeConfig::new(policy_path, dlq_path, WakePolicyConfig::new(allowlist)),
+        at(7),
+    )
+    .unwrap();
+    assert_eq!(reopened.store_metrics(), DurableWakeMetrics::default());
 }
