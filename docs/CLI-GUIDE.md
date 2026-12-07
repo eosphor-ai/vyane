@@ -174,10 +174,9 @@ vyane mcp-smoke --json --tool-limit 2 --timeout 10
 
 `--timeout` is the client read timeout in seconds. The default is 10.
 `--tool-limit` is how many tool names to keep after sorting them. The default
-is 13 (`vyane mcp` advertises 14 tools, so pass `--tool-limit 14` or higher to
-print every name). A limit of zero or less keeps an empty `tools` list; `tool_count` is
-still the number of names the server advertised. `--json` prints one JSON
-object for scripts.
+is 14, matching all 14 tools advertised by `vyane mcp`. A limit of zero or less
+keeps an empty `tools` list; `tool_count` is still the number of names the
+server advertised. `--json` prints one JSON object for scripts.
 
 On success the object has `status` `"success"`, `transport` `"stdio"`,
 `tool_count`, `tools`, and `elapsed_ms`. `tools` is a prefix of the sorted
@@ -509,16 +508,25 @@ snapshot without writing, creating, or repairing the file:
 ```sh
 vyane wake-dlq --path ./dead-letters.json
 vyane wake-dlq --path ./dead-letters.json --limit 20 --json
+vyane wake-dlq --path ./dead-letters.json --summary --json
 ```
 
 Flags:
 
 - `--path <PATH>` (required): persisted dead-letter snapshot file to inspect.
 - `--limit <N>`: print at most `N` records, newest first, from `1` through `128`
-  (default `50`).
+  (default `50`). Cannot be combined with `--summary` (usage error, exit code
+  `2`).
+- `--summary`: print only aggregate counts instead of individual records: the
+  stored total (`total`), `evicted_count`, per-failure-class counts
+  (`transient`, `permanent`, `uncertain`), and `oldest_failed_at` /
+  `newest_failed_at` (`none` in human text or `null` in JSON when empty). Never
+  prints record fields, payloads, keys, or paths. Cannot be combined with
+  `--limit` (exit code `2`).
 - `--json`: emit `{"status":"success","total":N,"returned":N,"evicted_count":N,"records":[...]}`
-  on success and `{"status":"error","error":{"code":...,"message":...}}` on
-  failure.
+  by default, `{"status":"success","total":N,"evicted_count":N,"transient":N,"permanent":N,"uncertain":N,"oldest_failed_at":TIME|null,"newest_failed_at":TIME|null}`
+  with `--summary`, and `{"status":"error","error":{"code":...,"message":...}}`
+  on failure.
 
 Records are listed newest first and show `id`, `event_id`, `event_type`,
 `category`, `source_label`, `sender`, `target`, `attempts`, `failure_class`,

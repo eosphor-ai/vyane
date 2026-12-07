@@ -134,6 +134,24 @@ CLI contracts. The platform split in source is:
   and `vyane_session_inspect`) is strictly non-mutating and does not repair
   permissions or create locks. That is not a claim that every reparse point or
   every inherited ACE has been given a Unix-mode equivalent.
+- All four SQLite stores (`vyane-task`, `vyane-goal`, `vyane-agent`,
+  `vyane-message`) serialize same-process SQLite connections per canonical
+  database path (closing the SQLite `Connection` before releasing its mutex
+  guard) and verify `PRAGMA journal_mode = WAL` readback. On Windows, lock-key
+  normalization resolves absolute paths, strips non-verbatim trailing dots and
+  spaces (rejecting dot-only or whitespace-only leaf names), resolves
+  parent-traversal aliases, and folds casing so aliased spellings of one
+  physical database share a single process mutex before and after creation.
+  This serialization is same-process only; cross-process concurrency continues
+  to rely on SQLite WAL, `BEGIN IMMEDIATE`, and `busy_timeout`. Read-only
+  schedule listing via `SqliteDispatchStore::list_schedules_readonly` in
+  `vyane-task` opens with `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX | SQLITE_OPEN_NOFOLLOW`,
+  leaves a missing database absent (returning an empty list), rejects symlinks,
+  junctions, non-regular files, and schema mismatches, and closes the SQLite
+  handle before releasing its per-path lock. The `vyane-cli` `list_schedules`
+  helper similarly uses `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_FULL_MUTEX | SQLITE_OPEN_NOFOLLOW`
+  with symlink/non-regular/schema checks and connection-before-lock drop
+  ordering on the dispatch database.
 - Live run ledger (`ledger.jsonl`) appends, monthly `history_archive`
   rotations, and `vyane-ledger::audit` appends lock on sibling
   `.{file}.vyane-lock` files so Windows mandatory `LockFileEx` locking does
