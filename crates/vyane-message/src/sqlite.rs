@@ -1,7 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::ops::{Deref, DerefMut};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 #[cfg(any(unix, windows))]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,8 +13,8 @@ use fs4::fs_std::FileExt as _;
 use rusqlite::limits::Limit;
 use rusqlite::types::{Type, Value};
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension as _, Row, Transaction, TransactionBehavior, params,
-    params_from_iter,
+    Connection, ErrorCode, OpenFlags, OptionalExtension as _, Row, Transaction,
+    TransactionBehavior, params, params_from_iter,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -107,8 +107,19 @@ pub struct SqliteMessageStore {
 }
 
 struct LockedConnection<'store> {
+    // `connection` must precede `_op` so Rust drops and closes the SQLite
+    // handle completely before releasing the per-file process mutex.
     connection: Connection,
     _op: MutexGuard<'store, ()>,
+}
+
+impl<'store> LockedConnection<'store> {
+    fn new(connection: Connection, op: MutexGuard<'store, ()>) -> Self {
+        Self {
+            connection,
+            _op: op,
+        }
+    }
 }
 
 impl Deref for LockedConnection<'_> {
@@ -182,9 +193,9 @@ impl SqliteMessageStore {
     }
 
     fn initialize(&self) -> Result<()> {
-        let _op = acquire_op_lock(&self.op_lock);
+        let op = acquire_op_lock(&self.op_lock);
         prepare_database_path(&self.path)?;
-        let mut connection = open_database(&self.path)?;
+        let mut connection = LockedConnection::new(open_database(&self.path)?, op);
         connection.busy_timeout(BUSY_TIMEOUT)?;
         let found = user_version(&connection)?;
         if found > SCHEMA_VERSION {
@@ -193,7 +204,7 @@ impl SqliteMessageStore {
                 supported: SCHEMA_VERSION,
             });
         }
-        connection.pragma_update(None, "journal_mode", "WAL")?;
+        enable_wal(&connection)?;
         configure_connection(&connection)?;
         validate_database_files(&self.path)?;
         let transaction = self.begin_locked_transaction(&mut connection)?;
@@ -220,7 +231,7 @@ impl SqliteMessageStore {
 
     fn connection(&self) -> Result<LockedConnection<'_>> {
         let op = acquire_op_lock(&self.op_lock);
-        let connection = open_database(&self.path)?;
+        let connection = LockedConnection::new(open_database(&self.path)?, op);
         connection.busy_timeout(BUSY_TIMEOUT)?;
         configure_connection(&connection)?;
         let found = user_version(&connection)?;
@@ -232,10 +243,7 @@ impl SqliteMessageStore {
         }
         validate_schema_definition(&connection)?;
         validate_database_files(&self.path)?;
-        Ok(LockedConnection {
-            connection,
-            _op: op,
-        })
+        Ok(connection)
     }
 
     fn begin_locked_transaction<'connection>(
@@ -3350,6 +3358,45 @@ fn configure_connection(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn enable_wal(connection: &Connection) -> Result<()> {
+    let deadline = Instant::now() + BUSY_TIMEOUT;
+    loop {
+        match connection.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0)) {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(_) => {}
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if matches!(
+                    error.code,
+                    ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+                ) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        match connection
+            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0))
+        {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(mode) => {
+                return Err(MessageStoreError::CorruptData(format!(
+                    "SQLite did not enable WAL journal mode (reported `{mode}`)"
+                )));
+            }
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if matches!(
+                    error.code,
+                    ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+                ) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 fn user_version(connection: &Connection) -> Result<u32> {
     let value: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     u32::try_from(value)
@@ -4175,7 +4222,7 @@ fn open_database(path: &Path) -> Result<Connection> {
 }
 
 fn process_connection_lock(path: &Path) -> Result<Arc<Mutex<()>>> {
-    let key = connection_lock_key(path)?;
+    let key = canonical_lock_key(path)?;
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
     let mut locks = LOCKS
         .get_or_init(|| Mutex::new(HashMap::new()))
@@ -4194,22 +4241,146 @@ fn process_connection_lock(path: &Path) -> Result<Arc<Mutex<()>>> {
     Ok(lock)
 }
 
-/// Key the process lock on the canonical parent plus the file name.
+/// Normalize a message database path into a stable per-file lock key without
+/// creating directories or files on disk.
 ///
-/// `open_with_clock` takes this lock before `initialize`, so the database file
-/// may not exist yet. Creating the parent and canonicalizing it still collapses
-/// `.` / `..` and relative vs absolute spellings. Symlink aliases are rejected
-/// later by `reject_symlink_components`. A failed normalization is returned as
-/// a store error; the raw path is never used as a fallback.
-fn connection_lock_key(path: &Path) -> Result<PathBuf> {
-    let parent = database_parent(path);
-    ensure_parent_directory(parent)?;
-    let Some(file_name) = path.file_name() else {
+/// Canonicalizes the deepest existing ancestor and replays any not-yet-created
+/// trailing components so `open` (before file/parent creation) and subsequent
+/// `open` calls (after creation) map to the same shard key. On Windows,
+/// non-verbatim DOS trailing dots and spaces are normalized to match Win32 and
+/// SQLite path resolution. On Windows and macOS, the key is case-folded so
+/// case-varied spellings of the same file share one mutex while Linux retains
+/// exact case sensitivity.
+fn canonical_lock_key(path: &Path) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() || path.file_name().is_none() {
         return Err(MessageStoreError::InvalidInput(
             "message database path must include a file name".into(),
         ));
+    }
+    #[cfg(windows)]
+    let verbatim = is_windows_verbatim(path);
+    #[cfg(windows)]
+    if !verbatim && let Some(raw_name) = path.file_name() {
+        let _ = trim_windows_component(raw_name)?;
+    }
+    let absolute = std::path::absolute(path)?;
+    if absolute.file_name().is_none() {
+        return Err(MessageStoreError::InvalidInput(
+            "message database path must include a file name".into(),
+        ));
+    }
+    let mut cursor = absolute.as_path();
+    let mut tail = Vec::new();
+    let canonical_base = loop {
+        match std::fs::canonicalize(cursor) {
+            Ok(canonical) => break canonical,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                let Some(parent) = cursor.parent() else {
+                    return Err(error.into());
+                };
+                let component = cursor
+                    .components()
+                    .next_back()
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+                if matches!(component, Component::RootDir | Component::Prefix(_)) {
+                    return Err(error.into());
+                }
+                tail.push(component);
+                cursor = parent;
+            }
+            Err(error) => return Err(error.into()),
+        }
     };
-    Ok(std::fs::canonicalize(parent)?.join(file_name))
+    let mut resolved = canonical_base;
+    for component in tail.into_iter().rev() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                #[cfg(windows)]
+                if !verbatim {
+                    resolved.push(trim_windows_component(name)?);
+                    continue;
+                }
+                resolved.push(name);
+            }
+            Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    if resolved.file_name().is_none() {
+        return Err(MessageStoreError::InvalidInput(
+            "message database path must include a file name".into(),
+        ));
+    }
+    Ok(fold_lock_key_case(resolved))
+}
+
+#[cfg(windows)]
+fn is_windows_verbatim(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim()
+    )
+}
+
+#[cfg(windows)]
+fn trim_windows_component(name: &std::ffi::OsStr) -> Result<std::ffi::OsString> {
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+
+    let mut units: Vec<u16> = name.encode_wide().collect();
+    while matches!(units.last().copied(), Some(0x0020 | 0x002E)) {
+        units.pop();
+    }
+    if units.is_empty() {
+        return Err(MessageStoreError::InvalidInput(
+            "message database path must include a file name".into(),
+        ));
+    }
+    Ok(std::ffi::OsString::from_wide(&units))
+}
+
+#[cfg(windows)]
+fn fold_lock_key_case(path: PathBuf) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+
+    if let Some(utf8) = path.to_str() {
+        return PathBuf::from(utf8.to_lowercase());
+    }
+    let mut folded = Vec::new();
+    for unit in path.as_os_str().encode_wide() {
+        if let Some(ch) = char::from_u32(u32::from(unit)) {
+            let mut buf = [0_u16; 2];
+            for lower in ch.to_lowercase() {
+                folded.extend_from_slice(lower.encode_utf16(&mut buf));
+            }
+        } else {
+            folded.push(unit);
+        }
+    }
+    PathBuf::from(std::ffi::OsString::from_wide(&folded))
+}
+
+#[cfg(target_os = "macos")]
+fn fold_lock_key_case(path: PathBuf) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+
+    if let Some(utf8) = path.to_str() {
+        return PathBuf::from(utf8.to_lowercase());
+    }
+    let bytes = path.as_os_str().as_bytes().to_ascii_lowercase();
+    PathBuf::from(std::ffi::OsString::from_vec(bytes))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn fold_lock_key_case(path: PathBuf) -> PathBuf {
+    path
 }
 
 fn database_parent(path: &Path) -> &Path {
@@ -4280,6 +4451,20 @@ fn acquire_write_lock(path: &Path) -> Result<File> {
 }
 
 fn companion_path(path: &Path, suffix: &str) -> PathBuf {
+    #[cfg(windows)]
+    if !is_windows_verbatim(path)
+        && let Some(file_name) = path.file_name()
+        && let Ok(trimmed) = trim_windows_component(file_name)
+        && trimmed != file_name
+    {
+        let base = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(trimmed),
+            _ => PathBuf::from(trimmed),
+        };
+        let mut value = base.into_os_string();
+        value.push(suffix);
+        return PathBuf::from(value);
+    }
     let mut value = path.as_os_str().to_os_string();
     value.push(suffix);
     PathBuf::from(value)
@@ -4778,18 +4963,52 @@ fn validate_database_file(path: &Path, required: bool) -> Result<()> {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    #[cfg(unix)]
     use std::process::Command;
     use std::sync::{Arc, Barrier};
 
-    use rusqlite::ErrorCode;
-
     use super::*;
+    use crate::{MessageDirection, NewDelivery};
 
+    #[cfg(unix)]
     const LOCK_PROBE_DATABASE: &str = "VYANE_MESSAGE_LOCK_PROBE_DATABASE";
 
+    fn sample_message(key: &str, body: &str, target: &str) -> NewMessage {
+        NewMessage {
+            conversation_id: "conversation-1".into(),
+            session_id: Some("session-1".into()),
+            direction: MessageDirection::Internal,
+            kind: "message".into(),
+            sender: EndpointRef {
+                kind: EndpointKind::Agent,
+                id: "sender".into(),
+            },
+            body: body.into(),
+            payload: serde_json::json!({"safe": "shape"}),
+            reply_to: None,
+            trace_id: Some("trace-1".into()),
+            correlation_id: Some("correlation-1".into()),
+            idempotency: IdempotencyKey {
+                producer: "sqlite-unit".into(),
+                key: key.into(),
+            },
+            deliveries: vec![NewDelivery {
+                route: "worker".into(),
+                target: EndpointRef {
+                    kind: EndpointKind::Worker,
+                    id: target.into(),
+                },
+                available_at: None,
+                expires_at: None,
+                max_attempts: 3,
+            }],
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn first_creation_closes_candidates_before_atomic_publication() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4854,6 +5073,7 @@ mod tests {
         assert!(!rejected.exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn metadata_validation_does_not_release_a_wal_writer_lock() {
         let directory = crate::test_support::private_tempdir();
@@ -4890,8 +5110,244 @@ mod tests {
     }
 
     #[test]
+    fn canonical_lock_key_resolves_uncreated_files_parent_aliases_and_platform_case() {
+        let directory = crate::test_support::private_tempdir();
+        let uncreated_nested = directory
+            .path()
+            .join("uncreated-a")
+            .join("uncreated-b")
+            .join("messages.sqlite3");
+        let pre_create_key =
+            canonical_lock_key(&uncreated_nested).expect("lock key for uncreated nested path");
+        assert!(
+            !directory.path().join("uncreated-a").exists(),
+            "canonical_lock_key must not create directories on disk"
+        );
+
+        let store = SqliteMessageStore::open(&uncreated_nested).expect("open nested message store");
+        let post_create_key =
+            canonical_lock_key(&uncreated_nested).expect("lock key after nested database creation");
+        assert_eq!(
+            pre_create_key, post_create_key,
+            "lock key must remain stable before and after parent/file creation"
+        );
+        drop(store);
+
+        crate::test_support::create_private_dir(&directory.path().join("existing-nested"));
+        let direct = directory.path().join("messages.sqlite3");
+        let dotted = directory.path().join(".").join("messages.sqlite3");
+        let via_existing_parent = directory
+            .path()
+            .join("existing-nested")
+            .join("..")
+            .join("messages.sqlite3");
+        let via_uncreated_parent = directory
+            .path()
+            .join("phantom")
+            .join("..")
+            .join("messages.sqlite3");
+        let direct_key = canonical_lock_key(&direct).expect("direct key");
+        assert_eq!(direct_key, canonical_lock_key(&dotted).expect("dotted key"));
+        assert_eq!(
+            direct_key,
+            canonical_lock_key(&via_existing_parent).expect("existing parent-traversal key")
+        );
+        assert_eq!(
+            direct_key,
+            canonical_lock_key(&via_uncreated_parent).expect("uncreated parent-traversal key")
+        );
+        assert!(
+            !directory.path().join("phantom").exists(),
+            "parent traversal lookup must not create intermediate directories"
+        );
+
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let upper = directory.path().join("MESSAGES.SQLITE3");
+            let mixed = directory.path().join("Messages.Sqlite3");
+            let uncreated_parent_lower = directory
+                .path()
+                .join("case-parent")
+                .join("messages.sqlite3");
+            let uncreated_parent_upper = directory
+                .path()
+                .join("CASE-PARENT")
+                .join("MESSAGES.SQLITE3");
+            assert_eq!(
+                direct_key,
+                canonical_lock_key(&upper).expect("uppercase key before file creation")
+            );
+            assert_eq!(
+                direct_key,
+                canonical_lock_key(&mixed).expect("mixed-case key before file creation")
+            );
+            assert_eq!(
+                canonical_lock_key(&uncreated_parent_lower).expect("lower uncreated parent key"),
+                canonical_lock_key(&uncreated_parent_upper).expect("upper uncreated parent key")
+            );
+
+            let created_mixed =
+                SqliteMessageStore::open(&mixed).expect("open mixed-case message store");
+            let reopened_upper =
+                SqliteMessageStore::open(&upper).expect("open uppercase alias store");
+            let reopened_lower =
+                SqliteMessageStore::open(&direct).expect("open lowercase alias store");
+            assert!(Arc::ptr_eq(&created_mixed.op_lock, &reopened_upper.op_lock));
+            assert!(Arc::ptr_eq(&created_mixed.op_lock, &reopened_lower.op_lock));
+            assert_eq!(
+                direct_key,
+                canonical_lock_key(&upper).expect("uppercase key after file creation")
+            );
+
+            let parent_a = SqliteMessageStore::open(&uncreated_parent_lower)
+                .expect("open lowercase parent store");
+            let parent_b = SqliteMessageStore::open(&uncreated_parent_upper)
+                .expect("open uppercase parent alias store");
+            assert!(Arc::ptr_eq(&parent_a.op_lock, &parent_b.op_lock));
+        }
+
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let upper = directory.path().join("MESSAGES.SQLITE3");
+            assert_ne!(
+                direct_key,
+                canonical_lock_key(&upper).expect("case-distinct key on case-sensitive target")
+            );
+            let lower_store = SqliteMessageStore::open(&direct).expect("open lowercase store");
+            let upper_store = SqliteMessageStore::open(&upper).expect("open uppercase store");
+            assert!(
+                !Arc::ptr_eq(&lower_store.op_lock, &upper_store.op_lock),
+                "case-distinct files on Linux must not falsely share a process lock"
+            );
+        }
+
+        assert!(matches!(
+            canonical_lock_key(Path::new("")),
+            Err(MessageStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            canonical_lock_key(&directory.path().join("..")),
+            Err(MessageStoreError::InvalidInput(_))
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lock_key_collapses_absolute_verbatim_and_trailing_dot_aliases() {
+        let directory = crate::test_support::private_tempdir();
+        let direct = directory.path().join("messages.sqlite3");
+        let trailing_dot = directory.path().join("messages.sqlite3.");
+        let trailing_dots = directory.path().join("messages.sqlite3...");
+        let trailing_dot_space = directory.path().join("messages.sqlite3. ");
+        let canonical_dir = std::fs::canonicalize(directory.path()).expect("canonicalize tempdir");
+        let verbatim = canonical_dir.join("messages.sqlite3");
+        assert!(is_windows_verbatim(&verbatim));
+
+        let pre_direct = canonical_lock_key(&direct).expect("direct pre-create key");
+        assert_eq!(
+            pre_direct,
+            canonical_lock_key(&trailing_dot).expect("trailing-dot pre-create key")
+        );
+        assert_eq!(
+            pre_direct,
+            canonical_lock_key(&trailing_dots).expect("multi-trailing-dot pre-create key")
+        );
+        assert_eq!(
+            pre_direct,
+            canonical_lock_key(&trailing_dot_space).expect("trailing-dot-space pre-create key")
+        );
+        assert_eq!(
+            pre_direct,
+            canonical_lock_key(&verbatim).expect("verbatim pre-create key")
+        );
+
+        if let Ok(cwd) = std::env::current_dir() {
+            let cwd_prefix = cwd.components().take(2).collect::<Vec<_>>();
+            let dir_prefix = direct.components().take(2).collect::<Vec<_>>();
+            if cwd_prefix.len() == 2 && cwd_prefix == dir_prefix {
+                let mut relative = PathBuf::new();
+                for component in cwd.components().skip(2) {
+                    if matches!(component, Component::Normal(_)) {
+                        relative.push("..");
+                    }
+                }
+                for component in direct.components().skip(2) {
+                    relative.push(component.as_os_str());
+                }
+                assert!(!relative.is_absolute());
+                assert_eq!(
+                    pre_direct,
+                    canonical_lock_key(&relative).expect("relative path key")
+                );
+            }
+        }
+
+        let uncreated_clean = directory
+            .path()
+            .join("uncreated-dot")
+            .join("messages.sqlite3");
+        let uncreated_dotted = directory
+            .path()
+            .join("UnCrEaTeD-DoT.")
+            .join("MeSsAgEs.SqLiTe3.");
+        let pre_uncreated =
+            canonical_lock_key(&uncreated_dotted).expect("uncreated trailing-dot parent key");
+        assert_eq!(
+            pre_uncreated,
+            canonical_lock_key(&uncreated_clean).expect("uncreated clean parent key")
+        );
+
+        let store_direct = SqliteMessageStore::open(&direct).expect("open direct store");
+        let store_trailing_dot =
+            SqliteMessageStore::open(&trailing_dot).expect("open trailing-dot store");
+        assert!(
+            Arc::ptr_eq(&store_direct.op_lock, &store_trailing_dot.op_lock),
+            "Windows trailing-dot alias must share the same process lock"
+        );
+        assert_eq!(
+            pre_direct,
+            canonical_lock_key(&trailing_dot).expect("trailing-dot post-create key")
+        );
+        assert_eq!(
+            companion_path(&trailing_dot, "-wal"),
+            companion_path(&direct, "-wal")
+        );
+        assert_eq!(
+            companion_path(&trailing_dot, ".write-lock"),
+            companion_path(&direct, ".write-lock")
+        );
+
+        let enqueued = store_direct
+            .enqueue("local", &sample_message("win-dot-1", "body", "worker-a"))
+            .expect("enqueue through direct store");
+        let fetched = store_trailing_dot
+            .get("local", &enqueued.bundle.message.id)
+            .expect("read through trailing-dot store")
+            .expect("message visible through trailing-dot store");
+        assert_eq!(fetched.message.id, enqueued.bundle.message.id);
+
+        let _created_parent =
+            SqliteMessageStore::open(&uncreated_clean).expect("create uncreated-dot store");
+        assert_eq!(
+            pre_uncreated,
+            canonical_lock_key(&uncreated_dotted)
+                .expect("uncreated trailing-dot parent key after creation")
+        );
+
+        assert!(matches!(
+            canonical_lock_key(&directory.path().join("...")),
+            Err(MessageStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            canonical_lock_key(&directory.path().join(" . ")),
+            Err(MessageStoreError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
     fn aliased_paths_share_the_process_connection_lock() {
         let directory = crate::test_support::private_tempdir();
+        crate::test_support::create_private_dir(&directory.path().join("nested"));
         let direct = directory.path().join("x.sqlite3");
         let dotted = directory.path().join(".").join("x.sqlite3");
         let via_parent = directory.path().join("nested").join("..").join("x.sqlite3");
@@ -4952,6 +5408,259 @@ mod tests {
         );
     }
 
+    #[test]
+    fn locked_connection_closes_sqlite_handle_before_releasing_process_lock() {
+        let directory = crate::test_support::private_tempdir();
+        let path = directory.path().join("drop-order.sqlite3");
+        let store = SqliteMessageStore::open(&path).expect("open message store");
+
+        let held = store.connection().expect("acquire locked connection");
+        held.execute_batch("BEGIN EXCLUSIVE")
+            .expect("hold exclusive SQLite lock inside LockedConnection");
+
+        let waiter_lock = Arc::clone(&store.op_lock);
+        let waiter_path = path.clone();
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            waiting_tx.send(()).expect("signal waiter ready");
+            let _guard = acquire_op_lock(&waiter_lock);
+            // If `LockedConnection` released `_op` before closing `Connection`,
+            // a zero-timeout `BEGIN EXCLUSIVE` could race the still-closing
+            // handle and fail with `SQLITE_BUSY`.
+            let raw = Connection::open_with_flags(
+                &waiter_path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+            .expect("open raw connection immediately after op_lock release");
+            raw.busy_timeout(Duration::ZERO).expect("zero busy timeout");
+            raw.execute_batch("BEGIN EXCLUSIVE")
+                .expect("exclusive lock must be free before op_lock is released");
+            raw.execute_batch("ROLLBACK").expect("rollback probe");
+        });
+
+        waiting_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("waiter started");
+        std::thread::sleep(Duration::from_millis(25));
+        drop(held);
+        waiter
+            .join()
+            .expect("Connection must finish closing before op_lock is released");
+    }
+
+    #[test]
+    fn enable_wal_verifies_journal_mode_readback_and_rejects_non_wal_fallback() {
+        let directory = crate::test_support::private_tempdir();
+        let path = directory.path().join("wal-readback.sqlite3");
+        prepare_database_path(&path).expect("prepare database file");
+        let file_connection = open_database(&path).expect("open file database");
+        enable_wal(&file_connection).expect("enable WAL on file database");
+        let mode: String = file_connection
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .expect("query journal_mode");
+        assert!(mode.eq_ignore_ascii_case("wal"), "expected wal, got {mode}");
+        enable_wal(&file_connection).expect("re-running enable_wal on WAL database is idempotent");
+
+        // SQLite cannot enable WAL on an in-memory database and silently returns
+        // `memory` from `PRAGMA journal_mode = WAL`; strict readback must reject it.
+        let memory_connection = Connection::open_in_memory().expect("open in-memory SQLite");
+        assert!(matches!(
+            enable_wal(&memory_connection),
+            Err(MessageStoreError::CorruptData(_))
+        ));
+    }
+
+    #[test]
+    fn poisoned_process_lock_recovers_without_wedging_store_operations() {
+        let directory = crate::test_support::private_tempdir();
+        let path = directory.path().join("poisoned.sqlite3");
+        let store = SqliteMessageStore::open(&path).expect("open message store");
+        let seeded = store
+            .enqueue(
+                "local",
+                &sample_message("before-poison", "hello", "worker-a"),
+            )
+            .expect("seed message before poison");
+
+        let poisoned_lock = Arc::clone(&store.op_lock);
+        let join_result = std::thread::spawn(move || {
+            let _guard = poisoned_lock.lock().expect("lock before simulated panic");
+            panic!("simulated panic while holding message op_lock");
+        })
+        .join();
+        assert!(join_result.is_err());
+        assert!(
+            store.op_lock.is_poisoned(),
+            "test fixture must poison op_lock"
+        );
+
+        let loaded = store
+            .get("local", &seeded.bundle.message.id)
+            .expect("read must recover from poisoned op_lock")
+            .expect("seeded message exists");
+        assert_eq!(loaded.message.id, seeded.bundle.message.id);
+
+        let after = store
+            .enqueue(
+                "local",
+                &sample_message("after-poison", "world", "worker-a"),
+            )
+            .expect("write must recover from poisoned op_lock");
+        let reopened = SqliteMessageStore::open(&path).expect("reopen after poison");
+        assert!(
+            reopened
+                .get("local", &after.bundle.message.id)
+                .expect("read via reopened store")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn same_process_aliased_multi_instance_concurrent_open_and_io_completes_without_deadlock() {
+        const ROUNDS_PER_THREAD: usize = 12;
+
+        let directory = crate::test_support::private_tempdir();
+        crate::test_support::create_private_dir(&directory.path().join("nested"));
+
+        let direct = directory.path().join("concurrent-aliases.sqlite3");
+        let mut aliases = vec![
+            direct.clone(),
+            directory
+                .path()
+                .join(".")
+                .join("concurrent-aliases.sqlite3"),
+            directory
+                .path()
+                .join("nested")
+                .join("..")
+                .join("concurrent-aliases.sqlite3"),
+        ];
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            aliases.push(directory.path().join("CONCURRENT-ALIASES.SQLITE3"));
+            aliases.push(
+                directory
+                    .path()
+                    .join("NESTED")
+                    .join("..")
+                    .join("Concurrent-Aliases.Sqlite3"),
+            );
+        }
+        #[cfg(windows)]
+        {
+            aliases.push(directory.path().join("concurrent-aliases.sqlite3."));
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            aliases.push(
+                directory
+                    .path()
+                    .join(".")
+                    .join("nested")
+                    .join("..")
+                    .join("concurrent-aliases.sqlite3"),
+            );
+            aliases.push(direct.clone());
+        }
+
+        let thread_count = aliases.len();
+        let expected_messages = thread_count * ROUNDS_PER_THREAD;
+        let barrier = Arc::new(Barrier::new(thread_count));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        let supervisor = std::thread::spawn(move || {
+            let handles = aliases
+                .into_iter()
+                .enumerate()
+                .map(|(worker, alias)| {
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        // Always reach the barrier before opening so no setup
+                        // failure can ever strand peer contender threads.
+                        barrier.wait();
+                        for round in 0..ROUNDS_PER_THREAD {
+                            let store =
+                                SqliteMessageStore::open(&alias).expect("open aliased store");
+                            let key = format!("worker-{worker}-round-{round}");
+                            let target = format!("worker-{worker}");
+                            let enqueued = store
+                                .enqueue("local", &sample_message(&key, "payload", &target))
+                                .expect("enqueue through aliased handle");
+                            let claimed = store
+                                .claim(
+                                    "local",
+                                    &ClaimQuery {
+                                        mailboxes: vec![DeliveryMailbox {
+                                            route: "worker".into(),
+                                            target: EndpointRef {
+                                                kind: EndpointKind::Worker,
+                                                id: target,
+                                            },
+                                        }],
+                                        limit: 2,
+                                    },
+                                    &LeaseRequest {
+                                        consumer: format!("consumer-{worker}"),
+                                        lease_seconds: 30,
+                                    },
+                                )
+                                .expect("claim through aliased handle");
+                            for leased in claimed {
+                                store
+                                    .mark_delivered(
+                                        "local",
+                                        &leased.receipt.mailbox,
+                                        &leased.receipt,
+                                    )
+                                    .expect("mark_delivered through aliased handle");
+                                store
+                                    .acknowledge("local", &leased.receipt.mailbox, &leased.receipt)
+                                    .expect("acknowledge through aliased handle");
+                            }
+                            let loaded = store
+                                .get("local", &enqueued.bundle.message.id)
+                                .expect("get through aliased handle")
+                                .expect("enqueued message must exist");
+                            assert_eq!(loaded.message.id, enqueued.bundle.message.id);
+                            drop(store);
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+
+            let mut results = Vec::with_capacity(handles.len());
+            for handle in handles {
+                results.push(handle.join());
+            }
+            for result in results {
+                result.expect("aliased worker panicked");
+            }
+            let _ = done_tx.send(());
+        });
+
+        match done_rx.recv_timeout(Duration::from_secs(25)) {
+            Ok(()) => supervisor.join().expect("join supervisor"),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                supervisor.join().expect("aliased worker panicked");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("concurrent aliased SQLite open/close/IO stalled past 25s budget");
+            }
+        }
+
+        let verifier = SqliteMessageStore::open(&direct).expect("open verifier store");
+        verifier
+            .audit_integrity()
+            .expect("database integrity after concurrent aliased churn");
+        let page = verifier
+            .list_conversation("local", "conversation-1", None, 1_000)
+            .expect("list all committed messages");
+        assert_eq!(page.items.len(), expected_messages);
+    }
+
+    #[cfg(unix)]
     #[test]
     #[ignore = "subprocess-only WAL writer probe"]
     fn wal_writer_lock_probe() {
