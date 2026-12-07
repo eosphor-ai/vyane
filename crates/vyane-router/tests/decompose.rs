@@ -7,7 +7,10 @@ use std::error::Error;
 
 use vyane_router::dag::{self, CycleMode, DagError, UnknownDependencyMode};
 use vyane_router::decompose::{self, DECOMPOSE_SYSTEM_PROMPT, DecompositionPlan, Subtask};
-use vyane_router::{build_merge_prompt, parse_decomposition, topological_layers};
+use vyane_router::{
+    DecompositionLimits, DecompositionValidationError, build_decomposition_prompt,
+    build_merge_prompt, parse_decomposition, topological_layers,
+};
 
 fn deps(edges: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
     edges
@@ -578,4 +581,47 @@ fn merge_prompt_matches_section_join() {
     assert!(DECOMPOSE_SYSTEM_PROMPT.contains("\u{2014}"));
     assert_eq!(DECOMPOSE_SYSTEM_PROMPT.len(), 1010);
     assert_eq!(DECOMPOSE_SYSTEM_PROMPT.chars().count(), 1008);
+}
+
+#[test]
+fn public_validation_and_prompt_contract_from_external_crate() {
+    let prompt = build_decomposition_prompt("Ship feature end to end", 0);
+    assert_eq!(
+        prompt,
+        build_decomposition_prompt("Ship feature end to end", 1)
+    );
+    assert_eq!(
+        build_decomposition_prompt("Ship feature end to end", 99),
+        build_decomposition_prompt(
+            "Ship feature end to end",
+            DecompositionLimits::DEFAULT_MAX_SUBTASKS
+        ),
+    );
+
+    let raw = r#"```json
+    {
+      "should_decompose": true,
+      "subtasks": [
+        {"name": "A", "task": "Root step", "provider": "claude", "depends_on": []},
+        {"name": "B", "task": "Left branch", "provider": "codex", "depends_on": ["A"]},
+        {"name": "C", "task": "Right branch", "provider": "gemini", "depends_on": ["A"]},
+        {"name": "D", "task": "Final verification", "provider": "auto", "depends_on": ["B", "C"]}
+      ]
+    }
+    ```"#;
+    let parsed = parse_decomposition(raw);
+    assert!(parsed.should_decompose);
+    let layers = parsed.validate().unwrap();
+    assert_eq!(
+        wave_names(&layers),
+        vec![vec!["A"], vec!["B", "C"], vec!["D"]]
+    );
+
+    let mut strict_limits = DecompositionLimits::default().with_max_layers(2);
+    strict_limits.max_subtasks = 4;
+    let err = parsed.validate_with_limits(&strict_limits).unwrap_err();
+    match err {
+        DecompositionValidationError::TooManyLayers { count: 3, max: 2 } => {}
+        other => panic!("unexpected error: {other:?}"),
+    }
 }

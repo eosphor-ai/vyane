@@ -44,7 +44,8 @@ pub mod decompose;
 pub use dag::{CycleMode, DagError, UnknownDependencyMode, topological_layers};
 pub use decision::{RouteDecision, RouteEffort, RouteTier};
 pub use decompose::{
-    DECOMPOSE_SYSTEM_PROMPT, DecompositionPlan, Subtask, build_merge_prompt, parse_decomposition,
+    DECOMPOSE_SYSTEM_PROMPT, DecompositionLimits, DecompositionPlan, DecompositionValidationError,
+    Subtask, build_decomposition_prompt, build_merge_prompt, parse_decomposition,
 };
 pub use feedback::{FeedbackNote, FeedbackOutcome, FeedbackScoring};
 pub use intent::{IntentCategory, IntentResult, classify_intent};
