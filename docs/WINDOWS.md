@@ -148,9 +148,11 @@ CLI contracts. The platform split in source is:
   held. On Windows, all four strip non-verbatim trailing ASCII dots and spaces
   (`trim_windows_component`) on replayed components while preserving verbatim
   (`\\?\` and `\\?\UNC\`) paths and rejecting dot-only or space-only components
-  (`vyane-goal` also validates all normal components upfront and trims
-  non-verbatim trailing dots and spaces on SQLite `-wal`/`-shm` sidecar paths
-  so sidecar validation targets the same physical files opened by SQLite).
+  (`vyane-goal` also validates all normal components upfront; `vyane-goal` and
+  `vyane-message` also trim non-verbatim trailing dots and spaces on SQLite
+  `-wal`/`-shm` sidecar paths so sidecar validation targets the same physical
+  files opened by SQLite, whereas `vyane-task` and `vyane-agent` append the
+  suffix to the path as given).
   All four fold lock-key casing on Windows (and macOS; Linux preserves exact
   case) so case-varied spellings of one physical database share a single
   process mutex: `vyane-task` folds bidirectionally through
