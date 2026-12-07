@@ -29,10 +29,11 @@ use chrono::{DateTime, Utc};
 use thiserror::Error;
 use tokio::time::Instant;
 use vyane_broker::{
-    DEFAULT_DEAD_LETTER_CAPACITY, DeadLetterRecord, FileDeadLetterStore, FileWakePolicyStore,
-    NewDeadLetter, RetryPolicy, RetryingWakeSink, TokioWakeSleeper, WakeDecision, WakeDenyReason,
-    WakeDispatch, WakePolicy, WakePolicyConfig, WakePolicyError, WakePolicyState, WakeRequest,
-    WakeRetryOutcome, WakeSink, WakeSinkError, WakeSinkReceipt, WakeSleeper, WakeStoreError,
+    DEFAULT_DEAD_LETTER_CAPACITY, DeadLetterRecord, FailureClass, FileDeadLetterStore,
+    FileWakePolicyStore, NewDeadLetter, RetryPolicy, RetryingWakeSink, TokioWakeSleeper,
+    WakeDecision, WakeDenyReason, WakeDispatch, WakePolicy, WakePolicyConfig, WakePolicyError,
+    WakePolicyState, WakeRequest, WakeRetryOutcome, WakeSink, WakeSinkError, WakeSinkReceipt,
+    WakeSleeper, WakeStoreError,
 };
 
 /// Default per-dispatch delivery deadline budget handed to [`WakeDispatch`].
@@ -137,9 +138,9 @@ impl DurableWakeConfig {
 
 /// Failure opening, configuring, or persisting [`DurableWakeService`] state.
 ///
-/// Messages name the failure kind only and never include file paths,
-/// credentials, raw payloads, or caller-supplied values.
-#[derive(Debug, Error)]
+/// Messages and `Debug` output name the failure kind only and never include
+/// file paths, credentials, raw payloads, or caller-supplied values.
+#[derive(Error)]
 #[non_exhaustive]
 pub enum DurableWakeError {
     /// Configuration was invalid.
@@ -148,12 +149,75 @@ pub enum DurableWakeError {
     /// Wake policy configuration or restored state was rejected.
     #[error("wake policy error: {0}")]
     Policy(#[from] WakePolicyError),
-    /// Persistent snapshot load or save failed.
+    /// Persistent snapshot load or pre-delivery policy save failed.
     #[error(transparent)]
     Store(#[from] WakeStoreError),
     /// No persisted dead-letter record matched the requested event id.
     #[error("dead-letter record not found")]
     DeadLetterNotFound,
+    /// Delivery failed and persisting the sanitized dead-letter record failed.
+    ///
+    /// `record` preserves the sanitized dead-letter entry so callers never
+    /// silently lose it. When `policy_rolled_back` is `true`, the wake was
+    /// guaranteed undelivered and the policy snapshot was rolled back on disk;
+    /// when `false`, the policy entry remains committed on disk (either
+    /// because delivery was [`FailureClass::Uncertain`] or because rollback
+    /// persistence also failed).
+    #[error(
+        "failed to persist dead-letter record (policy_rolled_back={policy_rolled_back}): {source}"
+    )]
+    DeadLetterPersist {
+        /// Sanitized dead-letter record that could not be persisted on disk.
+        record: Box<DeadLetterRecord>,
+        /// Whether the admitted policy snapshot was rolled back on disk.
+        policy_rolled_back: bool,
+        /// Underlying dead-letter store failure.
+        #[source]
+        source: WakeStoreError,
+    },
+    /// Replay delivery succeeded, but persisting removal of the dead-letter
+    /// record failed.
+    ///
+    /// `receipt` confirms remote delivery succeeded while the record remains
+    /// preserved in the local dead-letter store.
+    #[error("replay delivered but failed to persist dead-letter removal: {source}")]
+    ReplayAckPersist {
+        /// Confirmed delivery receipt from the sink.
+        receipt: WakeSinkReceipt,
+        /// Underlying dead-letter store failure.
+        #[source]
+        source: WakeStoreError,
+    },
+}
+
+impl fmt::Debug for DurableWakeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidConfig(message) => formatter
+                .debug_tuple("InvalidConfig")
+                .field(message)
+                .finish(),
+            Self::Policy(error) => formatter.debug_tuple("Policy").field(error).finish(),
+            Self::Store(error) => formatter.debug_tuple("Store").field(error).finish(),
+            Self::DeadLetterNotFound => formatter.write_str("DeadLetterNotFound"),
+            Self::DeadLetterPersist {
+                record,
+                policy_rolled_back,
+                source,
+            } => formatter
+                .debug_struct("DeadLetterPersist")
+                .field("failure_class", &record.failure_class)
+                .field("attempts", &record.attempts)
+                .field("last_error_code", &record.last_error_code)
+                .field("policy_rolled_back", policy_rolled_back)
+                .field("source", source)
+                .finish_non_exhaustive(),
+            Self::ReplayAckPersist { source, .. } => formatter
+                .debug_struct("ReplayAckPersist")
+                .field("source", source)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 /// Result of one [`DurableWakeService::dispatch`] call.
@@ -345,9 +409,37 @@ impl DurableWakeService {
     /// deliver through [`RetryingWakeSink`], and persist any terminal failure
     /// as a sanitized dead-letter record.
     ///
-    /// When policy denies the request, the sink is not called and the
-    /// dead-letter store is untouched. When persisting updated policy state
-    /// fails, the in-memory policy is rolled back and the sink is not called.
+    /// # Durability semantics
+    ///
+    /// * **Policy denied:** returns `Ok(WakeServiceOutcome::Denied(_))`; the
+    ///   sink is not called and neither store is modified.
+    /// * **Pre-delivery policy save failure:** rolls back in-memory policy
+    ///   state, skips the sink, and returns `Err(DurableWakeError::Store(_))`.
+    ///   The caller may safely retry the request.
+    /// * **Delivery succeeded:** returns
+    ///   `Ok(WakeServiceOutcome::Delivered { .. })` with the admitted policy
+    ///   entry committed on disk.
+    /// * **Delivery failed and dead-letter persisted:** returns
+    ///   `Ok(WakeServiceOutcome::DeadLettered { .. })`; the policy entry stays
+    ///   committed on disk and the sanitized record is durably queued for
+    ///   [`Self::replay_dead_letter`].
+    /// * **Delivery failed and dead-letter persistence failed:** returns
+    ///   `Err(DurableWakeError::DeadLetterPersist { record, policy_rolled_back, source })`,
+    ///   preserving the sanitized `record` instead of silently dropping it and
+    ///   separating this outcome from pre-delivery [`DurableWakeError::Store`]
+    ///   failures:
+    ///   * For definitely-undelivered failure classes
+    ///     ([`FailureClass::Transient`] and [`FailureClass::Permanent`]), the
+    ///     service attempts to restore and re-save the pre-dispatch policy
+    ///     snapshot. `policy_rolled_back` is `true` iff that rollback save
+    ///     succeeds, keeping memory and disk synchronized so a retry is
+    ///     admitted instead of denied as `Duplicate`. If the rollback save
+    ///     fails, `policy_rolled_back` is `false` and in-memory policy stays
+    ///     matched to the committed on-disk snapshot.
+    ///   * For [`FailureClass::Uncertain`], delivery may already have
+    ///     succeeded, so policy is never rolled back
+    ///     (`policy_rolled_back == false`) to prevent duplicate wake storms
+    ///     across retries or restarts.
     pub async fn dispatch(
         &mut self,
         request: &WakeRequest<'_>,
@@ -367,6 +459,14 @@ impl DurableWakeService {
             WakeDecision::Allow => {}
         }
 
+        let retrying = match self.build_retrying_sink(sink, now) {
+            Ok(retrying) => retrying,
+            Err(error) => {
+                self.restore_policy_snapshot(prior_state);
+                return Err(error);
+            }
+        };
+
         // Persist updated dedup/storm state before calling the sink so an
         // immediate restart cannot re-admit the same wake.
         if let Err(error) = self.policy_store.save(&self.policy) {
@@ -381,7 +481,6 @@ impl DurableWakeService {
             transport_idempotency_key: request.envelope.idempotency_key.clone(),
             deadline: Instant::now() + self.delivery_timeout,
         };
-        let retrying = self.build_retrying_sink(sink, now)?;
 
         match retrying.deliver_with_retry(&wake_dispatch).await {
             WakeRetryOutcome::Delivered { receipt, attempts } => {
@@ -392,32 +491,69 @@ impl DurableWakeService {
                 error,
                 attempts,
                 record,
-            } => {
-                let persisted = self
-                    .dead_letter_store
-                    .push_and_save(NewDeadLetter::from(*record))?;
-                tracing::warn!(
-                    outcome = "dead_lettered",
-                    attempts,
-                    failure_class = persisted.failure_class.as_str(),
-                    error_code = persisted.last_error_code,
-                    "durable wake dispatch"
-                );
-                Ok(WakeServiceOutcome::DeadLettered {
-                    error,
-                    attempts,
-                    record: Box::new(persisted),
-                })
-            }
+            } => match self
+                .dead_letter_store
+                .push_and_save(NewDeadLetter::from((*record).clone()))
+            {
+                Ok(persisted) => {
+                    tracing::warn!(
+                        outcome = "dead_lettered",
+                        attempts,
+                        failure_class = persisted.failure_class.as_str(),
+                        error_code = persisted.last_error_code,
+                        "durable wake dispatch"
+                    );
+                    Ok(WakeServiceOutcome::DeadLettered {
+                        error,
+                        attempts,
+                        record: Box::new(persisted),
+                    })
+                }
+                Err(source) => {
+                    let rollback_allowed = match record.failure_class {
+                        FailureClass::Transient | FailureClass::Permanent => true,
+                        FailureClass::Uncertain => false,
+                    };
+                    let policy_rolled_back = if rollback_allowed {
+                        self.try_rollback_policy_snapshot(prior_state)
+                    } else {
+                        false
+                    };
+                    tracing::warn!(
+                        outcome = "dead_letter_persist_failed",
+                        attempts,
+                        failure_class = record.failure_class.as_str(),
+                        error_code = record.last_error_code,
+                        policy_rolled_back,
+                        "durable wake dispatch"
+                    );
+                    Err(DurableWakeError::DeadLetterPersist {
+                        record,
+                        policy_rolled_back,
+                        source,
+                    })
+                }
+            },
         }
     }
 
     /// Replay the oldest persisted dead-letter record matching `event_id`
     /// through [`RetryingWakeSink`].
     ///
-    /// The record is atomically removed from [`FileDeadLetterStore`] only
-    /// after delivery succeeds. On failure, the record remains preserved on
-    /// disk.
+    /// # Durability semantics
+    ///
+    /// * **Record absent:** returns `Err(DurableWakeError::DeadLetterNotFound)`
+    ///   without calling the sink.
+    /// * **Replay failed:** the dead-letter record remains preserved in memory
+    ///   and on disk, and `Ok(WakeReplayOutcome::Failed { .. })` is returned.
+    /// * **Replay succeeded and removal persisted:** the record is atomically
+    ///   removed from [`FileDeadLetterStore`] and
+    ///   `Ok(WakeReplayOutcome::Delivered { .. })` is returned.
+    /// * **Replay succeeded but removal persistence failed:** returns
+    ///   `Err(DurableWakeError::ReplayAckPersist { receipt, source })` so the
+    ///   caller receives the confirmed [`WakeSinkReceipt`] and knows remote
+    ///   delivery succeeded while the record remains preserved in the local
+    ///   dead-letter store.
     pub async fn replay_dead_letter(
         &mut self,
         event_id: &str,
@@ -438,7 +574,14 @@ impl DurableWakeService {
 
         match retrying.deliver_with_retry(&dispatch).await {
             WakeRetryOutcome::Delivered { receipt, attempts } => {
-                self.dead_letter_store.remove(record.id)?;
+                if let Err(source) = self.dead_letter_store.remove(record.id) {
+                    tracing::warn!(
+                        outcome = "replay_ack_persist_failed",
+                        attempts,
+                        "durable wake replay"
+                    );
+                    return Err(DurableWakeError::ReplayAckPersist { receipt, source });
+                }
                 tracing::info!(outcome = "delivered", attempts, "durable wake replay");
                 Ok(WakeReplayOutcome::Delivered {
                     record_id: record.id,
@@ -476,12 +619,29 @@ impl DurableWakeService {
             .with_clock(move || now))
     }
 
+    fn rebuild_policy_snapshot(&self, snapshot: WakePolicyState) -> Option<WakePolicy> {
+        let mut rebuilt = WakePolicy::new(self.policy_config.clone()).ok()?;
+        if let Some(high_water) = snapshot.high_water {
+            rebuilt.restore_state(snapshot, high_water).ok()?;
+        }
+        Some(rebuilt)
+    }
+
     fn restore_policy_snapshot(&mut self, prior: WakePolicyState) {
-        if let Ok(mut rebuilt) = WakePolicy::new(self.policy_config.clone()) {
-            if let Some(high_water) = prior.high_water {
-                let _ = rebuilt.restore_state(prior, high_water);
-            }
+        if let Some(rebuilt) = self.rebuild_policy_snapshot(prior) {
             self.policy = rebuilt;
+        }
+    }
+
+    fn try_rollback_policy_snapshot(&mut self, prior: WakePolicyState) -> bool {
+        let Some(rebuilt) = self.rebuild_policy_snapshot(prior) else {
+            return false;
+        };
+        if self.policy_store.save(&rebuilt).is_ok() {
+            self.policy = rebuilt;
+            true
+        } else {
+            false
         }
     }
 }
@@ -499,8 +659,8 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
     use vyane_broker::{
-        DEAD_LETTER_STORE_VERSION, FailureClass, ValidatedWakeEnvelope, WAKE_MESSAGE_KIND,
-        WakeAllowlist, WakeCategory, WakeEnvelope, WebhookWakeSink, WebhookWakeSinkConfig,
+        DEAD_LETTER_STORE_VERSION, ValidatedWakeEnvelope, WAKE_MESSAGE_KIND, WakeAllowlist,
+        WakeCategory, WakeEnvelope, WebhookWakeSink, WebhookWakeSinkConfig,
     };
     use vyane_core::{SecureTarget, private_problem};
 
@@ -1379,6 +1539,260 @@ mod tests {
             "wake-policy.json",
             "wake-dead-letters.json",
             "evt-webhook",
+        ] {
+            assert!(!logs.contains(secret), "leaked {secret} in logs: {logs}");
+        }
+    }
+
+    struct PolicySabotagingRejectSink {
+        policy_path: PathBuf,
+        backup_path: PathBuf,
+    }
+
+    #[async_trait]
+    impl WakeSink for PolicySabotagingRejectSink {
+        fn name(&self) -> &str {
+            "sabotage"
+        }
+
+        async fn deliver(
+            &self,
+            _dispatch: &WakeDispatch,
+        ) -> Result<WakeSinkReceipt, WakeSinkError> {
+            std::fs::rename(&self.policy_path, &self.backup_path).unwrap();
+            std::fs::create_dir(&self.policy_path).unwrap();
+            Err(WakeSinkError::Rejected {
+                code: "wake_sink_rejected",
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn dead_letter_persist_rollback_failure_keeps_memory_aligned_with_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("wake-policy.json");
+        let policy_backup = dir.path().join("wake-policy.json.bak");
+        let dlq_path = dir.path().join("wake-dead-letters.json");
+
+        let mut service = DurableWakeService::open(config_in(&dir, 4), at(0)).unwrap();
+        std::fs::create_dir(&dlq_path).unwrap();
+
+        let env = envelope("evt-double-fail", "key-double-fail");
+        let req = WakeRequest {
+            sender: "planner",
+            target: "reviewer",
+            envelope: &env,
+        };
+        let sink = Arc::new(PolicySabotagingRejectSink {
+            policy_path: policy_path.clone(),
+            backup_path: policy_backup.clone(),
+        });
+        let err = service
+            .dispatch(&req, at(1), sink as Arc<dyn WakeSink>)
+            .await
+            .unwrap_err();
+        match err {
+            DurableWakeError::DeadLetterPersist {
+                record,
+                policy_rolled_back,
+                source,
+            } => {
+                assert!(
+                    !policy_rolled_back,
+                    "rollback save failed so policy_rolled_back must be false"
+                );
+                assert!(matches!(source, WakeStoreError::NotAFile));
+                assert_eq!(record.failure_class, FailureClass::Permanent);
+                assert_eq!(record.envelope.event_id, "evt-double-fail");
+            }
+            other => panic!("expected DeadLetterPersist, got {other:?}"),
+        }
+
+        // In-memory policy must still match the committed snapshot on disk.
+        assert_eq!(service.policy_dedup_len(), 1);
+        assert_eq!(service.dead_letter_len(), 0);
+        let noop = ScriptedSink::new(vec![Ok(())]);
+        let inproc = service
+            .dispatch(&req, at(2), Arc::clone(&noop) as Arc<dyn WakeSink>)
+            .await
+            .unwrap();
+        assert_eq!(
+            inproc,
+            WakeServiceOutcome::Denied(WakeDenyReason::Duplicate)
+        );
+        assert_eq!(noop.calls(), 0);
+
+        // Restore the committed policy snapshot and verify restart agrees with memory.
+        drop(service);
+        std::fs::remove_dir(&policy_path).unwrap();
+        std::fs::rename(&policy_backup, &policy_path).unwrap();
+        std::fs::remove_dir(&dlq_path).unwrap();
+
+        let mut restarted = DurableWakeService::open(config_in(&dir, 4), at(3)).unwrap();
+        assert_eq!(restarted.policy_dedup_len(), 1);
+        let after_restart = restarted
+            .dispatch(&req, at(4), Arc::clone(&noop) as Arc<dyn WakeSink>)
+            .await
+            .unwrap();
+        assert_eq!(
+            after_restart,
+            WakeServiceOutcome::Denied(WakeDenyReason::Duplicate)
+        );
+        assert_eq!(noop.calls(), 0);
+    }
+
+    #[test]
+    fn dead_letter_persist_and_replay_ack_persist_never_leak_secrets_paths_or_bodies() {
+        let dir = tempfile::tempdir().unwrap();
+        let dlq_path = dir.path().join("wake-dead-letters.json");
+        let dlq_backup = dir.path().join("wake-dead-letters.json.bak");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let logs = capture_tracing(|| {
+            runtime.block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+
+                let server = tokio::spawn(async move {
+                    for response in [
+                        format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            BODY_CANARY.len(),
+                            BODY_CANARY
+                        ),
+                        format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            BODY_CANARY.len(),
+                            BODY_CANARY
+                        ),
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                            .to_string(),
+                    ] {
+                        let (mut stream, _) = listener.accept().await.unwrap();
+                        let mut buf = [0_u8; 4096];
+                        let _ = stream.read(&mut buf).await;
+                        stream.write_all(response.as_bytes()).await.unwrap();
+                        let _ = stream.shutdown().await;
+                    }
+                });
+
+                let webhook_url = format!("http://{addr}/private-hook-secret-path");
+                let webhook_sink = Arc::new(
+                    WebhookWakeSink::new(
+                        "local-hook",
+                        WebhookWakeSinkConfig::new(webhook_url).bearer_token(BEARER_CANARY),
+                    )
+                    .unwrap(),
+                );
+
+                let mut service = DurableWakeService::open(config_in(&dir, 4), at(0)).unwrap();
+                let env = envelope(EVENT_CANARY, "key-secret-check");
+                let req = WakeRequest {
+                    sender: "planner",
+                    target: "reviewer",
+                    envelope: &env,
+                };
+
+                // 1. Trigger DeadLetterPersist and inspect Display, Debug, and record.
+                std::fs::create_dir(&dlq_path).unwrap();
+                let err = service
+                    .dispatch(&req, at(1), Arc::clone(&webhook_sink) as Arc<dyn WakeSink>)
+                    .await
+                    .unwrap_err();
+                let err_display = err.to_string();
+                let err_debug = format!("{err:?}");
+                for secret in [
+                    BEARER_CANARY,
+                    BODY_CANARY,
+                    EVENT_CANARY,
+                    "private-hook-secret-path",
+                    "wake-policy.json",
+                    "wake-dead-letters.json",
+                ] {
+                    assert!(
+                        !err_display.contains(secret),
+                        "leaked {secret} in Display: {err_display}"
+                    );
+                    assert!(
+                        !err_debug.contains(secret),
+                        "leaked {secret} in Debug: {err_debug}"
+                    );
+                }
+                let record = match err {
+                    DurableWakeError::DeadLetterPersist {
+                        record,
+                        policy_rolled_back: true,
+                        ..
+                    } => record,
+                    other => panic!("expected DeadLetterPersist, got {other:?}"),
+                };
+                let record_debug = format!("{record:?}");
+                for secret in [BEARER_CANARY, BODY_CANARY, "private-hook-secret-path"] {
+                    assert!(
+                        !record_debug.contains(secret),
+                        "leaked {secret} in record Debug: {record_debug}"
+                    );
+                }
+
+                // 2. Fix DLQ path, dead-letter cleanly, then break DLQ path during replay to test ReplayAckPersist.
+                std::fs::remove_dir(&dlq_path).unwrap();
+                let out = service
+                    .dispatch(&req, at(2), Arc::clone(&webhook_sink) as Arc<dyn WakeSink>)
+                    .await
+                    .unwrap();
+                assert!(matches!(out, WakeServiceOutcome::DeadLettered { .. }));
+
+                std::fs::rename(&dlq_path, &dlq_backup).unwrap();
+                std::fs::create_dir(&dlq_path).unwrap();
+                let replay_err = service
+                    .replay_dead_letter(
+                        EVENT_CANARY,
+                        at(3),
+                        Arc::clone(&webhook_sink) as Arc<dyn WakeSink>,
+                    )
+                    .await
+                    .unwrap_err();
+                let replay_display = replay_err.to_string();
+                let replay_debug = format!("{replay_err:?}");
+                for secret in [
+                    BEARER_CANARY,
+                    BODY_CANARY,
+                    EVENT_CANARY,
+                    "private-hook-secret-path",
+                    "wake-policy.json",
+                    "wake-dead-letters.json",
+                ] {
+                    assert!(
+                        !replay_display.contains(secret),
+                        "leaked {secret} in ReplayAckPersist Display: {replay_display}"
+                    );
+                    assert!(
+                        !replay_debug.contains(secret),
+                        "leaked {secret} in ReplayAckPersist Debug: {replay_debug}"
+                    );
+                }
+                assert!(matches!(
+                    replay_err,
+                    DurableWakeError::ReplayAckPersist {
+                        source: WakeStoreError::NotAFile,
+                        ..
+                    }
+                ));
+
+                server.await.unwrap();
+            });
+        });
+
+        for secret in [
+            BEARER_CANARY,
+            BODY_CANARY,
+            EVENT_CANARY,
+            "private-hook-secret-path",
+            "wake-policy.json",
+            "wake-dead-letters.json",
         ] {
             assert!(!logs.contains(secret), "leaked {secret} in logs: {logs}");
         }
