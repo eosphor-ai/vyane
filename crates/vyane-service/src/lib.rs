@@ -249,10 +249,10 @@ pub use task::{
     build_task_spec, parse_labels, validate_user_routing_labels,
 };
 pub use vyane_broker::{
-    DeadLetterRecord, FailureClass, RetryPolicy, SnapshotCommitOutcome, TokioWakeSleeper,
-    ValidatedWakeEnvelope, WAKE_MESSAGE_KIND, WakeAllowlist, WakeCategory, WakeDenyReason,
-    WakeDispatch, WakeEnvelope, WakePolicyConfig, WakePolicyError, WakeRequest, WakeSink,
-    WakeSinkError, WakeSinkReceipt, WakeSleeper, WakeStoreError, WakeStoreMetrics,
+    DeadLetterRecord, DeadLetterSummary, FailureClass, RetryPolicy, SnapshotCommitOutcome,
+    TokioWakeSleeper, ValidatedWakeEnvelope, WAKE_MESSAGE_KIND, WakeAllowlist, WakeCategory,
+    WakeDenyReason, WakeDispatch, WakeEnvelope, WakePolicyConfig, WakePolicyError, WakeRequest,
+    WakeSink, WakeSinkError, WakeSinkReceipt, WakeSleeper, WakeStoreError, WakeStoreMetrics,
 };
 pub use vyane_config::{BrokerError, Policy, SecretBroker, SecretMaterial, SecurityPolicyConfig};
 pub use vyane_kernel::DispatchExecutionOptions;
