@@ -41,6 +41,9 @@
 //!     consensus machine. [`ServiceRoundtableExecutor`] sends one turn through
 //!     [`VyaneService::dispatch`]. Ordinary dispatch and broadcast do not start
 //!     a roundtable.
+//! 11. **Opt-in durable wake service** — [`DurableWakeService`] composes wake
+//!     policy persistence, bounded retries, and crash-safe dead-letter replay
+//!     without running background tasks during ordinary dispatch.
 //!
 //! The CLI is now a thin assembler: it parses arguments, calls into this crate,
 //! and formats output. The REST API and MCP server will do the same, sharing
@@ -86,6 +89,7 @@ mod task;
 #[cfg(test)]
 mod test_support;
 mod waiting;
+mod wake;
 
 pub use agent::AgentProjectionComponents;
 pub use agent_completion::{
@@ -244,6 +248,12 @@ pub use task::{
     MAX_LABEL_KEY_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, MAX_LABELS_TOTAL_BYTES,
     build_task_spec, parse_labels, validate_user_routing_labels,
 };
+pub use vyane_broker::{
+    DeadLetterRecord, FailureClass, RetryPolicy, TokioWakeSleeper, ValidatedWakeEnvelope,
+    WAKE_MESSAGE_KIND, WakeAllowlist, WakeCategory, WakeDenyReason, WakeDispatch, WakeEnvelope,
+    WakePolicyConfig, WakePolicyError, WakeRequest, WakeSink, WakeSinkError, WakeSinkReceipt,
+    WakeSleeper, WakeStoreError,
+};
 pub use vyane_config::{BrokerError, Policy, SecretBroker, SecretMaterial, SecurityPolicyConfig};
 pub use vyane_kernel::DispatchExecutionOptions;
 pub use vyane_kernel::retry_policy::{RetryDisposition, SupervisionTermination};
@@ -252,4 +262,8 @@ pub use waiting::{
     WaitingQueryError, WaitingRead, WaitingSourceName, WaitingSourceReason, WaitingSourceReport,
     WaitingSourceStatus, assemble_waiting_list, collect_waiting_list, format_waiting_list,
     waits_for_human_decision,
+};
+pub use wake::{
+    DEFAULT_WAKE_DELIVERY_TIMEOUT, DurableWakeConfig, DurableWakeError, DurableWakeService,
+    MAX_WAKE_DELIVERY_TIMEOUT, WakeReplayOutcome, WakeServiceOutcome,
 };
