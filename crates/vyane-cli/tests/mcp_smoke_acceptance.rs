@@ -19,6 +19,7 @@ const TOOLS: &[&str] = &[
     "vyane_feedback",
     "vyane_history",
     "vyane_outcomes",
+    "vyane_roundtable",
     "vyane_route",
     "vyane_session_inspect",
     "vyane_sessions",
@@ -27,6 +28,10 @@ const TOOLS: &[&str] = &[
     "vyane_workflow_status",
     "vyane_workflow_submit",
 ];
+
+/// `vyane mcp-smoke` prints at most its default of 13 names. `tool_count` stays
+/// the full sorted set.
+const SMOKE_DEFAULT_NAME_LIMIT: usize = 13;
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -201,13 +206,13 @@ fn mcp_smoke_human_output_lists_sorted_names() {
     let mut lines = text.lines();
     let first = lines.next().expect("status line");
     let millis = first
-        .strip_prefix("MCP stdio smoke OK: 13 tool(s), ")
+        .strip_prefix(&format!("MCP stdio smoke OK: {} tool(s), ", TOOLS.len()))
         .and_then(|rest| rest.strip_suffix("ms"))
         .expect(first);
     assert!(millis.chars().all(|ch| ch.is_ascii_digit()), "{first}");
     assert_eq!(
         lines.next().expect("tool line"),
-        format!("  {}", TOOLS.join(", "))
+        format!("  {}", TOOLS[..SMOKE_DEFAULT_NAME_LIMIT].join(", "))
     );
     assert!(lines.next().is_none(), "{text}");
     isolated.assert_untouched();
@@ -231,7 +236,8 @@ fn mcp_smoke_zero_tool_limit_omits_the_name_line() {
     let mut lines = text.lines();
     let first = lines.next().expect("status line");
     assert!(
-        first.starts_with("MCP stdio smoke OK: 13 tool(s), ") && first.ends_with("ms"),
+        first.starts_with(&format!("MCP stdio smoke OK: {} tool(s), ", TOOLS.len()))
+            && first.ends_with("ms"),
         "{first}"
     );
     assert!(lines.next().is_none(), "{text}");

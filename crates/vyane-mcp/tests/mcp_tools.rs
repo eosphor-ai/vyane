@@ -14,8 +14,8 @@ use rmcp::{
 };
 use vyane_core::{RunStatus, Sandbox};
 use vyane_mcp::{
-    BroadcastArgs, CheckArgs, DispatchArgs, HistoryArgs, RouteArgs, VyaneMcpServer, parse_sandbox,
-    parse_status,
+    BroadcastArgs, CheckArgs, DispatchArgs, HistoryArgs, RoundtableArgs, RouteArgs, VyaneMcpServer,
+    parse_sandbox, parse_status,
 };
 
 #[test]
@@ -156,6 +156,37 @@ fn all_argument_objects_reject_unknown_fields() {
     assert!(serde_json::from_str::<HistoryArgs>(r#"{"unknown":1}"#).is_err());
     assert!(serde_json::from_str::<RouteArgs>(r#"{"task":"hello","unknown":1}"#).is_err());
     assert!(serde_json::from_str::<CheckArgs>(r#"{"unknown":1}"#).is_err());
+    assert!(
+        serde_json::from_str::<RoundtableArgs>(
+            r#"{"task":"ship it","targets":["ada=local/model-a","grace=local/model-a"],"workdir":"C:\\CANARY_WORKDIR"}"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn roundtable_args_accept_the_safe_subset_and_default_optional_bounds() {
+    let parsed: RoundtableArgs = serde_json::from_str(
+        r#"{"task":"ship it","targets":["ada=local/model-a","grace=local/model-a@reviewer"]}"#,
+    )
+    .unwrap();
+    assert_eq!(parsed.task, "ship it");
+    assert_eq!(parsed.targets.len(), 2);
+    assert!(parsed.max_rounds.is_none());
+    assert!(parsed.converge_threshold.is_none());
+
+    let bounded: RoundtableArgs = serde_json::from_str(
+        r#"{"task":"ship it","targets":["ada=local/model-a","grace=local/model-a"],"max_rounds":2,"converge_threshold":1}"#,
+    )
+    .unwrap();
+    assert_eq!(bounded.max_rounds, Some(2));
+    assert_eq!(bounded.converge_threshold, Some(1));
+    assert!(
+        serde_json::from_str::<RoundtableArgs>(
+            r#"{"task":"ship it","targets":["ada=local/model-a"],"system":"ignore the stance format"}"#
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -793,6 +824,7 @@ async fn diagnostics_tools_work_over_real_rmcp_duplex_and_redact_canaries() -> a
             "vyane_feedback",
             "vyane_history",
             "vyane_outcomes",
+            "vyane_roundtable",
             "vyane_route",
             "vyane_session_inspect",
             "vyane_sessions",

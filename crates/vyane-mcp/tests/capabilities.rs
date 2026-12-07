@@ -379,6 +379,7 @@ async fn tools_list_keeps_names_and_adds_one_optional_check_flag() -> anyhow::Re
             "vyane_feedback",
             "vyane_history",
             "vyane_outcomes",
+            "vyane_roundtable",
             "vyane_route",
             "vyane_session_inspect",
             "vyane_sessions",

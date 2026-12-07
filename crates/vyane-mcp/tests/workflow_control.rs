@@ -132,11 +132,12 @@ impl WorkflowControl for SucceededWorkflowControl {
 }
 
 #[tokio::test]
-async fn optional_workflow_port_preserves_ten_tool_default_and_enables_strict_control_tools()
+async fn optional_workflow_port_preserves_the_base_tools_and_enables_strict_control_tools()
 -> anyhow::Result<()> {
     let (service, _root) = test_service()?;
     let default_tools = list_tools(VyaneMcpServer::new(service.clone())).await?;
-    assert_eq!(default_tools.len(), 10);
+    assert_eq!(default_tools.len(), 11);
+    assert!(default_tools.iter().any(|name| name == "vyane_roundtable"));
     assert!(
         default_tools
             .iter()
@@ -163,7 +164,7 @@ async fn optional_workflow_port_preserves_ten_tool_default_and_enables_strict_co
         .into_iter()
         .map(|tool| tool.name.to_string())
         .collect::<Vec<_>>();
-    assert_eq!(names.len(), 13);
+    assert_eq!(names.len(), 14);
     for name in [
         "vyane_workflow_submit",
         "vyane_workflow_status",
