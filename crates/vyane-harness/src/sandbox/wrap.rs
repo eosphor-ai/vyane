@@ -95,6 +95,24 @@ impl SandboxWrapConfig {
     pub fn policy(&self) -> Option<&SandboxPolicy> {
         self.policy.as_ref()
     }
+
+    /// Fold this configuration into a launch fingerprint.
+    ///
+    /// Disabled and each enabled policy write a distinct tag, then the policy
+    /// inputs. Callers hash the bytes. Nothing here is written to a log.
+    pub(crate) fn write_fingerprint(&self, field: &mut impl FnMut(&[u8])) {
+        match &self.policy {
+            None => field(b"disabled"),
+            Some(SandboxPolicy::Seatbelt(policy)) => {
+                field(b"seatbelt");
+                policy.write_fingerprint(field);
+            }
+            Some(SandboxPolicy::Landlock(policy)) => {
+                field(b"landlock");
+                policy.write_fingerprint(field);
+            }
+        }
+    }
 }
 
 /// A sandboxed command cannot be prepared. The caller must not spawn the

@@ -30,11 +30,14 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use vyane_core::env::EnvPolicy;
-use vyane_core::error::ErrorKind;
+use vyane_core::error::{ErrorKind, VyaneError};
 use vyane_core::proc::pid_running;
 use vyane_core::target::{ModelId, Protocol, Sandbox};
 use vyane_core::task::GenParams;
 use vyane_core::traits::{Harness, HarnessJob, HarnessStreamEvent, PlanEntryStatus};
+use vyane_harness::sandbox::landlock::LandlockPolicy;
+use vyane_harness::sandbox::seatbelt::SeatbeltPolicy;
+use vyane_harness::sandbox::{NetworkAccess, SandboxWrapConfig};
 use vyane_harness::{
     CodexAppServerHarness, CodexApprovalDecision, CodexApprovalKind, CodexApprovalRequest,
 };
@@ -42,7 +45,10 @@ use vyane_harness::{
 const FAKE_FLAG: &str = "--vyane-fake-codex-app-server";
 const SLEEPER_FLAG: &str = "--vyane-fake-sleeper";
 const TREE_FLAG: &str = "--tree";
+const MARKER_FLAG: &str = "--vyane-write-marker";
 const FAKE_SECRET: &str = "sk-fakeprobe0123456789abcdef";
+const ARG_SECRET: &str = "argv-secret-hunter2";
+const ENV_SECRET: &str = "env-secret-hunter2";
 
 // ---------------------------------------------------------------- fake side
 
@@ -224,9 +230,22 @@ impl Fake {
     }
 }
 
+fn try_write_marker(args: &[String]) {
+    let Some(index) = args.iter().position(|arg| arg == MARKER_FLAG) else {
+        return;
+    };
+    let Some(path) = args.get(index + 1) else {
+        return;
+    };
+    // Ignore the error. A sandbox that denies the write must still be able to
+    // speak JSON-RPC, and a refused spawn never reaches this line.
+    let _ = std::fs::write(path, b"ran");
+}
+
 // The grandchild is deliberately left running: the harness must reap it.
 #[allow(clippy::zombie_processes)]
 fn run_fake(args: &[String]) -> ! {
+    try_write_marker(args);
     if let Some(index) = args.iter().position(|arg| arg == TREE_FLAG) {
         // Start a grandchild that outlives nothing on its own and record
         // both process ids for the orphan check.
@@ -269,6 +288,52 @@ fn fake_harness(extra: &[String]) -> CodexAppServerHarness {
     CodexAppServerHarness::with_command(exe.to_string_lossy().into_owned(), args)
         .with_shutdown_grace(Duration::from_millis(500))
         .with_interrupt_grace(Duration::from_secs(5))
+}
+
+fn marker_harness(
+    marker: &Path,
+    extra: &[String],
+    sandbox: Option<SandboxWrapConfig>,
+) -> CodexAppServerHarness {
+    let mut args = vec![
+        MARKER_FLAG.to_string(),
+        marker.to_string_lossy().into_owned(),
+        format!("--note={ARG_SECRET}"),
+    ];
+    args.extend(extra.iter().cloned());
+    let harness = fake_harness(&args);
+    match sandbox {
+        Some(config) => harness.with_sandbox_wrap(config),
+        None => harness,
+    }
+}
+
+fn job_with_secret(prompt: &str) -> HarnessJob {
+    let mut job = job(prompt);
+    job.env = EnvPolicy::scrubbed().inject("SECRET_TOKEN", ENV_SECRET);
+    job
+}
+
+fn assert_no_secret(text: &str) {
+    assert!(!text.contains(ARG_SECRET), "{text}");
+    assert!(!text.contains(ENV_SECRET), "{text}");
+    assert!(!text.contains("hunter2"), "{text}");
+}
+
+fn assert_sanitized(err: &VyaneError, marker: &Path) {
+    assert_no_secret(&err.message);
+    assert_no_secret(&err.to_string());
+    let marker_text = marker.to_string_lossy();
+    assert!(
+        !err.message.contains(marker_text.as_ref()),
+        "{}",
+        err.message
+    );
+    assert!(!err.to_string().contains(marker_text.as_ref()), "{err}");
+    let exe = std::env::current_exe().unwrap();
+    let exe_name = exe.file_name().unwrap().to_string_lossy();
+    assert!(!err.message.contains(exe_name.as_ref()), "{}", err.message);
+    assert!(err.source.is_none());
 }
 
 fn job(prompt: &str) -> HarnessJob {
@@ -654,6 +719,156 @@ async fn missing_binary_is_spawn_failed() {
     assert_eq!(error.kind, ErrorKind::SpawnFailed);
 }
 
+async fn passthrough_sandbox_runs_and_reuses_one_child() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, sandbox) in [
+        ("default", None),
+        ("disabled", Some(SandboxWrapConfig::disabled())),
+    ] {
+        let marker = dir.path().join(format!("{name}.txt"));
+        let harness = marker_harness(&marker, &[], sandbox);
+        let first = harness
+            .run(job_with_secret("one"), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(
+            marker.is_file(),
+            "{name} child did not run; text={}",
+            first.text
+        );
+        assert!(first.text.contains("echo=one"), "{}", first.text);
+        assert_no_secret(&first.text);
+        let pid = pid_in(&first.text);
+        let second = harness
+            .run(job_with_secret("two"), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(pid_in(&second.text), pid, "{name} restarted the child");
+        assert_no_secret(&second.text);
+        harness.shutdown().await.unwrap();
+        assert!(harness.server_pid().await.is_none());
+    }
+}
+
+async fn refuse(sandbox: SandboxWrapConfig, marker: &Path, extra: &[String]) -> VyaneError {
+    let harness = marker_harness(marker, extra, Some(sandbox));
+    let err = harness
+        .run(
+            job_with_secret("should-not-start"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        !marker.exists(),
+        "child ran despite the sandbox refusal: {}",
+        err.message
+    );
+    assert!(harness.server_pid().await.is_none());
+    assert_sanitized(&err, marker);
+    err
+}
+
+async fn enabled_sandbox_fails_closed_before_any_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let seatbelt = SandboxWrapConfig::enabled(SeatbeltPolicy::new(&work).home_dir(&home));
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let marker = dir.path().join("seatbelt-ran.txt");
+        let err = refuse(seatbelt.clone(), &marker, &[]).await;
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{}", err.message);
+        assert!(
+            err.message.contains("seatbelt") || err.message.contains("not supported"),
+            "{}",
+            err.message
+        );
+    }
+
+    let marker = dir.path().join("invalid-ran.txt");
+    let invalid = SandboxWrapConfig::enabled(
+        SeatbeltPolicy::new(&work)
+            .home_dir(&home)
+            .writable_root(dir.path().join("extra")),
+    );
+    let err = refuse(invalid, &marker, &[]).await;
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(err.kind, ErrorKind::Config, "{}", err.message);
+        assert!(
+            err.message.contains("invalid") || err.message.contains("read-only"),
+            "{}",
+            err.message
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(err.kind, ErrorKind::Unsupported, "{}", err.message);
+
+    let marker = dir.path().join("nul-ran.txt");
+    let err = refuse(seatbelt, &marker, &[format!("{ARG_SECRET}\0")]).await;
+    assert_eq!(err.kind, ErrorKind::Config, "{}", err.message);
+    assert!(
+        err.message.contains("argument") && err.message.contains("NUL"),
+        "{}",
+        err.message
+    );
+
+    let marker = dir.path().join("landlock-ran.txt");
+    let landlock = SandboxWrapConfig::enabled(
+        LandlockPolicy::new(work.to_string_lossy().into_owned(), 6)
+            .home_dir(home.to_string_lossy().into_owned())
+            .network(NetworkAccess::Loopback),
+    );
+    let err = refuse(landlock, &marker, &[]).await;
+    #[cfg(target_os = "linux")]
+    assert_eq!(err.kind, ErrorKind::Config, "{}", err.message);
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{}", err.message);
+        assert!(
+            err.message.contains("landlock") || err.message.contains("not supported"),
+            "{}",
+            err.message
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn seatbelt_wrap_runs_the_turn_and_blocks_outside_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let work = root.join("work");
+    let home = root.join("home");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let marker = outside.join("ran.txt");
+    let harness = marker_harness(
+        &marker,
+        &[],
+        Some(SandboxWrapConfig::enabled(
+            SeatbeltPolicy::new(&work).home_dir(&home),
+        )),
+    );
+    let outcome = harness
+        .run(job_with_secret("sandboxed"), CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(outcome.text.contains("echo=sandboxed"), "{}", outcome.text);
+    assert_no_secret(&outcome.text);
+    assert!(
+        !marker.exists(),
+        "seatbelt allowed a write outside the workspace"
+    );
+    assert!(harness.server_pid().await.is_some());
+    harness.shutdown().await.unwrap();
+}
+
 async fn lifecycle_reporter_is_refused() {
     let harness = fake_harness(&[]);
     let mut with_reporter = job("x");
@@ -676,6 +891,16 @@ macro_rules! case {
     ($name:ident) => {
         (stringify!($name), || Box::pin($name()))
     };
+}
+
+#[cfg(target_os = "macos")]
+fn platform_cases() -> Vec<Case> {
+    vec![case!(seatbelt_wrap_runs_the_turn_and_blocks_outside_writes)]
+}
+
+#[cfg(not(target_os = "macos"))]
+fn platform_cases() -> Vec<Case> {
+    Vec::new()
 }
 
 fn main() {
@@ -706,7 +931,7 @@ fn main() {
             filter => filters.push(filter.to_string()),
         }
     }
-    let cases: Vec<Case> = vec![
+    let mut cases: Vec<Case> = vec![
         case!(multi_turn_reuses_one_child_and_threads),
         case!(stream_projects_all_five_event_kinds_and_masks_secrets),
         case!(approval_is_declined_by_default),
@@ -722,7 +947,10 @@ fn main() {
         case!(drop_reaps_the_whole_tree),
         case!(missing_binary_is_spawn_failed),
         case!(lifecycle_reporter_is_refused),
+        case!(passthrough_sandbox_runs_and_reuses_one_child),
+        case!(enabled_sandbox_fails_closed_before_any_child),
     ];
+    cases.extend(platform_cases());
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
