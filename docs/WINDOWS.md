@@ -80,7 +80,8 @@ CLI contracts. The platform split in source is:
   lifecycle cases on Windows.
 - Harness children take the same kind of job from
   `vyane-harness` `spawn_with_job` / `attach_child_to_job` (including
-  `ResidentChild::spawn` used by `CodexAppServerHarness`, wired via explicit
+  `ResidentChild::spawn` and `ResidentChild::spawn_with_sandbox` used for
+  resident children such as `CodexAppServerHarness`, wired via explicit
   `AssemblerFactory::make_codex_app_server`). After the direct child exits,
   `cleanup_residual_job` polls `JobObject::active_processes` and can call
   `TerminateJobObject`. This is tree containment for that spawn. It is not a
@@ -156,15 +157,15 @@ CLI contracts. The platform split in source is:
 - Native command tools and `AgyHarness` require Linux bubblewrap. The non-Unix
   harness spawn path drops the pinned workdir descriptor, the seccomp filter,
   and the command file descriptors used by the Linux native lane. The opt-in
-  `vyane_harness::sandbox` module wires `SandboxWrapConfig` into `CommandSpec`
-  and `RunControl` only (`ResidentChild::spawn` does not accept or apply
-  `SandboxWrapConfig`) for macOS `/usr/bin/sandbox-exec` direct argv execution,
-  and fails closed before spawn with a sanitized typed error on Windows (and
-  Linux) rather than launching an unconfined process; default spawns leave it
-  disabled, `sandbox::landlock` remains validation-only, and `detect_sandbox_capabilities` reports
-  `SandboxBackend::WindowsJobObject` on Windows (`process_tree: true`,
-  `filesystem: false`, `network: false`). There is still no Windows
-  AppContainer or restricted-token OS sandbox in this tree.
+  `vyane_harness::sandbox` module wires `SandboxWrapConfig` into `CommandSpec`,
+  `RunControl`, and `ResidentChild::spawn_with_sandbox` (`ResidentChild::spawn`
+  stays unchanged with `None`) for macOS `/usr/bin/sandbox-exec` direct argv
+  execution, and fails closed before spawn with a sanitized typed error on
+  Windows (and Linux) rather than launching an unconfined process; default
+  spawns leave it disabled, `sandbox::landlock` remains validation-only, and
+  `detect_sandbox_capabilities` reports `SandboxBackend::WindowsJobObject` on
+  Windows (`process_tree: true`, `filesystem: false`, `network: false`). There
+  is still no Windows AppContainer or restricted-token OS sandbox in this tree.
 
 The Windows CI lane is a hard failure gate. Linux and macOS retain their
 existing test process splits and Linux sandbox prerequisites.
