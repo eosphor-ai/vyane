@@ -3449,15 +3449,26 @@ fn ends_with_path_separator(path: &Path) -> bool {
 /// Canonicalizes the deepest existing ancestor and replays any not-yet-created
 /// trailing components so `open` (before file/parent creation) and subsequent
 /// `open` / `open_readonly` calls (after creation) map to the same shard key.
-/// On Windows, `std::path::absolute` normalizes drive prefixes, separators,
-/// and Win32 trailing dots/spaces before ancestor canonicalization. On Windows
-/// and macOS, the key is case-folded so case-varied spellings of the same file
+/// On Windows, non-verbatim DOS trailing dots and spaces are normalized across
+/// replayed path components to match Win32 and SQLite path resolution while
+/// preserving verbatim (`\\?\` and `\\?\UNC\`) path boundaries. On Windows and
+/// macOS, the key is case-folded so case-varied spellings of the same file
 /// share one mutex; Linux preserves exact case.
 fn canonical_lock_key(path: &Path) -> Result<PathBuf> {
     if path.as_os_str().is_empty() || path.file_name().is_none() || ends_with_path_separator(path) {
         return Err(GoalStoreError::InvalidInput(
             "goal database path must include a file name".into(),
         ));
+    }
+    #[cfg(windows)]
+    let verbatim = is_windows_verbatim(path);
+    #[cfg(windows)]
+    if !verbatim {
+        for component in path.components() {
+            if let Component::Normal(name) = component {
+                let _ = trim_windows_component(name)?;
+            }
+        }
     }
     let absolute = std::path::absolute(path)?;
     if absolute.file_name().is_none() || ends_with_path_separator(&absolute) {
@@ -3500,6 +3511,11 @@ fn canonical_lock_key(path: &Path) -> Result<PathBuf> {
                 resolved.pop();
             }
             Component::Normal(name) => {
+                #[cfg(windows)]
+                if !verbatim {
+                    resolved.push(trim_windows_component(name)?);
+                    continue;
+                }
                 resolved.push(name);
             }
             Component::RootDir | Component::Prefix(_) => {}
@@ -3511,6 +3527,30 @@ fn canonical_lock_key(path: &Path) -> Result<PathBuf> {
         ));
     }
     Ok(fold_lock_key_case(resolved))
+}
+
+#[cfg(windows)]
+fn is_windows_verbatim(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim()
+    )
+}
+
+#[cfg(windows)]
+fn trim_windows_component(name: &std::ffi::OsStr) -> Result<std::ffi::OsString> {
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+
+    let mut units: Vec<u16> = name.encode_wide().collect();
+    while matches!(units.last().copied(), Some(0x0020 | 0x002E)) {
+        units.pop();
+    }
+    if units.is_empty() {
+        return Err(GoalStoreError::InvalidInput(
+            "goal database path must include a file name".into(),
+        ));
+    }
+    Ok(std::ffi::OsString::from_wide(&units))
 }
 
 #[cfg(windows)]
@@ -3679,6 +3719,19 @@ fn publish_database_candidate(candidate: &Path, path: &Path) -> Result<()> {
 
 #[cfg(windows)]
 fn sqlite_sidecar(path: &Path, suffix: &str) -> PathBuf {
+    if !is_windows_verbatim(path)
+        && let Some(file_name) = path.file_name()
+        && let Ok(trimmed) = trim_windows_component(file_name)
+        && trimmed != file_name
+    {
+        let base = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(trimmed),
+            _ => PathBuf::from(trimmed),
+        };
+        let mut value = base.into_os_string();
+        value.push(suffix);
+        return PathBuf::from(value);
+    }
     let mut value = path.as_os_str().to_os_string();
     value.push(suffix);
     PathBuf::from(value)
@@ -4297,6 +4350,235 @@ mod tests {
             canonical_lock_key(&trailing_sep),
             Err(GoalStoreError::InvalidInput(_))
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lock_key_normalizes_trailing_dots_spaces_and_verbatim_bounds() {
+        let directory = crate::test_support::private_tempdir();
+        let direct = directory.path().join("goals.sqlite3");
+        let trailing_dot = directory.path().join("goals.sqlite3.");
+        let trailing_dots = directory.path().join("goals.sqlite3...");
+        let trailing_space = directory.path().join("goals.sqlite3 ");
+        let trailing_spaces = directory.path().join("goals.sqlite3   ");
+        let trailing_dot_space = directory.path().join("goals.sqlite3. ");
+        let trailing_space_dot = directory.path().join("goals.sqlite3 .");
+        let trailing_mixed = directory.path().join("goals.sqlite3 . . ");
+
+        let pre_direct = canonical_lock_key(&direct).expect("direct pre-create key");
+        for (label, alias) in [
+            ("single trailing dot", &trailing_dot),
+            ("multiple trailing dots", &trailing_dots),
+            ("single trailing space", &trailing_space),
+            ("multiple trailing spaces", &trailing_spaces),
+            ("trailing dot-space", &trailing_dot_space),
+            ("trailing space-dot", &trailing_space_dot),
+            ("mixed trailing dots and spaces", &trailing_mixed),
+        ] {
+            assert_eq!(
+                pre_direct,
+                canonical_lock_key(alias).expect(label),
+                "Windows non-verbatim alias `{label}` must match direct key before creation"
+            );
+        }
+
+        if let Ok(cwd) = std::env::current_dir() {
+            let cwd_prefix = cwd.components().take(2).collect::<Vec<_>>();
+            let dir_prefix = direct.components().take(2).collect::<Vec<_>>();
+            if cwd_prefix.len() == 2 && cwd_prefix == dir_prefix {
+                let mut relative = PathBuf::new();
+                for component in cwd.components().skip(2) {
+                    if matches!(component, Component::Normal(_)) {
+                        relative.push("..");
+                    }
+                }
+                for component in trailing_dot_space.components().skip(2) {
+                    relative.push(component.as_os_str());
+                }
+                assert!(!relative.is_absolute());
+                assert_eq!(
+                    pre_direct,
+                    canonical_lock_key(&relative).expect("relative trailing-dot-space path key")
+                );
+            }
+        }
+
+        let uncreated_clean = directory
+            .path()
+            .join("uncreated-a")
+            .join("uncreated-b")
+            .join("goals.sqlite3");
+        let uncreated_dots = directory
+            .path()
+            .join("uncreated-a.")
+            .join("uncreated-b...")
+            .join("goals.sqlite3.");
+        let uncreated_spaces = directory
+            .path()
+            .join("uncreated-a ")
+            .join("uncreated-b   ")
+            .join("goals.sqlite3 ");
+        let uncreated_mixed = directory
+            .path()
+            .join("UnCrEaTeD-A . ")
+            .join("UnCrEaTeD-B. ")
+            .join("GoAlS.SqLiTe3 . ");
+
+        let pre_uncreated =
+            canonical_lock_key(&uncreated_clean).expect("clean uncreated ancestor key");
+        for (label, alias) in [
+            ("uncreated ancestor trailing dots", &uncreated_dots),
+            ("uncreated ancestor trailing spaces", &uncreated_spaces),
+            (
+                "uncreated ancestor mixed dots/spaces/case",
+                &uncreated_mixed,
+            ),
+        ] {
+            assert_eq!(
+                pre_uncreated,
+                canonical_lock_key(alias).expect(label),
+                "Windows alias `{label}` must match clean uncreated ancestor key"
+            );
+        }
+        assert!(
+            !directory.path().join("uncreated-a").exists(),
+            "canonical_lock_key must not create ancestor directories on disk"
+        );
+
+        let store_direct = SqliteGoalStore::open(&direct).expect("open direct store");
+        let store_trailing_dot =
+            SqliteGoalStore::open(&trailing_dot).expect("open trailing-dot store");
+        let store_trailing_space =
+            SqliteGoalStore::open(&trailing_space).expect("open trailing-space store");
+        let store_mixed =
+            SqliteGoalStore::open(&trailing_dot_space).expect("open trailing-dot-space store");
+        let store_readonly = SqliteGoalStore::open_readonly(&trailing_mixed)
+            .expect("open readonly mixed trailing alias store");
+        assert!(Arc::ptr_eq(
+            &store_direct.op_lock,
+            &store_trailing_dot.op_lock
+        ));
+        assert!(Arc::ptr_eq(
+            &store_direct.op_lock,
+            &store_trailing_space.op_lock
+        ));
+        assert!(Arc::ptr_eq(&store_direct.op_lock, &store_mixed.op_lock));
+        assert!(Arc::ptr_eq(&store_direct.op_lock, &store_readonly.op_lock));
+
+        for (label, alias) in [
+            ("trailing-dot post-create", &trailing_dot),
+            ("trailing-space post-create", &trailing_space),
+            ("mixed post-create", &trailing_mixed),
+        ] {
+            assert_eq!(pre_direct, canonical_lock_key(alias).expect(label));
+        }
+        assert_eq!(
+            sqlite_sidecar(&trailing_dot, "-wal"),
+            sqlite_sidecar(&direct, "-wal")
+        );
+        assert_eq!(
+            sqlite_sidecar(&trailing_space, "-wal"),
+            sqlite_sidecar(&direct, "-wal")
+        );
+        assert_eq!(
+            sqlite_sidecar(&trailing_dot_space, "-shm"),
+            sqlite_sidecar(&direct, "-shm")
+        );
+
+        let at = DateTime::from_timestamp(1_700_000_000, 0).expect("timestamp");
+        let mut goal = NewGoal::new("Windows trailing alias goal", at);
+        goal.id = Some("win-trailing-alias-1".into());
+        store_direct
+            .create("local", goal)
+            .expect("create goal via direct handle");
+        assert!(
+            store_trailing_space
+                .get("local", "win-trailing-alias-1")
+                .expect("read goal via trailing-space handle")
+                .is_some()
+        );
+        assert!(
+            store_readonly
+                .get("local", "win-trailing-alias-1")
+                .expect("read goal via mixed trailing readonly handle")
+                .is_some()
+        );
+
+        let _created_nested =
+            SqliteGoalStore::open(&uncreated_clean).expect("create uncreated nested goal store");
+        for (label, alias) in [
+            ("nested clean post-create", &uncreated_clean),
+            ("nested dots post-create", &uncreated_dots),
+            ("nested spaces post-create", &uncreated_spaces),
+            ("nested mixed post-create", &uncreated_mixed),
+        ] {
+            assert_eq!(
+                pre_uncreated,
+                canonical_lock_key(alias).expect(label),
+                "Windows alias `{label}` must remain stable after ancestor creation"
+            );
+        }
+
+        // Verbatim and UNC boundary checks: verbatim paths bypass Win32 trailing
+        // dot/space stripping, while non-verbatim disk and UNC paths normalize.
+        assert!(is_windows_verbatim(Path::new(
+            r"\\?\C:\goals\goals.sqlite3"
+        )));
+        assert!(is_windows_verbatim(Path::new(
+            r"\\?\UNC\server\share\goals\goals.sqlite3"
+        )));
+        assert!(!is_windows_verbatim(Path::new(
+            r"\\server\share\goals\goals.sqlite3"
+        )));
+        assert!(!is_windows_verbatim(&direct));
+
+        let canonical_dir = std::fs::canonicalize(directory.path()).expect("canonicalize tempdir");
+        let verbatim_clean = canonical_dir.join("goals.sqlite3");
+        let verbatim_trailing_dot = canonical_dir.join("goals.sqlite3.");
+        let verbatim_trailing_space = canonical_dir.join("goals.sqlite3 ");
+        assert!(is_windows_verbatim(&verbatim_clean));
+        assert_eq!(
+            pre_direct,
+            canonical_lock_key(&verbatim_clean).expect("verbatim clean key")
+        );
+        assert_ne!(
+            pre_direct,
+            canonical_lock_key(&verbatim_trailing_dot).expect("verbatim trailing-dot key"),
+            "verbatim paths must preserve literal trailing dots"
+        );
+        assert_ne!(
+            pre_direct,
+            canonical_lock_key(&verbatim_trailing_space).expect("verbatim trailing-space key"),
+            "verbatim paths must preserve literal trailing spaces"
+        );
+        assert_ne!(
+            sqlite_sidecar(&verbatim_trailing_dot, "-wal"),
+            sqlite_sidecar(&verbatim_clean, "-wal"),
+            "verbatim sidecar paths must not strip literal trailing dots"
+        );
+
+        // Dot-only and space-only components must fail closed for filenames,
+        // uncreated ancestors, and non-verbatim UNC paths.
+        for invalid in [
+            directory.path().join("..."),
+            directory.path().join("   "),
+            directory.path().join(" . "),
+            directory.path().join("...").join("goals.sqlite3"),
+            directory.path().join("   ").join("goals.sqlite3"),
+            directory.path().join(" . ").join("goals.sqlite3"),
+            PathBuf::from(r"\\server\share\dir\..."),
+            PathBuf::from(r"\\server\share\dir\   "),
+            PathBuf::from(r"\\server\share\dir\ . "),
+        ] {
+            assert!(
+                matches!(
+                    canonical_lock_key(&invalid),
+                    Err(GoalStoreError::InvalidInput(_))
+                ),
+                "expected InvalidInput for invalid Windows path `{}`",
+                invalid.display()
+            );
+        }
     }
 
     #[test]
