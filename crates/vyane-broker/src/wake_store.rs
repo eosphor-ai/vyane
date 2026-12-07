@@ -61,7 +61,7 @@ use crate::wake_policy::{
     WakePolicyError, WakePolicyState, WakeStormEntry,
 };
 use crate::wake_retry::{
-    DeadLetterQueue, DeadLetterQueueError, DeadLetterRecord, FailureClass,
+    DeadLetterQueue, DeadLetterQueueError, DeadLetterRecord, DeadLetterSummary, FailureClass,
     MAX_DEAD_LETTER_CAPACITY, MAX_ERROR_SUMMARY_BYTES, MAX_WAKE_RETRY_ATTEMPTS, NewDeadLetter,
     redact_error_summary,
 };
@@ -197,7 +197,12 @@ impl SnapshotCommitOutcome {
 /// Tracks snapshot saves that crossed the atomic rename commit boundary,
 /// including how often the best-effort post-rename parent directory `fsync`
 /// fell back. Pre-rename failures are not counted as commits.
+///
+/// Marked `non_exhaustive`. Crates outside `vyane-broker` can read the public
+/// fields and build the zero value with [`Default`]. They cannot construct a
+/// value with a struct literal, so adding a field later does not break them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct WakeStoreMetrics {
     /// Total snapshot saves whose atomic rename committed on disk.
     pub commits_total: u64,
@@ -240,6 +245,10 @@ impl MetricsTracker {
 }
 
 impl Clone for MetricsTracker {
+    /// Copy the counters observed right now into a new mutex.
+    ///
+    /// The clone does not share `self`'s mutex, and the counters are not an
+    /// `Arc<AtomicU64>`. Later `record` calls on either tracker stay local.
     fn clone(&self) -> Self {
         Self {
             state: Mutex::new(self.snapshot()),
@@ -308,6 +317,16 @@ impl FileDeadLetterStore {
     #[must_use]
     pub const fn queue(&self) -> &DeadLetterQueue {
         &self.queue
+    }
+
+    /// Path-free, secret-free summary of the records this store still retains.
+    ///
+    /// This is [`DeadLetterQueue::summary`] on the in-memory queue. The
+    /// snapshot path, envelopes, and error text are not part of the result.
+    /// Calling it does not read or write the snapshot file.
+    #[must_use]
+    pub fn summary(&self) -> DeadLetterSummary {
+        self.queue.summary()
     }
 
     /// Records from oldest to newest.
@@ -537,6 +556,15 @@ impl FileDeadLetterStore {
 /// Expired idempotency keys and storm stamps are pruned on save and again on
 /// load against the load-time clock, so the file never grows past what the
 /// policy would still remember.
+///
+/// # Cloning
+///
+/// [`Clone`] copies the snapshot path and the commit metrics as they stand
+/// at that moment. The copy stores those counters in its own mutex. It does
+/// not share them with the original, and they are not an `Arc<AtomicU64>`.
+/// A later save on either store updates only that store's metrics. The
+/// on-disk snapshot is still the same file, so both stores read and write
+/// one path.
 #[derive(Debug, Clone)]
 pub struct FileWakePolicyStore {
     path: PathBuf,
@@ -560,6 +588,10 @@ impl FileWakePolicyStore {
     }
 
     /// Path-free commit metrics recorded by this store instance.
+    ///
+    /// A [`Clone`] of the store copies this snapshot. Saves on the clone do
+    /// not change the counters returned here, and saves on this store do not
+    /// change the clone. See [`FileWakePolicyStore`].
     #[must_use]
     pub fn metrics(&self) -> WakeStoreMetrics {
         self.metrics.snapshot()

@@ -987,6 +987,14 @@ static_assertions::assert_impl_all!(FileDeadLetterStore: Send, Sync);
 static_assertions::assert_impl_all!(FileWakePolicyStore: Send, Sync, Clone);
 static_assertions::assert_impl_all!(crate::SnapshotCommitOutcome: Send, Sync, Copy, Clone, Eq);
 static_assertions::assert_impl_all!(crate::WakeStoreMetrics: Send, Sync, Copy, Clone, Default, Eq);
+static_assertions::assert_impl_all!(
+    crate::DeadLetterSummary: Send,
+    Sync,
+    Copy,
+    Clone,
+    Default,
+    Eq
+);
 
 #[test]
 fn dead_letter_store_metrics_track_clean_saves_and_noops() {
@@ -1328,6 +1336,62 @@ fn policy_store_metrics_track_clean_fallback_and_pre_rename_failures() {
 }
 
 #[test]
+fn policy_store_clone_copies_metrics_snapshot_not_shared_counters() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store_path(&dir, "policy.json");
+    let store = FileWakePolicyStore::new(&path);
+    let mut live_policy = policy();
+    assert!(evaluate(&mut live_policy, "evt-1", at(0)).is_allow());
+    assert_eq!(
+        store.save_with_outcome(&live_policy).unwrap(),
+        SnapshotCommitOutcome::Committed
+    );
+
+    let cloned = store.clone();
+    let snapshot = store.metrics();
+    assert_eq!(cloned.metrics(), snapshot);
+    assert_eq!(snapshot.commits_total, 1);
+    assert_eq!(snapshot.post_rename_dir_sync_failures, 0);
+
+    // A fallback commit on the original must not move the clone's counters.
+    assert!(evaluate(&mut live_policy, "evt-2", at(5)).is_allow());
+    assert_eq!(
+        store
+            .save_with(
+                &live_policy,
+                write_failing_dir_sync(io::ErrorKind::PermissionDenied),
+            )
+            .unwrap(),
+        SnapshotCommitOutcome::CommittedWithoutDirSync {
+            error_kind: io::ErrorKind::PermissionDenied
+        }
+    );
+    assert_eq!(store.metrics().commits_total, 2);
+    assert_eq!(store.metrics().post_rename_dir_sync_failures, 1);
+    assert_eq!(cloned.metrics(), snapshot);
+
+    // A clean commit on the clone must not move the original's counters.
+    assert_eq!(
+        cloned.save_with_outcome(&live_policy).unwrap(),
+        SnapshotCommitOutcome::Committed
+    );
+    assert_eq!(cloned.metrics().commits_total, 2);
+    assert_eq!(cloned.metrics().post_rename_dir_sync_failures, 0);
+    assert_eq!(
+        cloned.metrics().last_commit_outcome,
+        Some(SnapshotCommitOutcome::Committed)
+    );
+    assert_eq!(store.metrics().commits_total, 2);
+    assert_eq!(store.metrics().post_rename_dir_sync_failures, 1);
+    assert_eq!(
+        store.metrics().last_commit_outcome,
+        Some(SnapshotCommitOutcome::CommittedWithoutDirSync {
+            error_kind: io::ErrorKind::PermissionDenied
+        })
+    );
+}
+
+#[test]
 fn outcome_and_metrics_debug_never_leak_paths_or_secrets() {
     let dir = tempfile::tempdir().unwrap();
     let secret_dir = dir.path().join("tenant-secret-path-segment");
@@ -1413,4 +1477,71 @@ fn outcome_and_metrics_debug_never_leak_paths_or_secrets() {
             "debug output leaked event id: {output}"
         );
     }
+}
+
+#[test]
+fn file_dead_letter_store_summary_matches_queue_and_hides_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret_dir = dir.path().join("tenant-secret-path-segment");
+    std::fs::create_dir(&secret_dir).unwrap();
+    let path = secret_dir.join("sensitive-dead-letters.json");
+    let mut store = FileDeadLetterStore::load(&path, 8).unwrap();
+
+    assert_eq!(store.summary(), DeadLetterSummary::default());
+    assert_eq!(store.summary(), store.queue().summary());
+    assert!(store.is_empty());
+
+    let mut earliest = dead_letter("evt-secret-1");
+    earliest.sender = format!("sender-{RAW_SECRET}");
+    earliest.target = format!("C:\\tenant-secret-path-segment\\{RAW_SECRET}.json");
+    earliest.failure_class = FailureClass::Permanent;
+    earliest.dead_lettered_at = at(1);
+    let mut middle = dead_letter("evt-secret-2");
+    middle.failure_class = FailureClass::Transient;
+    middle.dead_lettered_at = at(4);
+    let mut latest = dead_letter("evt-secret-3");
+    latest.failure_class = FailureClass::Uncertain;
+    latest.dead_lettered_at = at(9);
+
+    store.push_and_save(earliest).unwrap();
+    store.push_and_save(middle).unwrap();
+    store.push_and_save(latest).unwrap();
+
+    let summary = store.summary();
+    assert_eq!(store.len(), 3);
+    assert_eq!(summary, store.queue().summary());
+    assert_eq!(
+        summary,
+        DeadLetterSummary {
+            total: 3,
+            transient: 1,
+            permanent: 1,
+            uncertain: 1,
+            oldest_failed_at: Some(at(1)),
+            newest_failed_at: Some(at(9)),
+        }
+    );
+    assert_eq!(summary.count(FailureClass::Permanent), 1);
+    let retained = store.list();
+    assert!(retained[0].sender.contains(RAW_SECRET));
+    assert!(retained[0].target.contains("tenant-secret-path-segment"));
+    assert_eq!(retained[0].envelope.event_id, "evt-secret-1");
+
+    let debug = format!("{summary:?}");
+    let leaked_path = path.display().to_string();
+    for secret in [
+        RAW_SECRET,
+        "tenant-secret-path-segment",
+        "sensitive-dead-letters.json",
+        "evt-secret",
+        "Bearer",
+        "Authorization",
+        leaked_path.as_str(),
+    ] {
+        assert!(!debug.contains(secret), "{secret} leaked in {debug}");
+    }
+    assert!(debug.contains("total: 3"), "{debug}");
+    assert!(debug.contains("transient: 1"), "{debug}");
+    assert!(debug.contains("permanent: 1"), "{debug}");
+    assert!(debug.contains("uncertain: 1"), "{debug}");
 }

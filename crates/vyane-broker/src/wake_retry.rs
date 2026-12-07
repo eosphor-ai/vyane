@@ -20,6 +20,10 @@
 //!   oldest entry evicted when full). Error summaries are always passed through
 //!   [`redact_error_summary`] so bearer tokens, webhook secrets, and raw auth
 //!   headers are never stored.
+//! * **Operator summary.** [`DeadLetterQueue::summary`] reports how many
+//!   retained records exist, how they split across [`FailureClass`], and the
+//!   earliest and latest failure timestamps. The summary carries no envelope,
+//!   error text, endpoint, path, or credential.
 //! * **Deterministic testing.** Both the sleeper ([`WakeSleeper`]) and wall
 //!   clock are injectable, so unit tests verify exact backoff schedules and
 //!   timestamps instantaneously without real sleeps.
@@ -336,6 +340,44 @@ impl From<DeadLetterRecord> for NewDeadLetter {
     }
 }
 
+/// Read-only inspection of the records a [`DeadLetterQueue`] still retains.
+///
+/// Counts and timestamp bounds describe only those retained records. Evicted
+/// records are omitted. The value has no envelope text, error summary,
+/// endpoint id, idempotency key, file path, or credential, so [`Debug`] is
+/// safe to log.
+///
+/// Marked `non_exhaustive` so an extra counter can be added later without
+/// breaking struct literals in crates outside `vyane-broker`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DeadLetterSummary {
+    /// Retained records.
+    pub total: usize,
+    /// Retained records classified as [`FailureClass::Transient`].
+    pub transient: usize,
+    /// Retained records classified as [`FailureClass::Permanent`].
+    pub permanent: usize,
+    /// Retained records classified as [`FailureClass::Uncertain`].
+    pub uncertain: usize,
+    /// Earliest `dead_lettered_at` among retained records, if any.
+    pub oldest_failed_at: Option<DateTime<Utc>>,
+    /// Latest `dead_lettered_at` among retained records, if any.
+    pub newest_failed_at: Option<DateTime<Utc>>,
+}
+
+impl DeadLetterSummary {
+    /// How many retained records have `class`.
+    #[must_use]
+    pub const fn count(self, class: FailureClass) -> usize {
+        match class {
+            FailureClass::Transient => self.transient,
+            FailureClass::Permanent => self.permanent,
+            FailureClass::Uncertain => self.uncertain,
+        }
+    }
+}
+
 /// Bounded in-memory ring buffer of dead-lettered wake deliveries.
 ///
 /// When at capacity, pushing a new record evicts the oldest record first.
@@ -419,6 +461,54 @@ impl DeadLetterQueue {
     #[must_use]
     pub const fn evicted_count(&self) -> u64 {
         self.evicted_count
+    }
+
+    /// Path-free, secret-free summary of the records still retained.
+    ///
+    /// Timestamp bounds are the minimum and maximum `dead_lettered_at` values,
+    /// which can differ from insertion order after a replay updates a record.
+    /// Evicted records are not included.
+    #[must_use]
+    pub fn summary(&self) -> DeadLetterSummary {
+        let mut summary = DeadLetterSummary {
+            total: self.entries.len(),
+            ..DeadLetterSummary::default()
+        };
+        for entry in &self.entries {
+            match entry.failure_class {
+                FailureClass::Transient => {
+                    summary.transient = summary.transient.saturating_add(1);
+                }
+                FailureClass::Permanent => {
+                    summary.permanent = summary.permanent.saturating_add(1);
+                }
+                FailureClass::Uncertain => {
+                    summary.uncertain = summary.uncertain.saturating_add(1);
+                }
+            }
+            summary.oldest_failed_at = Some(
+                summary
+                    .oldest_failed_at
+                    .map_or(entry.dead_lettered_at, |current| {
+                        current.min(entry.dead_lettered_at)
+                    }),
+            );
+            summary.newest_failed_at = Some(
+                summary
+                    .newest_failed_at
+                    .map_or(entry.dead_lettered_at, |current| {
+                        current.max(entry.dead_lettered_at)
+                    }),
+            );
+        }
+        debug_assert_eq!(
+            summary
+                .transient
+                .saturating_add(summary.permanent)
+                .saturating_add(summary.uncertain),
+            summary.total
+        );
+        summary
     }
 
     /// Enqueue a new dead-letter record, redacting its error summary and
@@ -1185,6 +1275,183 @@ mod tests {
             DeadLetterQueue::new(MAX_DEAD_LETTER_CAPACITY).unwrap_or_else(|_| unreachable!());
         assert_eq!(queue.capacity(), MAX_DEAD_LETTER_CAPACITY);
         assert!(queue.is_empty());
+    }
+
+    fn queued_letter(
+        key: &str,
+        class: FailureClass,
+        dead_lettered_at: DateTime<Utc>,
+        summary: &str,
+    ) -> NewDeadLetter {
+        NewDeadLetter {
+            sender: format!("sender-{key}"),
+            target: format!("target-{key}"),
+            transport_idempotency_key: format!("transport-{key}"),
+            envelope: sample_envelope(key),
+            attempts: 2,
+            failure_class: class,
+            last_error_code: "wake_sink_server_error",
+            last_error_summary: summary.to_string(),
+            dead_lettered_at,
+        }
+    }
+
+    #[test]
+    fn dead_letter_summary_is_zero_when_the_queue_is_empty() {
+        let queue = DeadLetterQueue::new(4).unwrap_or_else(|_| unreachable!());
+        let summary = queue.summary();
+        assert_eq!(summary, DeadLetterSummary::default());
+        assert_eq!(summary.total, 0);
+        assert_eq!(summary.count(FailureClass::Transient), 0);
+        assert_eq!(summary.count(FailureClass::Permanent), 0);
+        assert_eq!(summary.count(FailureClass::Uncertain), 0);
+        assert_eq!(summary.oldest_failed_at, None);
+        assert_eq!(summary.newest_failed_at, None);
+    }
+
+    #[test]
+    fn dead_letter_summary_counts_classes_and_bounds_timestamps() {
+        let mut queue = DeadLetterQueue::new(8).unwrap_or_else(|_| unreachable!());
+        let early = fixed_time("2026-01-02T03:00:00Z");
+        let middle = fixed_time("2026-01-02T03:02:00Z");
+        let later = fixed_time("2026-01-02T03:03:00Z");
+        let latest = fixed_time("2026-01-02T03:05:00Z");
+
+        // One record: both bounds are that record, even though insertion order
+        // below is not chronological.
+        queue.push(queued_letter(
+            "mid",
+            FailureClass::Transient,
+            middle,
+            "retry later",
+        ));
+        let one = queue.summary();
+        assert_eq!(one.total, 1);
+        assert_eq!(one.transient, 1);
+        assert_eq!(one.oldest_failed_at, Some(middle));
+        assert_eq!(one.newest_failed_at, Some(middle));
+
+        queue.push(queued_letter(
+            "early",
+            FailureClass::Permanent,
+            early,
+            "rejected",
+        ));
+        queue.push(queued_letter(
+            "late",
+            FailureClass::Uncertain,
+            latest,
+            "response unreadable",
+        ));
+        queue.push(queued_letter(
+            "after",
+            FailureClass::Transient,
+            later,
+            "retry again",
+        ));
+
+        let summary = queue.summary();
+        assert_eq!(summary.total, 4);
+        assert_eq!(summary.transient, 2);
+        assert_eq!(summary.permanent, 1);
+        assert_eq!(summary.uncertain, 1);
+        assert_eq!(summary.count(FailureClass::Transient), 2);
+        assert_eq!(summary.count(FailureClass::Permanent), 1);
+        assert_eq!(summary.count(FailureClass::Uncertain), 1);
+        assert_eq!(summary.oldest_failed_at, Some(early));
+        assert_eq!(summary.newest_failed_at, Some(latest));
+
+        // Id 3 is the uncertain record pushed third, which holds the latest stamp.
+        assert!(queue.remove(3).is_some());
+        let after_remove = queue.summary();
+        assert_eq!(after_remove.total, 3);
+        assert_eq!(after_remove.uncertain, 0);
+        assert_eq!(after_remove.oldest_failed_at, Some(early));
+        assert_eq!(after_remove.newest_failed_at, Some(later));
+    }
+
+    #[test]
+    fn dead_letter_summary_drops_evicted_records_from_counts_and_bounds() {
+        let mut queue = DeadLetterQueue::new(2).unwrap_or_else(|_| unreachable!());
+        let oldest = fixed_time("2026-01-02T01:00:00Z");
+        let middle = fixed_time("2026-01-02T02:00:00Z");
+        let newest = fixed_time("2026-01-02T03:00:00Z");
+        queue.push(queued_letter(
+            "old",
+            FailureClass::Permanent,
+            oldest,
+            "evicted",
+        ));
+        queue.push(queued_letter(
+            "mid",
+            FailureClass::Transient,
+            middle,
+            "kept",
+        ));
+        queue.push(queued_letter(
+            "new",
+            FailureClass::Uncertain,
+            newest,
+            "kept too",
+        ));
+
+        let summary = queue.summary();
+        assert_eq!(queue.evicted_count(), 1);
+        assert_eq!(summary.total, 2);
+        assert_eq!(summary.permanent, 0);
+        assert_eq!(summary.transient, 1);
+        assert_eq!(summary.uncertain, 1);
+        assert_eq!(summary.oldest_failed_at, Some(middle));
+        assert_eq!(summary.newest_failed_at, Some(newest));
+    }
+
+    #[test]
+    fn dead_letter_summary_debug_omits_bodies_paths_and_tokens() {
+        const TOKEN: &str = "sk-livesecretvalue123";
+        const PATH_SEGMENT: &str = "tenant-secret-path-segment";
+        const BODY: &str = "raw-wake-body-should-not-appear";
+        let mut queue = DeadLetterQueue::new(4).unwrap_or_else(|_| unreachable!());
+        let mut item = queued_letter(
+            "k1",
+            FailureClass::Permanent,
+            fixed_time("2026-04-01T00:00:00Z"),
+            &format!("Authorization: Bearer {TOKEN} near {PATH_SEGMENT} body={BODY}"),
+        );
+        item.sender = format!("sender-{TOKEN}");
+        item.target = format!("C:\\{PATH_SEGMENT}\\dead-letters.json");
+        item.transport_idempotency_key = format!("transport-{BODY}");
+
+        let stored = queue.push(item);
+        assert!(stored.sender.contains(TOKEN));
+        assert!(stored.target.contains(PATH_SEGMENT));
+        assert!(stored.transport_idempotency_key.contains(BODY));
+        assert_eq!(stored.envelope.event_id, "evt-k1");
+        assert!(stored.envelope.summary.contains("Build alert"));
+
+        let summary = queue.summary();
+        assert_eq!(summary.total, 1);
+        assert_eq!(summary.permanent, 1);
+        assert_eq!(
+            summary.oldest_failed_at,
+            Some(fixed_time("2026-04-01T00:00:00Z"))
+        );
+        let debug = format!("{summary:?}");
+        for secret in [
+            TOKEN,
+            PATH_SEGMENT,
+            BODY,
+            "Bearer",
+            "Authorization",
+            "evt-k1",
+            "Build alert",
+            "sender-",
+            "transport-",
+            "dead-letters.json",
+        ] {
+            assert!(!debug.contains(secret), "{secret} leaked in {debug}");
+        }
+        assert!(debug.contains("total: 1"), "{debug}");
+        assert!(debug.contains("permanent: 1"), "{debug}");
     }
 
     #[tokio::test]
