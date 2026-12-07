@@ -1,8 +1,10 @@
-//! Bounded `tasks/sendSubscribe` streaming over `text/event-stream`.
+//! Bounded `tasks/sendSubscribe` and `tasks/resubscribe` streaming over
+//! `text/event-stream`.
 //!
-//! The client sends the same JSON-RPC request body as `tasks/send`, with
-//! `Accept: text/event-stream`, through the same endpoint, bearer, redirect,
-//! and proxy policy as the other task methods. Each server-sent event carries
+//! `tasks/sendSubscribe` sends the same JSON-RPC request body as `tasks/send`;
+//! `tasks/resubscribe` sends the same `{"id": ...}` body as `tasks/cancel`.
+//! Both use `Accept: text/event-stream` and the same endpoint, bearer,
+//! redirect, and proxy policy as the other task methods. Each server-sent event carries
 //! one JSON-RPC response whose `result` is a [`TaskStatusUpdateEvent`] or a
 //! [`TaskArtifactUpdateEvent`]. The stream ends after the first status event
 //! with `final: true`.
@@ -27,7 +29,7 @@ use tokio::time::Instant;
 
 use super::{
     A2aHttpClient, A2aHttpError, A2aHttpServerConfig, A2aTaskError, A2aTaskHandler, Artifact,
-    JSON_RPC_INTERNAL_ERROR, JSON_RPC_INVALID_PARAMS, MAX_A2A_HTTP_BODY_BYTES, Task,
+    JSON_RPC_INTERNAL_ERROR, JSON_RPC_INVALID_PARAMS, MAX_A2A_HTTP_BODY_BYTES, Task, TaskIdParams,
     TaskSendParams, TaskStatus, artifact_ok, authorization_header, decode_json_value,
     decode_jsonrpc_task, encode_json_value, encode_jsonrpc_request, map_transport, metadata_ok,
     read_capped_body, send_params_ok, status_ok, task_error_code, task_id_ok, validate_endpoint,
@@ -35,6 +37,9 @@ use super::{
 
 /// A2A method that submits a task and subscribes to its updates.
 pub const A2A_METHOD_TASKS_SEND_SUBSCRIBE: &str = "tasks/sendSubscribe";
+
+/// A2A method that reopens the update stream of an existing task.
+pub const A2A_METHOD_TASKS_RESUBSCRIBE: &str = "tasks/resubscribe";
 
 /// Default cap on events accepted from one stream.
 pub const DEFAULT_A2A_STREAM_MAX_EVENTS: usize = 1024;
@@ -120,7 +125,7 @@ impl A2aStreamLimits {
     }
 }
 
-/// Status change pushed on a `tasks/sendSubscribe` stream.
+/// Status change pushed on a task event stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskStatusUpdateEvent {
     /// Task id.
@@ -135,7 +140,7 @@ pub struct TaskStatusUpdateEvent {
     pub metadata: Option<Map<String, Value>>,
 }
 
-/// Artifact chunk pushed on a `tasks/sendSubscribe` stream.
+/// Artifact chunk pushed on a task event stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskArtifactUpdateEvent {
     /// Task id.
@@ -147,7 +152,7 @@ pub struct TaskArtifactUpdateEvent {
     pub metadata: Option<Map<String, Value>>,
 }
 
-/// One typed event from a `tasks/sendSubscribe` stream.
+/// One typed event from a task event stream.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum A2aStreamEvent {
@@ -174,7 +179,8 @@ impl A2aStreamEvent {
     }
 }
 
-/// Event source returned by [`A2aTaskHandler::send_task_subscribe`].
+/// Event source returned by [`A2aTaskHandler::send_task_subscribe`] and
+/// [`A2aTaskHandler::resubscribe_task`].
 pub type A2aStreamEventSource = BoxStream<'static, Result<A2aStreamEvent, A2aTaskError>>;
 
 /// Events that replay a task snapshot: one artifact event per artifact, then
@@ -448,7 +454,8 @@ impl A2aSseDecoder {
     }
 }
 
-/// Typed events from one `tasks/sendSubscribe` response.
+/// Typed events from one `tasks/sendSubscribe` or `tasks/resubscribe`
+/// response.
 ///
 /// The client timeout bounds the whole stream, not each event.
 pub struct A2aTaskEventStream {
@@ -568,6 +575,46 @@ impl A2aHttpClient {
         }
         let id = self.allocate_id()?;
         let body = encode_jsonrpc_request(id, A2A_METHOD_TASKS_SEND_SUBSCRIBE, params)?;
+        self.open_event_stream(id, body, params.id.clone(), limits)
+            .await
+    }
+
+    /// Call `tasks/resubscribe` and return a bounded event stream for an
+    /// existing task.
+    ///
+    /// The request carries only the task id. The response is checked exactly
+    /// like [`A2aHttpClient::send_task_subscribe_with_limits`]: it must be
+    /// `200` with `text/event-stream`, every event must name the requested
+    /// task, `limits` is enforced on the body, and the client timeout bounds
+    /// the whole stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`A2aHttpError::InvalidParams`] before dialing when the task id
+    /// is rejected. Returns [`A2aHttpError::HttpStatus`],
+    /// [`A2aHttpError::RedirectRejected`], [`A2aHttpError::JsonRpc`], or
+    /// [`A2aHttpError::Protocol`] when the response cannot start a stream.
+    pub async fn resubscribe_task(
+        &self,
+        params: &TaskIdParams,
+        limits: A2aStreamLimits,
+    ) -> Result<A2aTaskEventStream, A2aHttpError> {
+        if !task_id_ok(&params.id) {
+            return Err(A2aHttpError::InvalidParams);
+        }
+        let id = self.allocate_id()?;
+        let body = encode_jsonrpc_request(id, A2A_METHOD_TASKS_RESUBSCRIBE, params)?;
+        self.open_event_stream(id, body, params.id.clone(), limits)
+            .await
+    }
+
+    async fn open_event_stream(
+        &self,
+        id: u64,
+        body: Vec<u8>,
+        task_id: String,
+        limits: A2aStreamLimits,
+    ) -> Result<A2aTaskEventStream, A2aHttpError> {
         validate_endpoint(self.rpc_url.as_str(), &self.allowed_hosts)?;
         let response = self
             .http
@@ -614,7 +661,7 @@ impl A2aHttpClient {
                     decoder: A2aSseDecoder::new(limits),
                     pending: VecDeque::new(),
                     expected_id: id,
-                    task_id: params.id.clone(),
+                    task_id,
                 })
             }
             "application/json" => {
@@ -633,7 +680,8 @@ fn total_cap_u64(limits: A2aStreamLimits) -> u64 {
     u64::try_from(limits.max_total_bytes).unwrap_or(u64::MAX)
 }
 
-/// Accepted `tasks/sendSubscribe` call waiting to be written.
+/// Accepted `tasks/sendSubscribe` or `tasks/resubscribe` call waiting to be
+/// written.
 pub(super) struct StreamReply {
     pub(super) id: Value,
     pub(super) task_id: String,
@@ -653,7 +701,32 @@ pub(super) fn subscribe(
         return Err((id, JSON_RPC_INVALID_PARAMS, "invalid params"));
     }
     let task_id = params.id.clone();
-    match handler.send_task_subscribe(params) {
+    stream_reply(id, task_id, handler.send_task_subscribe(params))
+}
+
+/// Validate `tasks/resubscribe` parameters and ask the handler for an event
+/// source.
+pub(super) fn resubscribe(
+    handler: &Arc<dyn A2aTaskHandler>,
+    id: Value,
+    params: Value,
+) -> Result<StreamReply, (Value, i64, &'static str)> {
+    let Ok(params) = serde_json::from_value::<TaskIdParams>(params) else {
+        return Err((id, JSON_RPC_INVALID_PARAMS, "invalid params"));
+    };
+    if !task_id_ok(&params.id) {
+        return Err((id, JSON_RPC_INVALID_PARAMS, "invalid params"));
+    }
+    let task_id = params.id.clone();
+    stream_reply(id, task_id, handler.resubscribe_task(params))
+}
+
+fn stream_reply(
+    id: Value,
+    task_id: String,
+    events: Result<A2aStreamEventSource, A2aTaskError>,
+) -> Result<StreamReply, (Value, i64, &'static str)> {
+    match events {
         Ok(events) => Ok(StreamReply {
             id,
             task_id,

@@ -1,4 +1,5 @@
-//! Loopback coverage for bounded A2A `tasks/sendSubscribe` streaming.
+//! Loopback coverage for bounded A2A `tasks/sendSubscribe` and
+//! `tasks/resubscribe` streaming.
 //!
 //! The server half runs the real loopback listener. The client half also runs
 //! against a scripted socket that writes exact `text/event-stream` bytes, so
@@ -7,6 +8,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,11 +19,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use vyane_protocol::{
-    A2A_ERROR_TASK_NOT_CANCELABLE, A2A_ERROR_TASK_NOT_FOUND, A2A_METHOD_TASKS_SEND_SUBSCRIBE,
-    A2aHttpClient, A2aHttpError, A2aHttpServer, A2aHttpServerConfig, A2aStreamEvent,
-    A2aStreamEventSource, A2aStreamLimits, A2aTaskError, A2aTaskHandler, AgentCapabilities,
-    AgentCard, Artifact, JSON_RPC_INTERNAL_ERROR, MemoryTaskHandler, Message, MessageRole, Part,
-    Task, TaskArtifactUpdateEvent, TaskGetParams, TaskIdParams, TaskSendParams, TaskState,
+    A2A_ERROR_TASK_NOT_CANCELABLE, A2A_ERROR_TASK_NOT_FOUND, A2A_METHOD_TASKS_RESUBSCRIBE,
+    A2A_METHOD_TASKS_SEND_SUBSCRIBE, A2aHttpClient, A2aHttpError, A2aHttpServer,
+    A2aHttpServerConfig, A2aStreamEvent, A2aStreamEventSource, A2aStreamLimits, A2aTaskError,
+    A2aTaskEventStream, A2aTaskHandler, AgentCapabilities, AgentCard, Artifact,
+    JSON_RPC_INTERNAL_ERROR, JSON_RPC_INVALID_PARAMS, MemoryTaskHandler, Message, MessageRole,
+    Part, Task, TaskArtifactUpdateEvent, TaskGetParams, TaskIdParams, TaskSendParams, TaskState,
     TaskStatus, TaskStatusUpdateEvent,
 };
 
@@ -36,6 +39,7 @@ type EventSender = mpsc::UnboundedSender<Result<A2aStreamEvent, A2aTaskError>>;
 struct ChannelHandler {
     memory: MemoryTaskHandler,
     source: Mutex<Option<A2aStreamEventSource>>,
+    resubscribe_calls: AtomicUsize,
 }
 
 impl ChannelHandler {
@@ -44,6 +48,7 @@ impl ChannelHandler {
         let handler = Arc::new(Self {
             memory: MemoryTaskHandler::new(),
             source: Mutex::new(Some(receiver.boxed())),
+            resubscribe_calls: AtomicUsize::new(0),
         });
         (handler, sender)
     }
@@ -74,6 +79,67 @@ impl A2aTaskHandler for ChannelHandler {
             .unwrap()
             .take()
             .ok_or(A2aTaskError::Internal)
+    }
+
+    fn resubscribe_task(&self, params: TaskIdParams) -> Result<A2aStreamEventSource, A2aTaskError> {
+        self.resubscribe_calls.fetch_add(1, Ordering::SeqCst);
+        if params.id == "missing-task" {
+            return Err(A2aTaskError::NotFound);
+        }
+        self.source
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or(A2aTaskError::Internal)
+    }
+}
+
+/// Handler that stores one task snapshot and keeps the default
+/// `resubscribe_task`.
+struct SnapshotHandler {
+    task: Task,
+}
+
+impl A2aTaskHandler for SnapshotHandler {
+    fn send_task(&self, _params: TaskSendParams) -> Result<Task, A2aTaskError> {
+        Err(A2aTaskError::Internal)
+    }
+
+    fn get_task(&self, params: TaskGetParams) -> Result<Task, A2aTaskError> {
+        if params.id == self.task.id {
+            Ok(self.task.clone())
+        } else {
+            Err(A2aTaskError::NotFound)
+        }
+    }
+
+    fn cancel_task(&self, _params: TaskIdParams) -> Result<Task, A2aTaskError> {
+        Err(A2aTaskError::Internal)
+    }
+}
+
+/// Which client method opens the stream under test.
+#[derive(Debug, Clone, Copy)]
+enum Open {
+    SendSubscribe,
+    Resubscribe,
+}
+
+impl Open {
+    async fn open(
+        self,
+        client: &A2aHttpClient,
+        task: &str,
+        limits: A2aStreamLimits,
+    ) -> Result<A2aTaskEventStream, A2aHttpError> {
+        match self {
+            Self::SendSubscribe => {
+                client
+                    .send_task_subscribe_with_limits(&send_params(task), limits)
+                    .await
+            }
+            Self::Resubscribe => client.resubscribe_task(&id_params(task), limits).await,
+        }
     }
 }
 
@@ -601,13 +667,18 @@ async fn client_fails_closed_on_malformed_or_oversized_streams() {
             A2aHttpError::JsonRpc { code: -32001 },
         ),
     ];
-    for (label, response, limits, expected) in cases {
+    // Every case runs once per method: both share one client stream path.
+    for ((label, response, limits, expected), open) in cases.into_iter().flat_map(|case| {
+        [
+            (case.clone(), Open::SendSubscribe),
+            (case, Open::Resubscribe),
+        ]
+    }) {
+        let label = format!("{label} via {open:?}");
+        let label = label.as_str();
         let (addr, _request) = scripted(response).await;
         let client = A2aHttpClient::new(&rpc_url(addr), CANARY, TIMEOUT).unwrap();
-        let outcome = match client
-            .send_task_subscribe_with_limits(&send_params("task-1"), limits)
-            .await
-        {
+        let outcome = match open.open(&client, "task-1", limits).await {
             Err(error) => error,
             Ok(stream) => {
                 let collected: Vec<_> = stream.into_stream().collect().await;
@@ -622,6 +693,389 @@ async fn client_fails_closed_on_malformed_or_oversized_streams() {
         assert_eq!(outcome, expected, "{label}");
         assert_redacted(&outcome);
     }
+}
+
+#[tokio::test]
+async fn resubscribe_streams_live_events_for_an_existing_task() {
+    let (handler, sender) = ChannelHandler::new();
+    let server = bind_with(handler.clone(), |config| config).await;
+    let client = A2aHttpClient::new(&server.rpc_url(), TOKEN, TIMEOUT).unwrap();
+    let mut events = client
+        .resubscribe_task(&id_params("task-r"), A2aStreamLimits::default())
+        .await
+        .unwrap();
+    assert_eq!(handler.resubscribe_calls.load(Ordering::SeqCst), 1);
+
+    sender
+        .unbounded_send(Ok(status("task-r", TaskState::Working, false)))
+        .unwrap();
+    assert_eq!(
+        next(&mut events).await.unwrap(),
+        status("task-r", TaskState::Working, false)
+    );
+    sender
+        .unbounded_send(Ok(artifact("task-r", "chunk", true)))
+        .unwrap();
+    assert_eq!(
+        next(&mut events).await.unwrap(),
+        artifact("task-r", "chunk", true)
+    );
+    sender
+        .unbounded_send(Ok(status("task-r", TaskState::Completed, true)))
+        .unwrap();
+    assert!(next(&mut events).await.unwrap().is_final());
+    let _ = sender.unbounded_send(Ok(status("task-r", TaskState::Working, false)));
+    assert!(events.next_event().await.is_none());
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn default_resubscribe_replays_stored_artifacts_then_final_status() {
+    let artifacts = ["first", "second"]
+        .iter()
+        .map(|text| match artifact("task-snap", text, true) {
+            A2aStreamEvent::Artifact(update) => update.artifact,
+            A2aStreamEvent::Status(_) => unreachable!(),
+        })
+        .collect();
+    let task = Task {
+        id: "task-snap".to_string(),
+        session_id: None,
+        status: TaskStatus {
+            state: TaskState::Completed,
+            message: None,
+            timestamp: None,
+        },
+        artifacts,
+        history: None,
+        metadata: None,
+    };
+    let server = bind_with(Arc::new(SnapshotHandler { task }), |config| config).await;
+    let client = A2aHttpClient::new(&server.rpc_url(), TOKEN, TIMEOUT).unwrap();
+    let collected: Vec<_> = client
+        .resubscribe_task(&id_params("task-snap"), A2aStreamLimits::default())
+        .await
+        .unwrap()
+        .into_stream()
+        .collect()
+        .await;
+    assert_eq!(collected.len(), 3, "{collected:?}");
+    assert_eq!(
+        collected[0].as_ref().unwrap(),
+        &artifact("task-snap", "first", true)
+    );
+    assert_eq!(
+        collected[1].as_ref().unwrap(),
+        &artifact("task-snap", "second", true)
+    );
+    assert_eq!(
+        collected[2].as_ref().unwrap(),
+        &status("task-snap", TaskState::Completed, true)
+    );
+
+    let missing = client
+        .resubscribe_task(&id_params("task-other"), A2aStreamLimits::default())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        missing,
+        A2aHttpError::JsonRpc {
+            code: A2A_ERROR_TASK_NOT_FOUND
+        }
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn memory_handler_resubscribe_replays_current_state_without_mutation() {
+    let server = bind_with(Arc::new(MemoryTaskHandler::new()), |config| config).await;
+    let client = A2aHttpClient::new(&server.rpc_url(), TOKEN, TIMEOUT).unwrap();
+    let missing = client
+        .resubscribe_task(&id_params("task-mem"), A2aStreamLimits::default())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        missing,
+        A2aHttpError::JsonRpc {
+            code: A2A_ERROR_TASK_NOT_FOUND
+        }
+    );
+
+    client.send_task(&send_params("task-mem")).await.unwrap();
+    client.cancel_task(&id_params("task-mem")).await.unwrap();
+    let collected: Vec<_> = client
+        .resubscribe_task(&id_params("task-mem"), A2aStreamLimits::default())
+        .await
+        .unwrap()
+        .into_stream()
+        .collect()
+        .await;
+    assert_eq!(collected.len(), 1, "{collected:?}");
+    let A2aStreamEvent::Status(update) = collected[0].as_ref().unwrap() else {
+        panic!("expected status, got {collected:?}");
+    };
+    assert!(update.is_final);
+    assert_eq!(update.status.state, TaskState::Canceled);
+    let stored = client
+        .get_task(&TaskGetParams {
+            id: "task-mem".to_string(),
+            history_length: Some(10),
+        })
+        .await
+        .unwrap();
+    assert_eq!(stored.status.state, TaskState::Canceled);
+    assert_eq!(stored.history.map(|history| history.len()), Some(1));
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn resubscribe_keeps_bearer_host_origin_and_body_checks() {
+    let (handler, _sender) = ChannelHandler::new();
+    let server = bind_with(handler.clone(), |config| {
+        config.with_max_body_bytes(128).unwrap()
+    })
+    .await;
+    let port = server.local_addr().port();
+    let host = format!("127.0.0.1:{port}");
+
+    let wrong = A2aHttpClient::new(&server.rpc_url(), CANARY, TIMEOUT).unwrap();
+    let error = wrong
+        .resubscribe_task(&id_params("task-auth"), A2aStreamLimits::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error, A2aHttpError::HttpStatus { status: 401 });
+    assert_redacted(&error);
+
+    for (label, request, status) in [
+        (
+            "no bearer",
+            resubscribe_request(&host, None, None, json!({"id": "task-a"})),
+            401,
+        ),
+        (
+            "wrong bearer",
+            resubscribe_request(&host, None, Some(CANARY), json!({"id": "task-b"})),
+            401,
+        ),
+        (
+            "rebinding host",
+            resubscribe_request(
+                &format!("attacker.example:{port}"),
+                None,
+                Some(TOKEN),
+                json!({"id": "task-c"}),
+            ),
+            403,
+        ),
+        (
+            "malformed host",
+            resubscribe_request("bad host", None, Some(TOKEN), json!({"id": "task-d"})),
+            400,
+        ),
+        (
+            "foreign origin",
+            resubscribe_request(
+                &host,
+                Some("https://evil.example"),
+                Some(TOKEN),
+                json!({"id": "task-e"}),
+            ),
+            403,
+        ),
+        (
+            "oversized body",
+            resubscribe_request(&host, None, Some(TOKEN), json!({"id": "x".repeat(128)})),
+            413,
+        ),
+    ] {
+        let response = exchange(server.local_addr(), &request).await;
+        assert_eq!(response.status, status, "{label}: {}", response.raw);
+        let lower = response.raw.to_ascii_lowercase();
+        assert!(!lower.contains("text/event-stream"), "{label}");
+        assert!(!response.raw.contains(CANARY), "{label}");
+        assert!(!response.raw.contains(TOKEN), "{label}");
+    }
+    assert_eq!(handler.resubscribe_calls.load(Ordering::SeqCst), 0);
+
+    // A request that passes every gate reaches the handler.
+    let response = exchange(
+        server.local_addr(),
+        &resubscribe_request(
+            &format!("localhost:{port}"),
+            Some(&format!("http://127.0.0.1:{port}")),
+            Some(TOKEN),
+            json!({"id": "missing-task"}),
+        ),
+    )
+    .await;
+    assert_eq!(response.status, 200, "{}", response.raw);
+    let value: Value = serde_json::from_str(response.body()).unwrap();
+    assert_eq!(value["error"]["code"], A2A_ERROR_TASK_NOT_FOUND);
+    assert_eq!(handler.resubscribe_calls.load(Ordering::SeqCst), 1);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn resubscribe_rejects_invalid_task_ids_before_the_handler() {
+    let (handler, _sender) = ChannelHandler::new();
+    let server = bind_with(handler.clone(), |config| config).await;
+    let port = server.local_addr().port();
+    let host = format!("127.0.0.1:{port}");
+    for (label, params) in [
+        ("empty params", json!({})),
+        ("non-string id", json!({"id": 7})),
+        ("empty id", json!({"id": ""})),
+        ("space in id", json!({"id": "bad id"})),
+        ("oversized id", json!({"id": "x".repeat(4096)})),
+    ] {
+        let response = exchange(
+            server.local_addr(),
+            &resubscribe_request(&host, None, Some(TOKEN), params),
+        )
+        .await;
+        assert_eq!(response.status, 200, "{label}: {}", response.raw);
+        assert!(
+            !response
+                .raw
+                .to_ascii_lowercase()
+                .contains("text/event-stream"),
+            "{label}"
+        );
+        let value: Value = serde_json::from_str(response.body()).unwrap();
+        assert_eq!(value["error"]["code"], JSON_RPC_INVALID_PARAMS, "{label}");
+    }
+    assert_eq!(handler.resubscribe_calls.load(Ordering::SeqCst), 0);
+
+    let client = A2aHttpClient::new(&server.rpc_url(), TOKEN, TIMEOUT).unwrap();
+    assert_eq!(
+        client
+            .resubscribe_task(&id_params("missing-task"), A2aStreamLimits::default())
+            .await
+            .unwrap_err(),
+        A2aHttpError::JsonRpc {
+            code: A2A_ERROR_TASK_NOT_FOUND
+        }
+    );
+    assert_eq!(handler.resubscribe_calls.load(Ordering::SeqCst), 1);
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn client_rejects_invalid_resubscribe_ids_without_dialing() {
+    let (addr, request) = scripted(event_stream_response("")).await;
+    let client = A2aHttpClient::new(&rpc_url(addr), CANARY, TIMEOUT).unwrap();
+    for id in ["", "bad id", "a\nb"] {
+        assert_eq!(
+            client
+                .resubscribe_task(&id_params(id), A2aStreamLimits::default())
+                .await
+                .unwrap_err(),
+            A2aHttpError::InvalidParams,
+            "{id:?}"
+        );
+    }
+    // The scripted listener panics when no connection arrives in time.
+    assert!(request.await.is_err(), "client dialed for an invalid id");
+}
+
+#[tokio::test]
+async fn server_caps_resubscribe_events_and_foreign_task_ids() {
+    let (handler, sender) = ChannelHandler::new();
+    let server = bind_with(handler, |config| {
+        config.with_stream_limits(A2aStreamLimits::new(2, 4096, 1 << 20).unwrap())
+    })
+    .await;
+    let client = A2aHttpClient::new(&server.rpc_url(), TOKEN, TIMEOUT).unwrap();
+    let mut events = client
+        .resubscribe_task(&id_params("task-cap"), A2aStreamLimits::default())
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        sender
+            .unbounded_send(Ok(status("task-cap", TaskState::Working, false)))
+            .unwrap();
+    }
+    assert!(next(&mut events).await.is_ok());
+    assert!(next(&mut events).await.is_ok());
+    assert_eq!(
+        next(&mut events).await.unwrap_err(),
+        A2aHttpError::JsonRpc {
+            code: JSON_RPC_INTERNAL_ERROR
+        }
+    );
+    assert!(events.next_event().await.is_none());
+    server.shutdown().await.unwrap();
+
+    let (handler, sender) = ChannelHandler::new();
+    let server = bind_with(handler, |config| {
+        config.with_stream_limits(A2aStreamLimits::new(8, 256, 1 << 20).unwrap())
+    })
+    .await;
+    let client = A2aHttpClient::new(&server.rpc_url(), TOKEN, TIMEOUT).unwrap();
+    let mut events = client
+        .resubscribe_task(&id_params("task-size"), A2aStreamLimits::default())
+        .await
+        .unwrap();
+    sender
+        .unbounded_send(Ok(artifact("task-size", &"x".repeat(512), false)))
+        .unwrap();
+    assert_eq!(
+        next(&mut events).await.unwrap_err(),
+        A2aHttpError::JsonRpc {
+            code: JSON_RPC_INTERNAL_ERROR
+        }
+    );
+    server.shutdown().await.unwrap();
+
+    let (handler, sender) = ChannelHandler::new();
+    let server = bind_with(handler, |config| config).await;
+    let client = A2aHttpClient::new(&server.rpc_url(), TOKEN, TIMEOUT).unwrap();
+    let mut events = client
+        .resubscribe_task(&id_params("task-own"), A2aStreamLimits::default())
+        .await
+        .unwrap();
+    sender
+        .unbounded_send(Ok(status("task-other", TaskState::Working, false)))
+        .unwrap();
+    assert_eq!(
+        next(&mut events).await.unwrap_err(),
+        A2aHttpError::JsonRpc {
+            code: JSON_RPC_INTERNAL_ERROR
+        }
+    );
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn client_sends_resubscribe_with_only_the_task_id() {
+    let body = sse(&[
+        frame(&status_json(1, "task-1", "working", false)),
+        frame(&status_json(1, "task-1", "completed", true)),
+    ]);
+    let (addr, request) = scripted(event_stream_response(&body)).await;
+    let client = A2aHttpClient::new(&rpc_url(addr), CANARY, TIMEOUT).unwrap();
+    let collected: Vec<_> = client
+        .resubscribe_task(&id_params("task-1"), A2aStreamLimits::default())
+        .await
+        .unwrap()
+        .into_stream()
+        .collect()
+        .await;
+    assert_eq!(collected.len(), 2, "{collected:?}");
+    assert!(collected[1].as_ref().unwrap().is_final());
+    let request = request.await.unwrap();
+    let lower = request.to_ascii_lowercase();
+    assert!(lower.starts_with("post / http/1.1\r\n"), "{request}");
+    assert!(lower.contains("accept: text/event-stream\r\n"), "{request}");
+    assert!(
+        request.contains(&format!("Bearer {CANARY}")),
+        "missing bearer"
+    );
+    let body = request.split_once("\r\n\r\n").unwrap().1;
+    let value: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(value["method"], A2A_METHOD_TASKS_RESUBSCRIBE);
+    assert_eq!(value["method"], "tasks/resubscribe");
+    assert_eq!(value["params"], json!({"id": "task-1"}));
 }
 
 async fn bind_with(
@@ -677,6 +1131,10 @@ fn send_params(id: &str) -> TaskSendParams {
         history_length: None,
         metadata: None,
     }
+}
+
+fn id_params(id: &str) -> TaskIdParams {
+    TaskIdParams { id: id.to_string() }
 }
 
 fn status(id: &str, state: TaskState, last: bool) -> A2aStreamEvent {
@@ -751,6 +1209,33 @@ fn subscribe_request(host: &str, origin: Option<&str>, token: Option<&str>, task
             "id": task,
             "message": {"role": "user", "parts": [{"type": "text", "text": "hi"}]},
         },
+    })
+    .to_string();
+    let mut request = format!("POST / HTTP/1.1\r\nHost: {host}\r\n");
+    if let Some(origin) = origin {
+        request.push_str(&format!("Origin: {origin}\r\n"));
+    }
+    if let Some(token) = token {
+        request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    request.push_str(&format!(
+        "Accept: text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ));
+    request
+}
+
+fn resubscribe_request(
+    host: &str,
+    origin: Option<&str>,
+    token: Option<&str>,
+    params: Value,
+) -> String {
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": A2A_METHOD_TASKS_RESUBSCRIBE,
+        "params": params,
     })
     .to_string();
     let mut request = format!("POST / HTTP/1.1\r\nHost: {host}\r\n");
