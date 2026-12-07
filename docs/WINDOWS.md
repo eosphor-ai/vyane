@@ -156,12 +156,12 @@ CLI contracts. The platform split in source is:
 - Native command tools and `AgyHarness` require Linux bubblewrap. The non-Unix
   harness spawn path drops the pinned workdir descriptor, the seccomp filter,
   and the command file descriptors used by the Linux native lane. The opt-in
-  `vyane_harness::sandbox` module wires `SandboxWrapConfig` into subprocess
-  spawn (`CommandSpec`, `RunControl`, `ResidentChild::spawn`) for macOS
-  `/usr/bin/sandbox-exec` direct argv execution, and fails closed before spawn
-  with a sanitized typed error on Windows (and Linux) rather than launching an
-  unconfined process; default spawns leave it disabled, `sandbox::landlock`
-  remains validation-only, and `detect_sandbox_capabilities` reports
+  `vyane_harness::sandbox` module wires `SandboxWrapConfig` into `CommandSpec`
+  and `RunControl` only (`ResidentChild::spawn` does not accept or apply
+  `SandboxWrapConfig`) for macOS `/usr/bin/sandbox-exec` direct argv execution,
+  and fails closed before spawn with a sanitized typed error on Windows (and
+  Linux) rather than launching an unconfined process; default spawns leave it
+  disabled, `sandbox::landlock` remains validation-only, and `detect_sandbox_capabilities` reports
   `SandboxBackend::WindowsJobObject` on Windows (`process_tree: true`,
   `filesystem: false`, `network: false`). There is still no Windows
   AppContainer or restricted-token OS sandbox in this tree.
