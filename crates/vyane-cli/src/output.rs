@@ -646,6 +646,20 @@ pub fn format_a2a_http_task_line(id: &str, state: &str) -> String {
     format!("{} {}", terminal_safe(id), terminal_safe(state))
 }
 
+/// Human one-line `tasks/sendSubscribe` status event.
+pub fn format_a2a_http_stream_status_line(id: &str, state: &str, is_final: bool) -> String {
+    if is_final {
+        format!("{} {} final", terminal_safe(id), terminal_safe(state))
+    } else {
+        format!("{} {}", terminal_safe(id), terminal_safe(state))
+    }
+}
+
+/// Human one-line `tasks/sendSubscribe` artifact event.
+pub fn format_a2a_http_stream_artifact_line(id: &str, label: &str) -> String {
+    format!("{} artifact {}", terminal_safe(id), terminal_safe(label))
+}
+
 /// Human daemon run listen banner.
 pub fn format_daemon_listening_line(addr: impl std::fmt::Display) -> String {
     format!("vyane daemon listening on {addr}")
@@ -2704,9 +2718,10 @@ mod tests {
 
     use super::{
         BroadcastRow, TaskRow, format_a2a_error_line, format_a2a_http_card_line,
-        format_a2a_http_listening_line, format_a2a_http_task_line, format_a2a_more_messages_line,
-        format_adapter_failure_line, format_adapter_outcome_line, format_adapter_transport_line,
-        format_agent_completion_projection_status_line,
+        format_a2a_http_listening_line, format_a2a_http_stream_artifact_line,
+        format_a2a_http_stream_status_line, format_a2a_http_task_line,
+        format_a2a_more_messages_line, format_adapter_failure_line, format_adapter_outcome_line,
+        format_adapter_transport_line, format_agent_completion_projection_status_line,
         format_agent_completion_sink_observation_line,
         format_agent_completion_sink_transition_line, format_agent_execution_item_status_line,
         format_agent_execution_settlement_line, format_agent_executor_outcome_line,
@@ -3853,9 +3868,27 @@ mod tests {
             format_a2a_http_task_line("task-1", "submitted"),
             "task-1 submitted"
         );
+        assert_eq!(
+            format_a2a_http_stream_status_line("task-1", "working", false),
+            "task-1 working"
+        );
+        assert_eq!(
+            format_a2a_http_stream_status_line("task-1", "submitted", true),
+            "task-1 submitted final"
+        );
+        assert_eq!(
+            format_a2a_http_stream_artifact_line("task-1", "answer"),
+            "task-1 artifact answer"
+        );
         let escaped = format_a2a_http_task_line("id\u{1b}[31m", "submitted\n");
         assert!(!escaped.contains('\u{1b}'), "{escaped}");
         assert!(!escaped.contains('\n'), "{escaped}");
+        let streamed = format_a2a_http_stream_status_line("id\u{1b}[31m", "submitted\n", true);
+        assert!(!streamed.contains('\u{1b}'), "{streamed}");
+        assert!(!streamed.contains('\n'), "{streamed}");
+        let artifact = format_a2a_http_stream_artifact_line("id\n", "name\u{1b}");
+        assert!(!artifact.contains('\u{1b}'), "{artifact}");
+        assert_eq!(artifact.matches('\n').count(), 0, "{artifact}");
         assert_eq!(
             format_config_error_line("missing provider"),
             "config error: missing provider"
