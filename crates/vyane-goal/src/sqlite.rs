@@ -3216,8 +3216,18 @@ fn enable_wal(connection: &Connection) -> Result<()> {
             }
             Err(error) => return Err(error.into()),
         }
-        match connection.pragma_update(None, "journal_mode", "WAL") {
-            Ok(()) => return Ok(()),
+        match connection
+            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0))
+        {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(mode) => {
+                return Err(GoalStoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!(
+                        "failed to enable SQLite WAL journal mode: active journal_mode is `{mode}`"
+                    ),
+                )));
+            }
             Err(rusqlite::Error::SqliteFailure(error, _))
                 if matches!(
                     error.code,
@@ -3421,21 +3431,40 @@ fn acquire_op_lock(lock: &Mutex<()>) -> MutexGuard<'_, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn ends_with_path_separator(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    #[cfg(windows)]
+    {
+        bytes.ends_with(b"\\") || bytes.ends_with(b"/")
+    }
+    #[cfg(not(windows))]
+    {
+        bytes.ends_with(b"/")
+    }
+}
+
 /// Normalize a goal database path into a stable per-file lock key without
 /// creating directories or files on disk.
 ///
 /// Canonicalizes the deepest existing ancestor and replays any not-yet-created
 /// trailing components so `open` (before file/parent creation) and subsequent
 /// `open` / `open_readonly` calls (after creation) map to the same shard key.
-/// On Windows and macOS, the key is case-folded so case-varied spellings of the
-/// same file share one mutex.
+/// On Windows, `std::path::absolute` normalizes drive prefixes, separators,
+/// and Win32 trailing dots/spaces before ancestor canonicalization. On Windows
+/// and macOS, the key is case-folded so case-varied spellings of the same file
+/// share one mutex; Linux preserves exact case.
 fn canonical_lock_key(path: &Path) -> Result<PathBuf> {
-    if path.as_os_str().is_empty() || path.file_name().is_none() {
+    if path.as_os_str().is_empty() || path.file_name().is_none() || ends_with_path_separator(path) {
         return Err(GoalStoreError::InvalidInput(
             "goal database path must include a file name".into(),
         ));
     }
     let absolute = std::path::absolute(path)?;
+    if absolute.file_name().is_none() || ends_with_path_separator(&absolute) {
+        return Err(GoalStoreError::InvalidInput(
+            "goal database path must include a file name".into(),
+        ));
+    }
     let mut cursor = absolute.as_path();
     let mut tail = Vec::new();
     let canonical_base = loop {
@@ -3475,6 +3504,11 @@ fn canonical_lock_key(path: &Path) -> Result<PathBuf> {
             }
             Component::RootDir | Component::Prefix(_) => {}
         }
+    }
+    if resolved.file_name().is_none() {
+        return Err(GoalStoreError::InvalidInput(
+            "goal database path must include a file name".into(),
+        ));
     }
     Ok(fold_lock_key_case(resolved))
 }
@@ -4033,6 +4067,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn enable_wal_verifies_journal_mode_readback_and_fails_closed_when_unsupported() {
+        let memory = Connection::open_in_memory().expect("open in-memory sqlite connection");
+        let memory_err = enable_wal(&memory)
+            .expect_err("in-memory connection cannot enter WAL mode and must fail closed");
+        assert!(
+            matches!(
+                &memory_err,
+                GoalStoreError::Io(io) if io.kind() == std::io::ErrorKind::Unsupported
+            ),
+            "expected Unsupported Io error on in-memory WAL failure, got {memory_err:?}"
+        );
+        let memory_msg = memory_err.to_string();
+        assert!(
+            memory_msg.contains("WAL") && memory_msg.contains("memory"),
+            "error message must name WAL and the returned mode, got: {memory_msg}"
+        );
+
+        let temp = Connection::open("").expect("open anonymous temporary sqlite connection");
+        let temp_err = enable_wal(&temp)
+            .expect_err("anonymous temporary database cannot enter WAL mode and must fail closed");
+        assert!(
+            matches!(
+                &temp_err,
+                GoalStoreError::Io(io) if io.kind() == std::io::ErrorKind::Unsupported
+            ),
+            "expected Unsupported Io error on temporary db WAL failure, got {temp_err:?}"
+        );
+
+        let directory = crate::test_support::private_tempdir();
+        let db_path = directory.path().join("wal-readback.sqlite3");
+        {
+            let writer = Connection::open(&db_path).expect("create DELETE-mode sqlite file");
+            let mode: String = writer
+                .pragma_update_and_check(None, "journal_mode", "DELETE", |row| row.get(0))
+                .expect("set DELETE journal mode");
+            assert!(mode.eq_ignore_ascii_case("delete"));
+        }
+
+        let readonly = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .expect("open readonly DELETE-mode sqlite connection");
+        let readonly_err = enable_wal(&readonly)
+            .expect_err("read-only DELETE-mode connection must fail closed when enabling WAL");
+        assert!(
+            matches!(
+                &readonly_err,
+                GoalStoreError::Io(io) if io.kind() == std::io::ErrorKind::Unsupported
+            ) || matches!(&readonly_err, GoalStoreError::Sqlite(_)),
+            "expected fail-closed WAL error on readonly handle, got {readonly_err:?}"
+        );
+        drop(readonly);
+
+        let rw = Connection::open(&db_path).expect("open read-write sqlite connection");
+        enable_wal(&rw).expect("read-write disk database must enter WAL mode");
+        let applied: String = rw
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .expect("read back journal_mode");
+        assert!(
+            applied.eq_ignore_ascii_case("wal"),
+            "expected wal journal_mode after enable_wal, got `{applied}`"
+        );
+        enable_wal(&rw).expect("enable_wal must be idempotent once WAL is active");
+    }
+
+    #[test]
     fn canonical_lock_key_resolves_uncreated_files_aliases_and_platform_case() {
         let directory = crate::test_support::private_tempdir();
         let uncreated_nested = directory
@@ -4076,6 +4179,12 @@ mod tests {
         {
             let upper = directory.path().join("GOALS.SQLITE3");
             let mixed = directory.path().join("Goals.Sqlite3");
+            let uncreated_lower = directory.path().join("case-dir").join("goals.sqlite3");
+            let uncreated_mixed = directory.path().join("Case-Dir").join("Goals.Sqlite3");
+            assert_eq!(
+                canonical_lock_key(&uncreated_lower).expect("uncreated lowercase nested key"),
+                canonical_lock_key(&uncreated_mixed).expect("uncreated mixed-case nested key")
+            );
             assert_eq!(
                 canonical_lock_key(&direct).expect("lowercase key"),
                 canonical_lock_key(&upper).expect("uppercase key before file creation")
@@ -4091,12 +4200,101 @@ mod tests {
             );
         }
 
+        #[cfg(windows)]
+        {
+            let direct_key = canonical_lock_key(&direct).expect("direct windows key");
+            let trailing_dot = directory.path().join("goals.sqlite3.");
+            let trailing_dots = directory.path().join("goals.sqlite3...");
+            let nested_trailing_dot = directory
+                .path()
+                .join("uncreated-dot.")
+                .join("goals.sqlite3.");
+            let nested_clean = directory.path().join("uncreated-dot").join("goals.sqlite3");
+            assert_eq!(
+                direct_key,
+                canonical_lock_key(&trailing_dot).expect("trailing-dot alias key")
+            );
+            assert_eq!(
+                direct_key,
+                canonical_lock_key(&trailing_dots).expect("multi-trailing-dot alias key")
+            );
+            assert_eq!(
+                canonical_lock_key(&nested_clean).expect("nested clean key"),
+                canonical_lock_key(&nested_trailing_dot).expect("nested trailing-dot key")
+            );
+
+            let forward_slashes = PathBuf::from(direct.to_string_lossy().replace('\\', "/"));
+            assert_eq!(
+                direct_key,
+                canonical_lock_key(&forward_slashes).expect("forward-slash alias key")
+            );
+
+            let canonical_dir = std::fs::canonicalize(directory.path()).expect("canonical dir");
+            let verbatim_direct = canonical_dir.join("goals.sqlite3");
+            assert_eq!(
+                direct_key,
+                canonical_lock_key(&verbatim_direct).expect("verbatim prefix alias key")
+            );
+
+            let direct_str = direct.to_string_lossy();
+            if let Some((drive, rest)) = direct_str.split_once(":\\")
+                && drive.len() == 1
+                && drive.bytes().all(|byte| byte.is_ascii_alphabetic())
+            {
+                let flipped_drive = if drive.bytes().all(|byte| byte.is_ascii_uppercase()) {
+                    drive.to_ascii_lowercase()
+                } else {
+                    drive.to_ascii_uppercase()
+                };
+                let flipped = PathBuf::from(format!("{flipped_drive}:\\{rest}"));
+                assert_eq!(
+                    direct_key,
+                    canonical_lock_key(&flipped).expect("case-flipped drive alias key")
+                );
+            }
+
+            assert!(matches!(
+                canonical_lock_key(&directory.path().join("...")),
+                Err(GoalStoreError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                canonical_lock_key(&directory.path().join("   ")),
+                Err(GoalStoreError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                canonical_lock_key(Path::new(r"C:\...")),
+                Err(GoalStoreError::InvalidInput(_))
+            ));
+        }
+
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let upper = directory.path().join("GOALS.SQLITE3");
+            assert_ne!(
+                canonical_lock_key(&direct).expect("lowercase linux key"),
+                canonical_lock_key(&upper).expect("uppercase linux key"),
+                "Linux must preserve exact case semantics in lock keys"
+            );
+            let lower_store = SqliteGoalStore::open(&direct).expect("open lowercase linux store");
+            let upper_store = SqliteGoalStore::open(&upper).expect("open uppercase linux store");
+            assert!(
+                !Arc::ptr_eq(&lower_store.op_lock, &upper_store.op_lock),
+                "distinct-case files on Linux must not share one process mutex"
+            );
+        }
+
         assert!(matches!(
             canonical_lock_key(Path::new("")),
             Err(GoalStoreError::InvalidInput(_))
         ));
         assert!(matches!(
             canonical_lock_key(&directory.path().join("..")),
+            Err(GoalStoreError::InvalidInput(_))
+        ));
+        let trailing_sep =
+            PathBuf::from(format!("{}{}", direct.display(), std::path::MAIN_SEPARATOR));
+        assert!(matches!(
+            canonical_lock_key(&trailing_sep),
             Err(GoalStoreError::InvalidInput(_))
         ));
     }

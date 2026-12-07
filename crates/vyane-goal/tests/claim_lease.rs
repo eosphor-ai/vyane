@@ -1003,23 +1003,117 @@ fn same_process_goal_connections_serialize_across_aliased_and_readonly_handles()
     ro_reopener.join().expect("join readonly reopener");
 }
 
-fn aliased_goal_db_paths(directory: &std::path::Path, count: usize) -> Vec<std::path::PathBuf> {
+fn aliased_goal_db_paths_labeled(
+    directory: &std::path::Path,
+    count: usize,
+) -> Vec<(&'static str, std::path::PathBuf)> {
     let nested = directory.join("nested");
     if !nested.exists() {
         std::fs::create_dir(&nested).expect("create nested alias directory");
     }
-    let direct = directory.join("goals.sqlite3");
-    let dotted = directory.join(".").join("goals.sqlite3");
-    let via_parent = directory.join("nested").join("..").join("goals.sqlite3");
+    let direct = ("goals.sqlite3", directory.join("goals.sqlite3"));
+    let dotted = ("./goals.sqlite3", directory.join(".").join("goals.sqlite3"));
+    let via_parent = (
+        "nested/../goals.sqlite3",
+        directory.join("nested").join("..").join("goals.sqlite3"),
+    );
     #[cfg(any(windows, target_os = "macos"))]
-    let mixed_case = directory.join("Goals.SQLITE3");
+    let mixed_case = ("Goals.SQLITE3", directory.join("Goals.SQLITE3"));
     #[cfg(not(any(windows, target_os = "macos")))]
-    let mixed_case = directory.join(".").join(".").join("goals.sqlite3");
+    let mixed_case = (
+        "././goals.sqlite3",
+        directory.join(".").join(".").join("goals.sqlite3"),
+    );
 
     let variants = [direct, dotted, via_parent, mixed_case];
     (0..count)
         .map(|index| variants[index % variants.len()].clone())
         .collect()
+}
+
+fn aliased_goal_db_paths(directory: &std::path::Path, count: usize) -> Vec<std::path::PathBuf> {
+    aliased_goal_db_paths_labeled(directory, count)
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect()
+}
+
+fn aliased_write_stress_paths(
+    directory: &std::path::Path,
+    count: usize,
+) -> Vec<(&'static str, std::path::PathBuf)> {
+    let subdir = directory.join("subdir");
+    if !subdir.exists() {
+        std::fs::create_dir(&subdir).expect("create subdir alias directory");
+    }
+    let direct = ("goal.db", directory.join("goal.db"));
+    let dotted = ("./goal.db", directory.join(".").join("goal.db"));
+    let via_subdir = (
+        "subdir/../goal.db",
+        directory.join("subdir").join("..").join("goal.db"),
+    );
+    #[cfg(any(windows, target_os = "macos"))]
+    let platform_a = ("GOAL.DB", directory.join("GOAL.DB"));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let platform_a = (
+        "./subdir/../goal.db",
+        directory
+            .join(".")
+            .join("subdir")
+            .join("..")
+            .join("goal.db"),
+    );
+    #[cfg(any(windows, target_os = "macos"))]
+    let platform_b = (
+        "SubDir/../Goal.Db",
+        directory.join("SubDir").join("..").join("Goal.Db"),
+    );
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let platform_b = (
+        "subdir/./../goal.db",
+        directory
+            .join("subdir")
+            .join(".")
+            .join("..")
+            .join("goal.db"),
+    );
+
+    let variants = [direct, dotted, via_subdir, platform_a, platform_b];
+    (0..count)
+        .map(|index| variants[index % variants.len()].clone())
+        .collect()
+}
+
+fn is_expected_claim_error(error: &GoalStoreError) -> bool {
+    matches!(
+        error,
+        GoalStoreError::LeaseHeld { .. } | GoalStoreError::InvalidStatus { .. }
+    )
+}
+
+fn is_expected_reclaim_error(error: &GoalStoreError) -> bool {
+    matches!(
+        error,
+        GoalStoreError::LeaseHeld { .. } | GoalStoreError::InvalidStatus { .. }
+    )
+}
+
+fn is_expected_renew_error(error: &GoalStoreError, allow_status_transition: bool) -> bool {
+    matches!(
+        error,
+        GoalStoreError::LeaseHeld { .. } | GoalStoreError::LeaseExpired { .. }
+    ) || (allow_status_transition && matches!(error, GoalStoreError::InvalidStatus { .. }))
+}
+
+fn is_expected_transition_error(error: &GoalStoreError) -> bool {
+    matches!(
+        error,
+        GoalStoreError::LeaseHeld { .. } | GoalStoreError::InvalidStatus { .. }
+    )
+}
+
+fn is_expected_resume_error(error: &GoalStoreError) -> bool {
+    matches!(error, GoalStoreError::InvalidStatus { .. })
 }
 
 fn run_contenders_from_paths<T, F>(
@@ -1276,13 +1370,514 @@ fn goal_claim_child_process_helper() {
 }
 
 #[test]
+fn concurrent_writes_across_aliased_paths_serialize_claims_renewals_and_transitions() {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    const WORKERS: usize = 10;
+    const ROUNDS: i64 = 4;
+    const LEASE_STEPS: usize = 6;
+    const TRANSITION_STEPS: usize = 6;
+
+    struct AliasStressState {
+        tick: AtomicU64,
+        claim_wins: AtomicU64,
+        reclaim_wins: AtomicU64,
+        renew_ok: AtomicU64,
+        progress_ok: AtomicU64,
+        pause_ok: AtomicU64,
+        resume_ok: AtomicU64,
+        done_ok: AtomicU64,
+        unexpected_count: AtomicU64,
+        unexpected_errors: Mutex<Vec<String>>,
+        winning_tenures: Mutex<HashSet<(String, u64)>>,
+    }
+
+    fn record_unexpected(
+        state: &AliasStressState,
+        round: i64,
+        worker: usize,
+        op: &str,
+        alias: &str,
+        error: &GoalStoreError,
+    ) {
+        state.unexpected_count.fetch_add(1, Ordering::SeqCst);
+        let mut errors = state
+            .unexpected_errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if errors.len() < 64 {
+            errors.push(format!(
+                "round={round} worker={worker} op={op} alias={alias} kind={} error=\"{error}\" debug={error:?}",
+                error.as_str()
+            ));
+        }
+    }
+
+    fn record_unique_tenure(state: &AliasStressState, goal_id: &str, generation: u64) {
+        let mut tenures = state
+            .winning_tenures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(
+            tenures.insert((goal_id.to_string(), generation)),
+            "duplicate winning tenure observed for ({goal_id}, generation {generation})"
+        );
+    }
+
+    let directory = common::private_tempdir();
+    let aliases = aliased_write_stress_paths(directory.path(), WORKERS);
+    let seed_store = SqliteGoalStore::open(&aliases[0].1).expect("open seed goal.db");
+    let base = timestamp(1_700_000_000);
+
+    let state = Arc::new(AliasStressState {
+        tick: AtomicU64::new(1),
+        claim_wins: AtomicU64::new(0),
+        reclaim_wins: AtomicU64::new(0),
+        renew_ok: AtomicU64::new(0),
+        progress_ok: AtomicU64::new(0),
+        pause_ok: AtomicU64::new(0),
+        resume_ok: AtomicU64::new(0),
+        done_ok: AtomicU64::new(0),
+        unexpected_count: AtomicU64::new(0),
+        unexpected_errors: Mutex::new(Vec::new()),
+        winning_tenures: Mutex::new(HashSet::new()),
+    });
+
+    for round in 0..ROUNDS {
+        let lease_goal_id = format!("alias-lease-{round}");
+        let transition_goal_id = format!("alias-transition-{round}");
+        let round_base = base + TimeDelta::seconds(round * 10_000);
+        queued_goal(&seed_store, &lease_goal_id, round_base);
+        queued_goal(&seed_store, &transition_goal_id, round_base);
+
+        let lease_barrier = Arc::new(Barrier::new(WORKERS));
+        let transition_barrier = Arc::new(Barrier::new(WORKERS));
+        let finalize_barrier = Arc::new(Barrier::new(WORKERS));
+
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(WORKERS);
+            for (worker, (alias_label, alias_path)) in aliases.iter().enumerate() {
+                let state = Arc::clone(&state);
+                let lease_barrier = Arc::clone(&lease_barrier);
+                let transition_barrier = Arc::clone(&transition_barrier);
+                let finalize_barrier = Arc::clone(&finalize_barrier);
+                let alias_label = *alias_label;
+                let alias_path = alias_path.clone();
+                let lease_goal_id = lease_goal_id.clone();
+                let transition_goal_id = transition_goal_id.clone();
+                handles.push(scope.spawn(move || {
+                    let holder = format!("alias-worker-{worker}");
+                    let opened = SqliteGoalStore::open(&alias_path);
+                    lease_barrier.wait();
+                    let mut store = match opened {
+                        Ok(store) => store,
+                        Err(error) => {
+                            record_unexpected(
+                                &state,
+                                round,
+                                worker,
+                                "SqliteGoalStore::open",
+                                alias_label,
+                                &error,
+                            );
+                            transition_barrier.wait();
+                            finalize_barrier.wait();
+                            return;
+                        }
+                    };
+
+                    // Phase 1: concurrent lease claim / renew / progress / reclaim across aliases.
+                    for step in 0..LEASE_STEPS {
+                        if step % 3 == 0 {
+                            match SqliteGoalStore::open(&alias_path) {
+                                Ok(reopened) => store = reopened,
+                                Err(error) => record_unexpected(
+                                    &state,
+                                    round,
+                                    worker,
+                                    "SqliteGoalStore::reopen_rw",
+                                    alias_label,
+                                    &error,
+                                ),
+                            }
+                        }
+                        let tick = state.tick.fetch_add(1, Ordering::SeqCst);
+                        let now =
+                            round_base + TimeDelta::seconds(i64::try_from(tick).unwrap_or(1) * 40);
+                        match store.claim(OWNER, &lease_goal_id, &holder, TTL, now) {
+                            Ok(claimed) => {
+                                state.claim_wins.fetch_add(1, Ordering::SeqCst);
+                                record_unique_tenure(&state, &claimed.id, claimed.claim_generation);
+                                match store.renew_lease(
+                                    OWNER,
+                                    &lease_goal_id,
+                                    &holder,
+                                    TTL,
+                                    now + TimeDelta::seconds(5),
+                                ) {
+                                    Ok(renewed) => {
+                                        assert_eq!(
+                                            renewed.claim_generation, claimed.claim_generation,
+                                            "renew_lease must not change claim_generation"
+                                        );
+                                        state.renew_ok.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    Err(error) if is_expected_renew_error(&error, false) => {}
+                                    Err(error) => record_unexpected(
+                                        &state,
+                                        round,
+                                        worker,
+                                        "renew_lease(after_claim)",
+                                        alias_label,
+                                        &error,
+                                    ),
+                                }
+                            }
+                            Err(error) if is_expected_claim_error(&error) => {}
+                            Err(error) => record_unexpected(
+                                &state,
+                                round,
+                                worker,
+                                "claim(lease_goal)",
+                                alias_label,
+                                &error,
+                            ),
+                        }
+
+                        match store.reclaim(OWNER, &lease_goal_id, &holder, TTL, now) {
+                            Ok(reclaimed) => {
+                                state.reclaim_wins.fetch_add(1, Ordering::SeqCst);
+                                record_unique_tenure(
+                                    &state,
+                                    &reclaimed.id,
+                                    reclaimed.claim_generation,
+                                );
+                                match store.renew_lease(
+                                    OWNER,
+                                    &lease_goal_id,
+                                    &holder,
+                                    TTL,
+                                    now + TimeDelta::seconds(5),
+                                ) {
+                                    Ok(renewed) => {
+                                        assert_eq!(
+                                            renewed.claim_generation, reclaimed.claim_generation,
+                                            "renew_lease must preserve fencing generation"
+                                        );
+                                        state.renew_ok.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    Err(error) if is_expected_renew_error(&error, false) => {}
+                                    Err(error) => record_unexpected(
+                                        &state,
+                                        round,
+                                        worker,
+                                        "renew_lease(after_reclaim)",
+                                        alias_label,
+                                        &error,
+                                    ),
+                                }
+                                match store.progress(
+                                    OWNER,
+                                    &lease_goal_id,
+                                    Some(&holder),
+                                    "alias-stress",
+                                    "holder progress across alias",
+                                    now + TimeDelta::seconds(6),
+                                ) {
+                                    Ok(_) => {
+                                        state.progress_ok.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    Err(GoalStoreError::LeaseHeld { .. }) => {}
+                                    Err(error) => record_unexpected(
+                                        &state,
+                                        round,
+                                        worker,
+                                        "progress(lease_goal)",
+                                        alias_label,
+                                        &error,
+                                    ),
+                                }
+                            }
+                            Err(error) if is_expected_reclaim_error(&error) => {}
+                            Err(error) => record_unexpected(
+                                &state,
+                                round,
+                                worker,
+                                "reclaim(lease_goal)",
+                                alias_label,
+                                &error,
+                            ),
+                        }
+                    }
+
+                    // Phase 2: concurrent lifecycle transitions (claim / renew / progress / pause / resume) across aliases.
+                    transition_barrier.wait();
+                    for step in 0..TRANSITION_STEPS {
+                        let tick = state.tick.fetch_add(1, Ordering::SeqCst);
+                        let now =
+                            round_base + TimeDelta::seconds(i64::try_from(tick).unwrap_or(1) * 10);
+                        match store.claim(OWNER, &transition_goal_id, &holder, TTL, now) {
+                            Ok(claimed) => {
+                                state.claim_wins.fetch_add(1, Ordering::SeqCst);
+                                record_unique_tenure(&state, &claimed.id, claimed.claim_generation);
+                                if let Err(error) = store.renew_lease(
+                                    OWNER,
+                                    &transition_goal_id,
+                                    &holder,
+                                    TTL,
+                                    now + TimeDelta::seconds(2),
+                                ) {
+                                    if !is_expected_renew_error(&error, true) {
+                                        record_unexpected(
+                                            &state,
+                                            round,
+                                            worker,
+                                            "renew_lease(transition_goal)",
+                                            alias_label,
+                                            &error,
+                                        );
+                                    }
+                                } else {
+                                    state.renew_ok.fetch_add(1, Ordering::SeqCst);
+                                }
+                            }
+                            Err(error) if is_expected_claim_error(&error) => {}
+                            Err(error) => record_unexpected(
+                                &state,
+                                round,
+                                worker,
+                                "claim(transition_goal)",
+                                alias_label,
+                                &error,
+                            ),
+                        }
+
+                        match store.progress(
+                            OWNER,
+                            &transition_goal_id,
+                            Some(&holder),
+                            "transition",
+                            "aliased transition progress",
+                            now + TimeDelta::seconds(3),
+                        ) {
+                            Ok(_) => {
+                                state.progress_ok.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Err(error) if is_expected_transition_error(&error) => {}
+                            Err(error) => record_unexpected(
+                                &state,
+                                round,
+                                worker,
+                                "progress(transition_goal)",
+                                alias_label,
+                                &error,
+                            ),
+                        }
+
+                        if (worker + step) % 2 == 0 {
+                            match store.pause(
+                                OWNER,
+                                &transition_goal_id,
+                                Some(&holder),
+                                Some("aliased pause"),
+                                now + TimeDelta::seconds(4),
+                            ) {
+                                Ok(paused) => {
+                                    assert_eq!(paused.status, GoalStatus::Paused);
+                                    assert_eq!(paused.claimed_by, None);
+                                    state.pause_ok.fetch_add(1, Ordering::SeqCst);
+                                }
+                                Err(error) if is_expected_transition_error(&error) => {}
+                                Err(error) => record_unexpected(
+                                    &state,
+                                    round,
+                                    worker,
+                                    "pause(transition_goal)",
+                                    alias_label,
+                                    &error,
+                                ),
+                            }
+                        } else {
+                            match store.resume(
+                                OWNER,
+                                &transition_goal_id,
+                                None,
+                                now + TimeDelta::seconds(5),
+                            ) {
+                                Ok(resumed) => {
+                                    assert_eq!(resumed.status, GoalStatus::InProgress);
+                                    assert_eq!(resumed.claimed_by, None);
+                                    state.resume_ok.fetch_add(1, Ordering::SeqCst);
+                                }
+                                Err(error) if is_expected_resume_error(&error) => {}
+                                Err(error) => record_unexpected(
+                                    &state,
+                                    round,
+                                    worker,
+                                    "resume(transition_goal)",
+                                    alias_label,
+                                    &error,
+                                ),
+                            }
+                        }
+                    }
+
+                    // Phase 3: settle the transition goal via concurrent aliased writes.
+                    finalize_barrier.wait();
+                    let final_tick = state.tick.fetch_add(1, Ordering::SeqCst);
+                    let settle_at = round_base
+                        + TimeDelta::seconds(i64::try_from(final_tick).unwrap_or(1) * 80);
+                    let _ = store
+                        .resume(OWNER, &transition_goal_id, None, settle_at)
+                        .map_err(|error| {
+                            if !is_expected_resume_error(&error) {
+                                record_unexpected(
+                                    &state,
+                                    round,
+                                    worker,
+                                    "resume(finalize)",
+                                    alias_label,
+                                    &error,
+                                );
+                            }
+                        });
+                    match store.done(
+                        OWNER,
+                        &transition_goal_id,
+                        Some(&holder),
+                        Some("settled via alias"),
+                        None,
+                        settle_at + TimeDelta::seconds(1),
+                    ) {
+                        Ok(completed) => {
+                            assert_eq!(completed.status, GoalStatus::Completed);
+                            assert_eq!(completed.claimed_by, None);
+                            state.done_ok.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(error) if is_expected_transition_error(&error) => {}
+                        Err(error) => record_unexpected(
+                            &state,
+                            round,
+                            worker,
+                            "done(finalize)",
+                            alias_label,
+                            &error,
+                        ),
+                    }
+                }));
+            }
+            for handle in handles {
+                handle.join().expect("aliased write stress worker panicked");
+            }
+        });
+
+        // Verify durable state and event log integrity through an aliased readonly handle.
+        let (_, ro_alias_path) = &aliases[usize::try_from(round).unwrap_or(0) % aliases.len()];
+        let ro =
+            SqliteGoalStore::open_readonly(ro_alias_path).expect("open readonly via path alias");
+
+        let lease_record = ro
+            .get(OWNER, &lease_goal_id)
+            .expect("read lease goal via alias")
+            .expect("lease goal exists");
+        assert_eq!(lease_record.status, GoalStatus::InProgress);
+        assert!(
+            lease_record.claim_generation >= 1,
+            "round {round} lease goal must have at least one winning claim"
+        );
+        let lease_events = ro
+            .events(OWNER, &lease_goal_id)
+            .expect("read lease goal events via alias");
+        assert_eq!(
+            lease_events
+                .iter()
+                .map(|event| event.revision)
+                .collect::<Vec<_>>(),
+            (0..u64::try_from(lease_events.len()).expect("len fits u64")).collect::<Vec<_>>(),
+            "round {round} lease goal event revisions must remain strictly contiguous"
+        );
+
+        let transition_record = ro
+            .get(OWNER, &transition_goal_id)
+            .expect("read transition goal via alias")
+            .expect("transition goal exists");
+        assert_eq!(
+            transition_record.status,
+            GoalStatus::Completed,
+            "round {round} transition goal must settle to Completed"
+        );
+        assert_eq!(transition_record.claimed_by, None);
+        let transition_events = ro
+            .events(OWNER, &transition_goal_id)
+            .expect("read transition goal events via alias");
+        assert_eq!(
+            transition_events
+                .iter()
+                .map(|event| event.revision)
+                .collect::<Vec<_>>(),
+            (0..u64::try_from(transition_events.len()).expect("len fits u64")).collect::<Vec<_>>(),
+            "round {round} transition goal event revisions must remain strictly contiguous"
+        );
+        assert_eq!(
+            transition_events
+                .iter()
+                .filter(|event| event.kind == GoalEventKind::Completed)
+                .count(),
+            1,
+            "round {round} transition goal must have exactly one Completed event"
+        );
+    }
+
+    let unexpected_count = state.unexpected_count.load(Ordering::SeqCst);
+    let unexpected = state
+        .unexpected_errors
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(
+        unexpected_count == 0 && unexpected.is_empty(),
+        "aliased write stress observed {unexpected_count} unexpected error(s):\n{}",
+        unexpected.join("\n")
+    );
+    assert!(
+        state.claim_wins.load(Ordering::SeqCst) >= u64::try_from(ROUNDS * 2).expect("rounds u64"),
+        "expected at least one claim win per goal across rounds"
+    );
+    assert!(
+        state.reclaim_wins.load(Ordering::SeqCst) > 0,
+        "expected concurrent aliased reclaims to succeed"
+    );
+    assert!(
+        state.renew_ok.load(Ordering::SeqCst) > 0,
+        "expected concurrent aliased lease renewals to succeed"
+    );
+    assert!(
+        state.progress_ok.load(Ordering::SeqCst) > 0,
+        "expected concurrent aliased progress writes to succeed"
+    );
+    assert!(
+        state.pause_ok.load(Ordering::SeqCst) > 0,
+        "expected concurrent aliased pause transitions to succeed"
+    );
+    assert_eq!(
+        state.done_ok.load(Ordering::SeqCst),
+        u64::try_from(ROUNDS).expect("rounds u64"),
+        "expected exactly one aliased completion win per round"
+    );
+}
+
+#[test]
 fn same_process_multi_instance_open_close_and_lease_claim_hammer() {
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
+    const HAMMER_QUEUE_OWNER: &str = "hammer-queue-owner";
+
     struct WorkerProbe {
+        alias: &'static str,
         last_start_ms: AtomicU64,
         in_op: AtomicBool,
         op: Mutex<&'static str>,
@@ -1298,6 +1893,7 @@ fn same_process_multi_instance_open_close_and_lease_claim_hammer() {
         lease_tick: AtomicU64,
         origin: Instant,
         stall_ms: u64,
+        unexpected_error_count: AtomicU64,
         unexpected_errors: Mutex<Vec<String>>,
         winning_tenures: Mutex<HashSet<(String, u64)>>,
     }
@@ -1306,23 +1902,62 @@ fn same_process_multi_instance_open_close_and_lease_claim_hammer() {
         u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn is_expected_lease_contention(error: &GoalStoreError) -> bool {
-        matches!(
-            error,
-            GoalStoreError::LeaseHeld { .. }
-                | GoalStoreError::LeaseExpired { .. }
-                | GoalStoreError::InvalidStatus { .. }
-        )
-    }
-
-    fn record_error(shared: &HammerShared, context: &str, error: &GoalStoreError) {
+    fn record_error(
+        shared: &HammerShared,
+        worker: usize,
+        op: &str,
+        alias: &str,
+        error: &GoalStoreError,
+    ) {
+        shared.unexpected_error_count.fetch_add(1, Ordering::SeqCst);
         let mut errors = shared
             .unexpected_errors
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if errors.len() < 32 {
-            errors.push(format!("{context}: {error:?}"));
+        if errors.len() < 64 {
+            errors.push(format!(
+                "worker={worker} op={op} alias={alias} kind={} error=\"{error}\" debug={error:?}",
+                error.as_str()
+            ));
         }
+    }
+
+    fn format_hammer_diagnostics(shared: &HammerShared, probes: &[Arc<WorkerProbe>]) -> String {
+        let now = elapsed_ms(shared.origin);
+        let completed = shared.completed.load(Ordering::SeqCst);
+        let in_flight = shared.in_flight.load(Ordering::SeqCst);
+        let max_in_flight = shared.max_in_flight.load(Ordering::SeqCst);
+        let unexpected_total = shared.unexpected_error_count.load(Ordering::SeqCst);
+        let mut lines = vec![format!(
+            "elapsed_ms={now} completed={completed} in_flight={in_flight} max_in_flight={max_in_flight} unexpected_errors={unexpected_total}"
+        )];
+        for (index, probe) in probes.iter().enumerate() {
+            let start = probe.last_start_ms.load(Ordering::SeqCst);
+            let in_op = probe.in_op.load(Ordering::SeqCst);
+            let op = *probe
+                .op
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            lines.push(format!(
+                "  worker={index} alias={} in_op={in_op} op={op} op_elapsed_ms={}",
+                probe.alias,
+                now.saturating_sub(start)
+            ));
+        }
+        let errors = shared
+            .unexpected_errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !errors.is_empty() {
+            lines.push(format!(
+                "  recorded_unexpected_errors ({} shown of {unexpected_total}):",
+                errors.len()
+            ));
+            for entry in errors.iter() {
+                lines.push(format!("    {entry}"));
+            }
+        }
+        lines.join("\n")
     }
 
     fn record_tenure(shared: &HammerShared, goal_id: &str, generation: u64) {
@@ -1380,7 +2015,7 @@ fn same_process_multi_instance_open_close_and_lease_claim_hammer() {
     let base = timestamp(1_700_000_000);
     queued_goal(&store, "shared-lease-goal", base);
 
-    let aliased_paths = aliased_goal_db_paths(directory.path(), threads);
+    let aliased_paths = aliased_goal_db_paths_labeled(directory.path(), threads);
     let shared = Arc::new(HammerShared {
         stop: AtomicBool::new(false),
         stalled: AtomicBool::new(false),
@@ -1391,12 +2026,15 @@ fn same_process_multi_instance_open_close_and_lease_claim_hammer() {
         lease_tick: AtomicU64::new(1),
         origin: Instant::now(),
         stall_ms,
+        unexpected_error_count: AtomicU64::new(0),
         unexpected_errors: Mutex::new(Vec::new()),
         winning_tenures: Mutex::new(HashSet::new()),
     });
-    let probes: Vec<Arc<WorkerProbe>> = (0..threads)
-        .map(|_| {
+    let probes: Vec<Arc<WorkerProbe>> = aliased_paths
+        .iter()
+        .map(|(alias, _)| {
             Arc::new(WorkerProbe {
+                alias,
                 last_start_ms: AtomicU64::new(0),
                 in_op: AtomicBool::new(false),
                 op: Mutex::new("idle"),
@@ -1406,99 +2044,201 @@ fn same_process_multi_instance_open_close_and_lease_claim_hammer() {
 
     let mut joins = Vec::with_capacity(threads);
     for (worker, probe) in probes.iter().enumerate() {
-        let store = store.clone();
-        let path = aliased_paths[worker].clone();
+        let (alias, path) = aliased_paths[worker].clone();
         let shared = Arc::clone(&shared);
         let probe = Arc::clone(probe);
         joins.push(std::thread::spawn(move || {
             let holder = format!("hammer-worker-{worker}");
+            let mut local_store = match SqliteGoalStore::open(&path) {
+                Ok(opened) => Some(opened),
+                Err(error) => {
+                    record_error(
+                        &shared,
+                        worker,
+                        "SqliteGoalStore::open(init)",
+                        alias,
+                        &error,
+                    );
+                    None
+                }
+            };
+            let mut iteration = 0_u64;
             while !shared.stop.load(Ordering::SeqCst) && !shared.stalled.load(Ordering::SeqCst) {
+                iteration = iteration.wrapping_add(1);
                 match worker % 4 {
                     0 => run_hammer_op(&shared, &probe, "reopen_rw_and_read", || {
                         match SqliteGoalStore::open(&path) {
                             Ok(reopened) => {
                                 if let Err(error) = reopened.get(OWNER, "shared-lease-goal") {
-                                    record_error(&shared, "reopen.get", &error);
+                                    record_error(&shared, worker, "reopen.get", alias, &error);
                                 }
-                                if let Err(error) = reopened.next_queued(OWNER) {
-                                    record_error(&shared, "reopen.next_queued", &error);
+                                if let Err(error) = reopened.next_queued(HAMMER_QUEUE_OWNER) {
+                                    record_error(
+                                        &shared,
+                                        worker,
+                                        "reopen.next_queued",
+                                        alias,
+                                        &error,
+                                    );
                                 }
                             }
-                            Err(error) => record_error(&shared, "SqliteGoalStore::open", &error),
+                            Err(error) => record_error(
+                                &shared,
+                                worker,
+                                "SqliteGoalStore::open",
+                                alias,
+                                &error,
+                            ),
                         }
                     }),
                     1 => run_hammer_op(&shared, &probe, "reopen_ro_and_inspect", || {
                         match SqliteGoalStore::open_readonly(&path) {
                             Ok(readonly) => {
                                 if let Err(error) = readonly.get(OWNER, "shared-lease-goal") {
-                                    record_error(&shared, "readonly.get", &error);
+                                    record_error(&shared, worker, "readonly.get", alias, &error);
                                 }
                                 if let Err(error) = readonly.events(OWNER, "shared-lease-goal") {
-                                    record_error(&shared, "readonly.events", &error);
+                                    record_error(&shared, worker, "readonly.events", alias, &error);
                                 }
                             }
                             Err(error) => {
-                                record_error(&shared, "SqliteGoalStore::open_readonly", &error);
+                                record_error(
+                                    &shared,
+                                    worker,
+                                    "SqliteGoalStore::open_readonly",
+                                    alias,
+                                    &error,
+                                );
                             }
                         }
                     }),
                     2 => run_hammer_op(&shared, &probe, "create_claim_next_complete", || {
+                        if iteration.is_multiple_of(4) || local_store.is_none() {
+                            match SqliteGoalStore::open(&path) {
+                                Ok(reopened) => local_store = Some(reopened),
+                                Err(error) => {
+                                    record_error(
+                                        &shared,
+                                        worker,
+                                        "writer.reopen_rw",
+                                        alias,
+                                        &error,
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        let Some(writer_store) = local_store.as_ref() else {
+                            return;
+                        };
                         let seq = shared.seq.fetch_add(1, Ordering::SeqCst);
                         let id = format!("queue-item-{seq}");
                         let at =
                             base + TimeDelta::seconds(i64::try_from(seq % 10_000).unwrap_or(0));
                         let mut goal = NewGoal::new(format!("Queue {id}"), at);
                         goal.id = Some(id);
-                        if let Err(error) = store.create(OWNER, goal) {
-                            record_error(&shared, "store.create", &error);
+                        if let Err(error) = writer_store.create(HAMMER_QUEUE_OWNER, goal) {
+                            record_error(&shared, worker, "writer.create", alias, &error);
                             return;
                         }
-                        match store.claim_next(OWNER, &holder, TTL, at + TimeDelta::seconds(1)) {
+                        match writer_store.claim_next(
+                            HAMMER_QUEUE_OWNER,
+                            &holder,
+                            TTL,
+                            at + TimeDelta::seconds(1),
+                        ) {
                             Ok(Some(claimed)) => {
                                 record_tenure(&shared, &claimed.id, claimed.claim_generation);
-                                if let Err(error) = store.done(
-                                    OWNER,
+                                if let Err(error) = writer_store.done(
+                                    HAMMER_QUEUE_OWNER,
                                     &claimed.id,
                                     Some(&holder),
                                     Some("settled"),
                                     None,
                                     at + TimeDelta::seconds(2),
-                                ) && !is_expected_lease_contention(&error)
-                                {
-                                    record_error(&shared, "store.done", &error);
+                                ) {
+                                    record_error(&shared, worker, "writer.done", alias, &error);
                                 }
                             }
                             Ok(None) => {}
-                            Err(error) => record_error(&shared, "store.claim_next", &error),
+                            Err(error) => {
+                                record_error(&shared, worker, "writer.claim_next", alias, &error);
+                            }
                         }
                     }),
                     _ => run_hammer_op(&shared, &probe, "contend_shared_lease", || {
+                        if iteration.is_multiple_of(4) || local_store.is_none() {
+                            match SqliteGoalStore::open(&path) {
+                                Ok(reopened) => local_store = Some(reopened),
+                                Err(error) => {
+                                    record_error(
+                                        &shared,
+                                        worker,
+                                        "contender.reopen_rw",
+                                        alias,
+                                        &error,
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        let Some(contender_store) = local_store.as_ref() else {
+                            return;
+                        };
                         let tick = shared.lease_tick.fetch_add(1, Ordering::SeqCst);
                         let offset = i64::try_from(tick).unwrap_or(1) * 35;
                         let now = base + TimeDelta::seconds(offset);
-                        match store.claim(OWNER, "shared-lease-goal", &holder, TTL, now) {
+                        match contender_store.claim(OWNER, "shared-lease-goal", &holder, TTL, now) {
                             Ok(claimed) => {
                                 record_tenure(&shared, &claimed.id, claimed.claim_generation);
                             }
-                            Err(error) if is_expected_lease_contention(&error) => {}
-                            Err(error) => record_error(&shared, "store.claim", &error),
+                            Err(error) if is_expected_claim_error(&error) => {}
+                            Err(error) => {
+                                record_error(&shared, worker, "contender.claim", alias, &error);
+                            }
                         }
-                        match store.reclaim(OWNER, "shared-lease-goal", &holder, TTL, now) {
+                        match contender_store.reclaim(OWNER, "shared-lease-goal", &holder, TTL, now)
+                        {
                             Ok(reclaimed) => {
                                 record_tenure(&shared, &reclaimed.id, reclaimed.claim_generation);
-                                if let Err(error) = store.renew_lease(
+                                if let Err(error) = contender_store.renew_lease(
                                     OWNER,
                                     "shared-lease-goal",
                                     &holder,
                                     TTL,
                                     now + TimeDelta::seconds(5),
-                                ) && !is_expected_lease_contention(&error)
+                                ) && !is_expected_renew_error(&error, false)
                                 {
-                                    record_error(&shared, "store.renew_lease", &error);
+                                    record_error(
+                                        &shared,
+                                        worker,
+                                        "contender.renew_lease",
+                                        alias,
+                                        &error,
+                                    );
+                                }
+                                if let Err(error) = contender_store.progress(
+                                    OWNER,
+                                    "shared-lease-goal",
+                                    Some(&holder),
+                                    "hammer",
+                                    "aliased holder progress",
+                                    now + TimeDelta::seconds(6),
+                                ) && !matches!(error, GoalStoreError::LeaseHeld { .. })
+                                {
+                                    record_error(
+                                        &shared,
+                                        worker,
+                                        "contender.progress",
+                                        alias,
+                                        &error,
+                                    );
                                 }
                             }
-                            Err(error) if is_expected_lease_contention(&error) => {}
-                            Err(error) => record_error(&shared, "store.reclaim", &error),
+                            Err(error) if is_expected_reclaim_error(&error) => {}
+                            Err(error) => {
+                                record_error(&shared, worker, "contender.reclaim", alias, &error);
+                            }
                         }
                     }),
                 }
@@ -1518,8 +2258,10 @@ fn same_process_multi_instance_open_close_and_lease_claim_hammer() {
                     .op
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let diagnostics = format_hammer_diagnostics(&shared, &probes);
                 panic!(
-                    "worker {index} stalled in `{op}` for {}ms (budget {}ms)",
+                    "worker {index} (alias={}) stalled in `{op}` for {}ms (budget {}ms)\n{diagnostics}",
+                    probe.alias,
                     now.saturating_sub(start),
                     shared.stall_ms
                 );
@@ -1536,18 +2278,20 @@ fn same_process_multi_instance_open_close_and_lease_claim_hammer() {
         }
         let _ = tx.send(());
     });
-    assert!(
-        rx.recv_timeout(Duration::from_millis(stall_ms)).is_ok(),
-        "same-process goal-store workers stalled past shutdown budget"
-    );
+    if rx.recv_timeout(Duration::from_millis(stall_ms)).is_err() {
+        let diagnostics = format_hammer_diagnostics(&shared, &probes);
+        panic!("same-process goal-store workers stalled past shutdown budget\n{diagnostics}");
+    }
 
+    let unexpected_count = shared.unexpected_error_count.load(Ordering::SeqCst);
     let unexpected = shared
         .unexpected_errors
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     assert!(
-        unexpected.is_empty(),
-        "hammer observed unexpected store/SQLite errors: {unexpected:?}"
+        unexpected_count == 0 && unexpected.is_empty(),
+        "hammer observed {unexpected_count} unexpected store/SQLite error(s):\n{}",
+        format_hammer_diagnostics(&shared, &probes)
     );
     let completed = shared.completed.load(Ordering::SeqCst);
     let max_in_flight = shared.max_in_flight.load(Ordering::SeqCst);
