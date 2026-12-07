@@ -1280,7 +1280,17 @@ fn database_parent(path: &Path) -> &Path {
 /// may not exist yet. Ensuring and canonicalizing the parent collapses `.`,
 /// `..`, and relative vs absolute spellings while still rejecting symlink or
 /// junction ancestors before any directory creation or path normalization.
+///
+/// On Windows the file name is taken from the absolute path so Win32
+/// normalization (for example a trailing `.`) matches what SQLite opens. On
+/// Windows and macOS the key is then case-folded: their default file systems
+/// are case-insensitive, and `Task.db` and `task.db` must not get two
+/// mutexes for one physical file. A case-sensitive volume on those platforms
+/// only over-serializes distinct files, which is safe. Linux keeps the exact
+/// spelling.
 fn connection_lock_key(path: &Path) -> Result<PathBuf> {
+    #[cfg(windows)]
+    let path = &std::path::absolute(path)?;
     let Some(file_name) = path.file_name() else {
         return Err(TaskStoreError::InvalidInput(
             "task database path must include a file name".into(),
@@ -1292,7 +1302,26 @@ fn connection_lock_key(path: &Path) -> Result<PathBuf> {
     let canonical_parent = std::fs::canonicalize(std::path::absolute(parent)?)?;
     #[cfg(not(windows))]
     let canonical_parent = std::fs::canonicalize(parent)?;
-    Ok(canonical_parent.join(file_name))
+    Ok(fold_lock_key_case(canonical_parent.join(file_name)))
+}
+
+/// Fold case for platforms whose default file systems are case-insensitive.
+///
+/// Folding through uppercase and then lowercase merges the special cases
+/// either direction alone misses (for example `ſ`/`s` and `K`/`k`); merging
+/// too much only serializes more, while merging too little would let two
+/// same-process connections overlap on one file.
+#[cfg(any(windows, target_os = "macos"))]
+fn fold_lock_key_case(key: PathBuf) -> PathBuf {
+    match key.into_os_string().into_string() {
+        Ok(text) => PathBuf::from(text.to_uppercase().to_lowercase()),
+        Err(raw) => PathBuf::from(raw),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn fold_lock_key_case(key: PathBuf) -> PathBuf {
+    key
 }
 
 #[cfg(unix)]
@@ -3415,6 +3444,64 @@ mod tests {
         assert!(stale.upgrade().is_none());
         let again = process_connection_lock(&direct).expect("reallocate lock after drop");
         assert!(!stale.ptr_eq(&Arc::downgrade(&again)));
+    }
+
+    #[test]
+    fn case_aliases_share_the_process_connection_lock_before_the_file_exists() {
+        let directory = crate::test_support::private_tempdir();
+        let mixed = directory.path().join("Task.sqlite3");
+        let lower = directory.path().join("task.sqlite3");
+        let upper = directory.path().join("TASK.SQLITE3");
+
+        let mixed_lock = process_connection_lock(&mixed).expect("lookup mixed-case lock");
+        let lower_lock = process_connection_lock(&lower).expect("lookup lower-case lock");
+        assert!(
+            !mixed.exists() && !lower.exists(),
+            "lock lookup must not create the database file"
+        );
+
+        if cfg!(any(windows, target_os = "macos")) {
+            assert!(Arc::ptr_eq(&mixed_lock, &lower_lock));
+            // Creating the file through one spelling must keep the other
+            // spellings on the same mutex as the handles taken before it.
+            let store = SqliteTaskStore::open(&upper).expect("open upper-case task store");
+            assert!(Arc::ptr_eq(&store.op_lock, &mixed_lock));
+            assert!(Arc::ptr_eq(
+                &process_connection_lock(&lower).expect("lookup lower-case lock after create"),
+                &mixed_lock
+            ));
+        } else {
+            assert!(!Arc::ptr_eq(&mixed_lock, &lower_lock));
+        }
+    }
+
+    #[test]
+    fn parent_case_aliases_share_the_process_connection_lock() {
+        let directory = crate::test_support::private_tempdir();
+        std::fs::create_dir(directory.path().join("Nested")).expect("create nested directory");
+        let original = directory.path().join("Nested").join("x.sqlite3");
+        let folded = directory.path().join("nested").join("x.sqlite3");
+        if !cfg!(any(windows, target_os = "macos")) {
+            // A case-sensitive parent spelling names a different directory;
+            // creating it is out of scope for this case-folding check.
+            return;
+        }
+        assert!(Arc::ptr_eq(
+            &process_connection_lock(&original).expect("lookup original-case lock"),
+            &process_connection_lock(&folded).expect("lookup folded parent lock")
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_trailing_dot_alias_shares_the_process_connection_lock() {
+        let directory = crate::test_support::private_tempdir();
+        let plain = directory.path().join("x.sqlite3");
+        let dotted = directory.path().join("x.sqlite3.");
+        assert!(Arc::ptr_eq(
+            &process_connection_lock(&plain).expect("lookup plain lock"),
+            &process_connection_lock(&dotted).expect("lookup trailing-dot lock")
+        ));
     }
 }
 

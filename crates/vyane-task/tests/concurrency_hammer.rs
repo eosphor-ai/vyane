@@ -47,6 +47,7 @@ struct Shared {
     max_in_flight: AtomicUsize,
     completed: AtomicU64,
     errors: AtomicU64,
+    first_error: Mutex<Option<String>>,
     seq: AtomicU64,
     origin: Instant,
     stall_ms: u64,
@@ -96,6 +97,29 @@ fn push_log(shared: &Shared, line: String) {
         log.pop_front();
     }
     log.push_back(line);
+}
+
+/// Count an error the hammer did not expect and keep the first one for the
+/// failure message, so a real database or I/O fault never passes silently.
+fn record_error(shared: &Shared, op: &str, error: &TaskStoreError) {
+    shared.errors.fetch_add(1, Ordering::SeqCst);
+    let line = format!("{op}: {} ({error})", error.as_str());
+    push_log(shared, format!("error {line}"));
+    shared.first_error.lock().unwrap().get_or_insert(line);
+}
+
+fn assert_no_unexpected_errors(shared: &Shared, hammer: &str) {
+    assert_eq!(
+        shared.errors.load(Ordering::SeqCst),
+        0,
+        "{hammer} encountered unexpected store errors; first: {}",
+        shared
+            .first_error
+            .lock()
+            .unwrap()
+            .as_deref()
+            .unwrap_or("<none>")
+    );
 }
 
 fn dump_linux_tasks() -> String {
@@ -184,15 +208,16 @@ fn worker_loop(store: SqliteTaskStore, shared: Arc<Shared>, probe: Arc<Probe>, w
             0 => run_op(&shared, &probe, worker, "get", || {
                 let id = shared.latest_id.lock().unwrap().clone();
                 if let Some(id) = id
-                    && store.get(OWNER, &id).is_err()
+                    && let Err(error) = store.get(OWNER, &id)
                 {
-                    shared.errors.fetch_add(1, Ordering::SeqCst);
+                    record_error(&shared, "get", &error);
                 }
             }),
             1 => run_op(&shared, &probe, worker, "create_attach_settle", || {
                 let seq = shared.seq.fetch_add(1, Ordering::SeqCst);
                 let id = format!("task-{seq}");
-                match store.create(OWNER, new_task(&id, i64::try_from(seq).unwrap_or(0))) {
+                let created_at = i64::try_from(seq).unwrap_or(0);
+                match store.create(OWNER, new_task(&id, created_at)) {
                     Ok(created) => {
                         *shared.latest_id.lock().unwrap() = Some(created.id.clone());
                         match store.attach_controller(
@@ -205,52 +230,48 @@ fn worker_loop(store: SqliteTaskStore, shared: Arc<Shared>, probe: Arc<Probe>, w
                             },
                             Some(Lease {
                                 owner: format!("server-{worker}"),
-                                expires_at: timestamp(30),
+                                expires_at: timestamp(created_at + 30),
                             }),
-                            timestamp(1),
+                            timestamp(created_at + 1),
                         ) {
                             Ok(running) => {
-                                if store
-                                    .settle(
-                                        OWNER,
-                                        &running.id,
-                                        running.revision,
-                                        running.executor_epoch,
-                                        TaskSettlement::Succeeded {
-                                            ledger_run_id: Some(format!("run-{seq}")),
-                                            persistence: None,
-                                        },
-                                        timestamp(2),
-                                    )
-                                    .is_err()
-                                {
-                                    shared.errors.fetch_add(1, Ordering::SeqCst);
+                                if let Err(error) = store.settle(
+                                    OWNER,
+                                    &running.id,
+                                    running.revision,
+                                    running.executor_epoch,
+                                    TaskSettlement::Succeeded {
+                                        ledger_run_id: Some(format!("run-{seq}")),
+                                        persistence: None,
+                                    },
+                                    timestamp(created_at + 2),
+                                ) {
+                                    record_error(&shared, "settle", &error);
                                 }
                             }
-                            Err(_) => {
-                                shared.errors.fetch_add(1, Ordering::SeqCst);
-                            }
+                            Err(error) => record_error(&shared, "attach_controller", &error),
                         }
                     }
-                    Err(_) => {
-                        shared.errors.fetch_add(1, Ordering::SeqCst);
-                    }
+                    Err(error) => record_error(&shared, "create", &error),
                 }
             }),
             _ => {
                 if worker.is_multiple_of(2) {
                     run_op(&shared, &probe, worker, "get", || {
                         let id = shared.latest_id.lock().unwrap().clone();
-                        if let Some(id) = id {
-                            let _ = store.get(OWNER, &id);
+                        if let Some(id) = id
+                            && let Err(error) = store.get(OWNER, &id)
+                        {
+                            record_error(&shared, "get", &error);
                         }
                     });
                 } else {
                     run_op(&shared, &probe, worker, "create", || {
                         let seq = shared.seq.fetch_add(1, Ordering::SeqCst);
                         let id = format!("extra-{seq}");
-                        if let Ok(created) = store.create(OWNER, new_task(&id, 0)) {
-                            *shared.latest_id.lock().unwrap() = Some(created.id);
+                        match store.create(OWNER, new_task(&id, 0)) {
+                            Ok(created) => *shared.latest_id.lock().unwrap() = Some(created.id),
+                            Err(error) => record_error(&shared, "create", &error),
                         }
                     });
                 }
@@ -292,6 +313,7 @@ fn hammer(threads: usize, duration: Duration, stall: Duration) {
         max_in_flight: AtomicUsize::new(0),
         completed: AtomicU64::new(0),
         errors: AtomicU64::new(0),
+        first_error: Mutex::new(None),
         seq: AtomicU64::new(0),
         origin: Instant::now(),
         stall_ms: u64::try_from(stall.as_millis()).unwrap_or(u64::MAX),
@@ -359,6 +381,9 @@ fn hammer(threads: usize, duration: Duration, stall: Duration) {
         max_in_flight >= 2,
         "hammer never overlapped two store operations (max_in_flight={max_in_flight})"
     );
+    // Every task id is unique and owned by one worker, so no task operation
+    // has a legitimate revision race here.
+    assert_no_unexpected_errors(&shared, "task hammer");
 }
 
 #[test]
@@ -373,13 +398,27 @@ fn same_process_connections_do_not_stall_under_get_vs_settle_overlap() {
     );
 }
 
-fn is_expected_dispatch_contention(error: &TaskStoreError) -> bool {
+/// A live lease held by another worker is the only way a valid claim loses.
+fn is_expected_claim_contention(error: &TaskStoreError) -> bool {
+    matches!(error, TaskStoreError::LeaseOwnerMismatch { .. })
+}
+
+/// Between claim and heartbeat another worker may expire or reclaim the
+/// lease (owner mismatch), fence its epoch (conflict), or time may pass it.
+fn is_expected_heartbeat_contention(error: &TaskStoreError) -> bool {
     matches!(
         error,
         TaskStoreError::LeaseOwnerMismatch { .. }
-            | TaskStoreError::LeaseAlreadyExpired { .. }
             | TaskStoreError::Conflict { .. }
-            | TaskStoreError::InvalidInput(_)
+            | TaskStoreError::LeaseAlreadyExpired { .. }
+    )
+}
+
+/// Release accepts an expired lease, so only holder and epoch races remain.
+fn is_expected_release_contention(error: &TaskStoreError) -> bool {
+    matches!(
+        error,
+        TaskStoreError::LeaseOwnerMismatch { .. } | TaskStoreError::Conflict { .. }
     )
 }
 
@@ -396,13 +435,11 @@ fn dispatch_worker_loop(
             0 => run_op(&shared, &probe, worker, "reopen_and_get_lease", || {
                 match SqliteDispatchStore::open(&aliased_path) {
                     Ok(reopened) => {
-                        if reopened.get_lease(OWNER, "shared-lease").is_err() {
-                            shared.errors.fetch_add(1, Ordering::SeqCst);
+                        if let Err(error) = reopened.get_lease(OWNER, "shared-lease") {
+                            record_error(&shared, "get_lease", &error);
                         }
                     }
-                    Err(_) => {
-                        shared.errors.fetch_add(1, Ordering::SeqCst);
-                    }
+                    Err(error) => record_error(&shared, "open", &error),
                 }
             }),
             1 => run_op(&shared, &probe, worker, "claim_heartbeat_release", || {
@@ -418,9 +455,9 @@ fn dispatch_worker_loop(
                             lease.lease_epoch,
                             ttl,
                             timestamp(base + 5),
-                        ) && !is_expected_dispatch_contention(&error)
+                        ) && !is_expected_heartbeat_contention(&error)
                         {
-                            shared.errors.fetch_add(1, Ordering::SeqCst);
+                            record_error(&shared, "heartbeat", &error);
                         }
                         if let Err(error) = store.release(
                             OWNER,
@@ -428,24 +465,22 @@ fn dispatch_worker_loop(
                             &holder,
                             lease.lease_epoch,
                             timestamp(base + 10),
-                        ) && !is_expected_dispatch_contention(&error)
+                        ) && !is_expected_release_contention(&error)
                         {
-                            shared.errors.fetch_add(1, Ordering::SeqCst);
+                            record_error(&shared, "release", &error);
                         }
                     }
-                    Err(error) if is_expected_dispatch_contention(&error) => {}
-                    Err(_) => {
-                        shared.errors.fetch_add(1, Ordering::SeqCst);
-                    }
+                    Err(error) if is_expected_claim_contention(&error) => {}
+                    Err(error) => record_error(&shared, "claim", &error),
                 }
             }),
             _ if worker.is_multiple_of(2) => {
                 run_op(&shared, &probe, worker, "read_lease_and_due", || {
-                    if store.get_lease(OWNER, "shared-lease").is_err() {
-                        shared.errors.fetch_add(1, Ordering::SeqCst);
+                    if let Err(error) = store.get_lease(OWNER, "shared-lease") {
+                        record_error(&shared, "get_lease", &error);
                     }
-                    if store.due_schedules(OWNER, timestamp(60), 10).is_err() {
-                        shared.errors.fetch_add(1, Ordering::SeqCst);
+                    if let Err(error) = store.due_schedules(OWNER, timestamp(60), 10) {
+                        record_error(&shared, "due_schedules", &error);
                     }
                 });
             }
@@ -455,15 +490,12 @@ fn dispatch_worker_loop(
                 let holder = format!("worker-{worker}");
                 if let Err(error) =
                     store.claim(OWNER, "shared-lease", &holder, ttl, timestamp(base + 31))
-                    && !is_expected_dispatch_contention(&error)
+                    && !is_expected_claim_contention(&error)
                 {
-                    shared.errors.fetch_add(1, Ordering::SeqCst);
+                    record_error(&shared, "claim", &error);
                 }
-                if store
-                    .expire_stale_leases(OWNER, timestamp(base + 35))
-                    .is_err()
-                {
-                    shared.errors.fetch_add(1, Ordering::SeqCst);
+                if let Err(error) = store.expire_stale_leases(OWNER, timestamp(base + 35)) {
+                    record_error(&shared, "expire_stale_leases", &error);
                 }
             }),
         }
@@ -490,6 +522,7 @@ fn hammer_dispatch(threads: usize, duration: Duration, stall: Duration) {
         max_in_flight: AtomicUsize::new(0),
         completed: AtomicU64::new(0),
         errors: AtomicU64::new(0),
+        first_error: Mutex::new(None),
         seq: AtomicU64::new(0),
         origin: Instant::now(),
         stall_ms: u64::try_from(stall.as_millis()).unwrap_or(u64::MAX),
@@ -541,11 +574,9 @@ fn hammer_dispatch(threads: usize, duration: Duration, stall: Duration) {
         !shared.stalled.load(Ordering::SeqCst),
         "same-process dispatch-store connections stalled past the 5s busy timeout"
     );
-    assert_eq!(
-        shared.errors.load(Ordering::SeqCst),
-        0,
-        "dispatch hammer encountered unexpected store or SQLite busy errors"
-    );
+    // SQLite busy/locked errors are deliberately not accepted: the per-file
+    // process mutex must keep same-process connections from colliding.
+    assert_no_unexpected_errors(&shared, "dispatch hammer");
     let completed = shared.completed.load(Ordering::SeqCst);
     let max_in_flight = shared.max_in_flight.load(Ordering::SeqCst);
     assert!(completed > 0, "dispatch hammer completed no operations");
