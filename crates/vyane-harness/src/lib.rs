@@ -113,7 +113,10 @@
 //! drives it over stdio JSON-RPC 2.0 (`initialize`, `thread/start` or
 //! `thread/resume`, `turn/start`, `turn/interrupt`). The child is spawned
 //! through the same scrubbed-environment, process-group, and Windows Job
-//! Object path as the one-shot adapters. Approval requests are declined unless
+//! Object path as the one-shot adapters. [`CodexAppServerHarness::with_sandbox_wrap`]
+//! optionally confines that child: a disabled configuration spawns the original
+//! program, and an enabled configuration is prepared before any process is
+//! created. Approval requests are declined unless
 //! the caller installs a handler. Cancellation and timeout interrupt the turn
 //! and kill the child tree if the interrupt is not honoured in time. A
 //! malformed frame or an early exit fails closed and kills the tree. Callers
@@ -130,20 +133,22 @@
 //! still refuses a read-only sandbox before spawn, and Claude Code and Codex
 //! are unchanged.
 //!
-//! [`sandbox`] holds opt-in OS sandbox policies that no adapter calls yet: a
-//! macOS Seatbelt profile and `sandbox-exec` argv builder
-//! ([`sandbox::seatbelt`]), a Linux Landlock ruleset description and
-//! validator that makes no system call ([`sandbox::landlock`]), and
-//! [`sandbox::detect_sandbox_capabilities`], which reports the backends this
-//! host really offers. Windows reports Job Object process containment, not a
-//! filesystem or network sandbox. [`sandbox::prepare_sandboxed_command`] is the
-//! opt-in wrapping point: disabled by default, `sandbox-exec` on macOS, and a
-//! typed fail-closed error everywhere it cannot enforce the policy.
-//! [`CommandSpec`] and [`ResidentChild::spawn_with_sandbox`] carry that choice
-//! into subprocess spawn. No sandbox, or a disabled configuration, spawns the
+//! [`sandbox`] holds opt-in OS sandbox policies: a macOS Seatbelt profile and
+//! `sandbox-exec` argv builder ([`sandbox::seatbelt`]), a Linux Landlock
+//! ruleset description and validator that makes no system call
+//! ([`sandbox::landlock`]), and [`sandbox::detect_sandbox_capabilities`], which
+//! reports the backends this host really offers. Windows reports Job Object
+//! process containment, not a filesystem or network sandbox.
+//! [`sandbox::prepare_sandboxed_command`] is the opt-in wrapping point:
+//! disabled by default, `sandbox-exec` on macOS, and a typed fail-closed error
+//! everywhere it cannot enforce the policy. [`CommandSpec`],
+//! [`ResidentChild::spawn_with_sandbox`], and
+//! [`CodexAppServerHarness::with_sandbox_wrap`] carry that choice into
+//! subprocess spawn. No sandbox, or a disabled configuration, spawns the
 //! original program. An enabled configuration is prepared before any child is
 //! created, and preparation failure returns without starting one.
-//! `ResidentChild::spawn` does not take a sandbox configuration.
+//! `ResidentChild::spawn` does not take a sandbox configuration. The other
+//! adapters do not apply a sandbox wrap.
 //!
 //! When the endpoint is `None`, Claude Code and the Codex CLI authenticate
 //! natively and inject nothing for auth — the scrubbed baseline is all the

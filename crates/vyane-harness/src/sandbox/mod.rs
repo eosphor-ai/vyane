@@ -1,7 +1,9 @@
 //! Operating-system sandbox policies and backend detection.
 //!
-//! This module is opt-in. No adapter calls it, and building a policy never
-//! starts a process. It holds four pieces:
+//! This module is opt-in. Building a policy never starts a process.
+//! [`crate::CodexAppServerHarness::with_sandbox_wrap`] applies a
+//! [`SandboxWrapConfig`] to that adapter's resident child. Other adapters do
+//! not. It holds four pieces:
 //!
 //! - [`seatbelt`]: a macOS Seatbelt (SBPL) profile generator and a
 //!   `sandbox-exec` argv builder with a read-only and a restricted-writable
@@ -15,9 +17,10 @@
 //!   wraps a subprocess with a policy. Disabled by default; when enabled it
 //!   wraps with `sandbox-exec` on macOS and otherwise fails closed with
 //!   [`SandboxError::UnsupportedBackend`] instead of running unconfined.
-//!   [`crate::CommandSpec`] and [`crate::ResidentChild::spawn_with_sandbox`]
-//!   apply that transform at spawn and do not start a child when preparation
-//!   fails. `ResidentChild::spawn` does not take a sandbox configuration.
+//!   [`crate::CommandSpec`], [`crate::ResidentChild::spawn_with_sandbox`], and
+//!   [`crate::CodexAppServerHarness::with_sandbox_wrap`] apply that transform
+//!   at spawn and do not start a child when preparation fails.
+//!   `ResidentChild::spawn` does not take a sandbox configuration.
 //!
 //! Every path that reaches a policy goes through the same checks: it must be
 //! non-empty valid UTF-8, absolute, free of control characters (NUL, newline,
@@ -75,6 +78,21 @@ pub enum WorkspaceMode {
     ReadOnly,
     /// The workspace and the explicitly named extra roots are writable.
     WritableWorkspace,
+}
+
+pub(crate) fn fingerprint_mode(mode: WorkspaceMode) -> &'static [u8] {
+    match mode {
+        WorkspaceMode::ReadOnly => b"read-only",
+        WorkspaceMode::WritableWorkspace => b"writable",
+    }
+}
+
+pub(crate) fn fingerprint_network(network: NetworkAccess) -> &'static [u8] {
+    match network {
+        NetworkAccess::Denied => b"denied",
+        NetworkAccess::Loopback => b"loopback",
+        NetworkAccess::Allowed => b"allowed",
+    }
 }
 
 /// Credential locations under the home directory that policies refuse to read.

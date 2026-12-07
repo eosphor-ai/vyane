@@ -237,6 +237,27 @@ impl LandlockPolicy {
         self
     }
 
+    /// Fold every input into `field`. The bytes are a fingerprint, not a log.
+    pub(crate) fn write_fingerprint(&self, field: &mut impl FnMut(&[u8])) {
+        field(&self.abi.to_le_bytes());
+        field(self.workspace.as_bytes());
+        field(super::fingerprint_mode(self.mode));
+        field(super::fingerprint_network(self.network));
+        match &self.home {
+            None => field(b"none"),
+            Some(home) => {
+                field(b"some");
+                field(home.as_bytes());
+            }
+        }
+        for values in [&self.read_roots, &self.writable_roots, &self.protected] {
+            field(&(values.len() as u64).to_le_bytes());
+            for value in values {
+                field(value.as_bytes());
+            }
+        }
+    }
+
     /// Validate the policy lexically and compute the ruleset.
     pub fn build(&self) -> Result<LandlockRuleset, SandboxPolicyError> {
         if self.abi == 0 {

@@ -25,13 +25,24 @@
 //! * [`CodexAppServerHarness::shutdown`] closes stdin, waits a bounded grace,
 //!   then kills the tree. Dropping the adapter kills the tree synchronously.
 //! * If a later run would launch the child differently (binary, argv, working
-//!   directory, or environment), the old child is shut down first.
+//!   directory, environment, or sandbox wrap), the old child is shut down
+//!   first.
 //!
 //! Approvals: threads start with approval policy `on-request`. A command or
 //! file-change approval request is answered by the caller's handler set with
 //! [`CodexAppServerHarness::with_approval_handler`]. With no handler, every
 //! request is declined. A request for a thread other than the active one is
 //! always declined.
+//!
+//! Sandbox: leaving it unset launches through [`crate::ResidentChild::spawn`].
+//! [`CodexAppServerHarness::with_sandbox_wrap`] launches through
+//! [`crate::ResidentChild::spawn_with_sandbox`].
+//! [`crate::sandbox::SandboxWrapConfig::disabled`] spawns the original program.
+//! An enabled configuration is prepared before any child process exists.
+//! Unsupported hosts and invalid policies fail closed. The error names the
+//! failure and does not include argument text or environment values. The
+//! sandbox configuration is part of the launch fingerprint, so two policies
+//! never share a child.
 //!
 //! Streaming: agent message deltas become [`HarnessStreamEvent::Delta`],
 //! reasoning deltas become [`HarnessStreamEvent::ReasoningDelta`], a tool item
@@ -74,6 +85,7 @@ use vyane_protocol::codex_app_server::{
 };
 
 use crate::codex_cli::{endpoint_injections, provider_config_args, sandbox_value};
+use crate::sandbox::SandboxWrapConfig;
 use crate::spawn::{ResidentChild, materialize_env, parent_env_snapshot};
 
 /// Default binary name, resolved through `PATH` at spawn time.
@@ -108,6 +120,7 @@ pub struct CodexAppServerHarness {
     bin: String,
     args: Vec<String>,
     approval: Option<CodexApprovalHandler>,
+    sandbox: Option<SandboxWrapConfig>,
     shutdown_grace: Duration,
     interrupt_grace: Duration,
     conn: Mutex<Option<Connection>>,
@@ -120,6 +133,7 @@ impl std::fmt::Debug for CodexAppServerHarness {
             .field("bin", &self.bin)
             .field("args", &self.args)
             .field("approval_handler", &self.approval.is_some())
+            .field("sandbox", &sandbox_debug_label(self.sandbox.as_ref()))
             .field("shutdown_grace", &self.shutdown_grace)
             .field("interrupt_grace", &self.interrupt_grace)
             .finish()
@@ -150,10 +164,29 @@ impl CodexAppServerHarness {
             bin: bin.into(),
             args: args.into_iter().map(Into::into).collect(),
             approval: None,
+            sandbox: None,
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             interrupt_grace: DEFAULT_INTERRUPT_GRACE,
             conn: Mutex::new(None),
         }
+    }
+
+    /// Confine the resident child with `sandbox`.
+    ///
+    /// [`SandboxWrapConfig::disabled`] launches the original program, matching
+    /// a harness that never calls this method. The child is started with
+    /// [`ResidentChild::spawn_with_sandbox`]. An enabled policy is resolved
+    /// before any child process is created. On a host that cannot enforce it,
+    /// and when the policy or the command is invalid, launch fails and no
+    /// process is started. The error does not include argument text or
+    /// environment values.
+    ///
+    /// The configuration is part of the launch fingerprint. A run whose
+    /// sandbox differs from the live child's does not reuse that child.
+    #[must_use]
+    pub fn with_sandbox_wrap(mut self, sandbox: SandboxWrapConfig) -> Self {
+        self.sandbox = Some(sandbox);
+        self
     }
 
     /// Answer approval requests with `handler` instead of declining them.
@@ -311,13 +344,23 @@ impl CodexAppServerHarness {
         }
         let env = materialize_env(&policy, parent_env_snapshot());
         let cwd = job.workdir.clone();
-        let key = launch_key(&self.bin, &args, cwd.as_deref(), &env);
+        let sandbox = self.sandbox.clone();
+        let key = launch_key(&self.bin, &args, cwd.as_deref(), &env, sandbox.as_ref());
         Ok(LaunchSpec {
             args,
             cwd,
             env,
+            sandbox,
             key,
         })
+    }
+}
+
+fn sandbox_debug_label(sandbox: Option<&SandboxWrapConfig>) -> &'static str {
+    match sandbox {
+        None => "unset",
+        Some(config) if config.is_enabled() => "enabled",
+        Some(_) => "disabled",
     }
 }
 
@@ -350,16 +393,19 @@ struct LaunchSpec {
     args: Vec<String>,
     cwd: Option<std::path::PathBuf>,
     env: BTreeMap<String, String>,
+    sandbox: Option<SandboxWrapConfig>,
     key: [u8; 32],
 }
 
 /// Digest of everything that shapes the child process. Values are hashed,
-/// never stored or logged.
+/// never stored or logged. `None` and a disabled [`SandboxWrapConfig`] are
+/// different fingerprints even though both spawn the original program.
 fn launch_key(
     bin: &str,
     args: &[String],
     cwd: Option<&std::path::Path>,
     env: &BTreeMap<String, String>,
+    sandbox: Option<&SandboxWrapConfig>,
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
     let mut field = |bytes: &[u8]| {
@@ -380,6 +426,10 @@ fn launch_key(
     for (key, value) in env {
         field(key.as_bytes());
         field(value.as_bytes());
+    }
+    match sandbox {
+        None => field(b"absent"),
+        Some(config) => config.write_fingerprint(&mut field),
     }
     hasher.finalize().into()
 }
@@ -460,16 +510,32 @@ impl Connection {
             harness = KIND,
             argc = launch.args.len(),
             env_keys = %crate::spawn::env_key_list(&launch.env),
+            sandbox = sandbox_debug_label(launch.sandbox.as_ref()),
             "spawning resident codex app-server"
         );
-        let mut child = ResidentChild::spawn(
-            bin,
-            &launch.args,
-            launch.cwd.as_deref(),
-            &launch.env,
-            cancel,
-        )
-        .await?;
+        // An enabled policy is prepared inside `spawn_with_sandbox` before any
+        // process exists. Refusal returns here with no child and no echoed
+        // argv or env. Unset sandbox keeps the original `spawn` call.
+        let mut child = if launch.sandbox.is_none() {
+            ResidentChild::spawn(
+                bin,
+                &launch.args,
+                launch.cwd.as_deref(),
+                &launch.env,
+                cancel,
+            )
+            .await?
+        } else {
+            ResidentChild::spawn_with_sandbox(
+                bin,
+                &launch.args,
+                launch.cwd.as_deref(),
+                &launch.env,
+                cancel,
+                launch.sandbox.as_ref(),
+            )
+            .await?
+        };
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.take_stdin(), child.take_stdout(), child.take_stderr())
         else {
@@ -974,6 +1040,12 @@ fn plan_event(plan: PlanUpdate) -> HarnessStreamEvent {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::sandbox::landlock::LandlockPolicy;
+    use crate::sandbox::seatbelt::SeatbeltPolicy;
+    use crate::sandbox::{NetworkAccess, WorkspaceMode};
+    use vyane_core::env::EnvPolicy;
+    use vyane_core::target::{ModelId, Protocol, Sandbox};
+    use vyane_core::task::GenParams;
     use vyane_protocol::codex_app_server::{PlanStep, ToolKind};
 
     fn call(phase: ItemPhase, status: &str) -> ToolCall {
@@ -1112,36 +1184,256 @@ mod tests {
         ));
     }
 
+    fn key(
+        bin: &str,
+        args: &[String],
+        cwd: Option<&std::path::Path>,
+        env: &BTreeMap<String, String>,
+        sandbox: Option<&SandboxWrapConfig>,
+    ) -> [u8; 32] {
+        launch_key(bin, args, cwd, env, sandbox)
+    }
+
     #[test]
     fn launch_key_changes_with_env_args_and_cwd() {
         let mut env = BTreeMap::new();
         env.insert("A".to_string(), "1".to_string());
-        let base = launch_key("codex", &["app-server".into()], None, &env);
-        assert_eq!(
-            base,
-            launch_key("codex", &["app-server".into()], None, &env)
-        );
+        let base = key("codex", &["app-server".into()], None, &env, None);
+        assert_eq!(base, key("codex", &["app-server".into()], None, &env, None));
         let mut other_env = env.clone();
         other_env.insert("A".to_string(), "2".to_string());
         assert_ne!(
             base,
-            launch_key("codex", &["app-server".into()], None, &other_env)
+            key("codex", &["app-server".into()], None, &other_env, None)
         );
-        assert_ne!(base, launch_key("codex", &["x".into()], None, &env));
+        assert_ne!(base, key("codex", &["x".into()], None, &env, None));
         assert_ne!(
             base,
-            launch_key(
+            key(
                 "codex",
                 &["app-server".into()],
                 Some(std::path::Path::new("w")),
-                &env
+                &env,
+                None
             )
         );
         // Field framing: moving bytes between fields changes the key.
         assert_ne!(
-            launch_key("ab", &["c".into()], None, &env),
-            launch_key("a", &["bc".into()], None, &env)
+            key("ab", &["c".into()], None, &env, None),
+            key("a", &["bc".into()], None, &env, None)
         );
+    }
+
+    fn seatbelt(workspace: &str) -> SandboxWrapConfig {
+        SandboxWrapConfig::enabled(SeatbeltPolicy::new(workspace).home_dir("/h"))
+    }
+
+    #[test]
+    fn launch_key_changes_when_sandbox_config_changes() {
+        let env = BTreeMap::new();
+        let args = ["app-server".to_string()];
+        let absent = key("codex", &args, None, &env, None);
+        let disabled = SandboxWrapConfig::disabled();
+        let disabled_key = key("codex", &args, None, &env, Some(&disabled));
+        assert_eq!(
+            disabled_key,
+            key(
+                "codex",
+                &args,
+                None,
+                &env,
+                Some(&SandboxWrapConfig::disabled())
+            )
+        );
+        assert_ne!(absent, disabled_key);
+
+        let base = seatbelt("/w");
+        let base_key = key("codex", &args, None, &env, Some(&base));
+        assert_eq!(base_key, key("codex", &args, None, &env, Some(&base)));
+        assert_ne!(base_key, absent);
+        assert_ne!(base_key, disabled_key);
+        assert_ne!(
+            base_key,
+            key("codex", &args, None, &env, Some(&seatbelt("/v")))
+        );
+        // Moving bytes between path fields must not collide.
+        assert_ne!(
+            key(
+                "codex",
+                &args,
+                None,
+                &env,
+                Some(&SandboxWrapConfig::enabled(
+                    SeatbeltPolicy::new("ab").home_dir("c")
+                ))
+            ),
+            key(
+                "codex",
+                &args,
+                None,
+                &env,
+                Some(&SandboxWrapConfig::enabled(
+                    SeatbeltPolicy::new("a").home_dir("bc")
+                ))
+            )
+        );
+
+        let writable = SandboxWrapConfig::enabled(
+            SeatbeltPolicy::new("/w")
+                .home_dir("/h")
+                .mode(WorkspaceMode::WritableWorkspace),
+        );
+        let with_root = SandboxWrapConfig::enabled(
+            SeatbeltPolicy::new("/w")
+                .home_dir("/h")
+                .mode(WorkspaceMode::WritableWorkspace)
+                .writable_root("/extra"),
+        );
+        let loopback = SandboxWrapConfig::enabled(
+            SeatbeltPolicy::new("/w")
+                .home_dir("/h")
+                .network(NetworkAccess::Loopback),
+        );
+        let denied_a_b = SandboxWrapConfig::enabled(
+            SeatbeltPolicy::new("/w")
+                .home_dir("/h")
+                .deny_read("/a")
+                .deny_read("/b"),
+        );
+        let denied_b_a = SandboxWrapConfig::enabled(
+            SeatbeltPolicy::new("/w")
+                .home_dir("/h")
+                .deny_read("/b")
+                .deny_read("/a"),
+        );
+        for other in [&writable, &with_root, &loopback, &denied_a_b] {
+            assert_ne!(base_key, key("codex", &args, None, &env, Some(other)));
+        }
+        assert_ne!(
+            key("codex", &args, None, &env, Some(&writable)),
+            key("codex", &args, None, &env, Some(&with_root))
+        );
+        assert_ne!(
+            key("codex", &args, None, &env, Some(&denied_a_b)),
+            key("codex", &args, None, &env, Some(&denied_b_a))
+        );
+
+        let land = SandboxWrapConfig::enabled(LandlockPolicy::new("/w", 6).home_dir("/h"));
+        let land_key = key("codex", &args, None, &env, Some(&land));
+        assert_ne!(land_key, base_key);
+        assert_ne!(
+            land_key,
+            key(
+                "codex",
+                &args,
+                None,
+                &env,
+                Some(&SandboxWrapConfig::enabled(
+                    LandlockPolicy::new("/w", 4).home_dir("/h")
+                ))
+            )
+        );
+        assert_ne!(
+            land_key,
+            key(
+                "codex",
+                &args,
+                None,
+                &env,
+                Some(&SandboxWrapConfig::enabled(
+                    LandlockPolicy::new("ab", 6).home_dir("c")
+                ))
+            )
+        );
+        assert_ne!(
+            key(
+                "codex",
+                &args,
+                None,
+                &env,
+                Some(&SandboxWrapConfig::enabled(
+                    LandlockPolicy::new("ab", 6).home_dir("c")
+                ))
+            ),
+            key(
+                "codex",
+                &args,
+                None,
+                &env,
+                Some(&SandboxWrapConfig::enabled(
+                    LandlockPolicy::new("a", 6).home_dir("bc")
+                ))
+            )
+        );
+        let land_root = SandboxWrapConfig::enabled(
+            LandlockPolicy::new("/w", 6)
+                .home_dir("/h")
+                .read_root("/usr"),
+        );
+        let land_net = SandboxWrapConfig::enabled(
+            LandlockPolicy::new("/w", 6)
+                .home_dir("/h")
+                .network(NetworkAccess::Allowed),
+        );
+        assert_ne!(land_key, key("codex", &args, None, &env, Some(&land_root)));
+        assert_ne!(land_key, key("codex", &args, None, &env, Some(&land_net)));
+    }
+
+    fn bare_job() -> HarnessJob {
+        HarnessJob {
+            prompt: "p".into(),
+            model: ModelId::new(""),
+            protocol: Protocol::OpenaiResponses,
+            endpoint: None,
+            params: GenParams::default(),
+            workdir: None,
+            sandbox: Sandbox::ReadOnly,
+            resume: None,
+            env: EnvPolicy::scrubbed(),
+            timeout: None,
+            harness_lifecycle_reporter: None,
+        }
+    }
+
+    #[test]
+    fn launch_spec_includes_the_harness_sandbox() {
+        let job = bare_job();
+        let plain = CodexAppServerHarness::new();
+        let disabled =
+            CodexAppServerHarness::new().with_sandbox_wrap(SandboxWrapConfig::disabled());
+        let enabled = CodexAppServerHarness::new().with_sandbox_wrap(seatbelt("/w"));
+        let other = CodexAppServerHarness::new().with_sandbox_wrap(seatbelt("/v"));
+
+        let plain_spec = plain.launch_spec(&job).unwrap();
+        assert!(plain_spec.sandbox.is_none());
+        let disabled_spec = disabled.launch_spec(&job).unwrap();
+        assert!(!disabled_spec.sandbox.as_ref().unwrap().is_enabled());
+        let enabled_spec = enabled.launch_spec(&job).unwrap();
+        assert!(enabled_spec.sandbox.as_ref().unwrap().is_enabled());
+
+        assert_eq!(plain_spec.key, plain.launch_spec(&job).unwrap().key);
+        assert_ne!(plain_spec.key, disabled_spec.key);
+        assert_ne!(plain_spec.key, enabled_spec.key);
+        assert_ne!(disabled_spec.key, enabled_spec.key);
+        assert_ne!(enabled_spec.key, other.launch_spec(&job).unwrap().key);
+        assert_eq!(enabled_spec.sandbox, Some(seatbelt("/w")));
+    }
+
+    #[test]
+    fn debug_does_not_echo_sandbox_paths() {
+        let harness =
+            CodexAppServerHarness::new().with_sandbox_wrap(seatbelt("/secret-workspace-hunter2"));
+        let text = format!("{harness:?}");
+        assert!(text.contains("enabled"), "{text}");
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(!text.contains("secret-workspace"), "{text}");
+        let unset = format!("{:?}", CodexAppServerHarness::new());
+        assert!(unset.contains("unset"), "{unset}");
+        let disabled = format!(
+            "{:?}",
+            CodexAppServerHarness::new().with_sandbox_wrap(SandboxWrapConfig::disabled())
+        );
+        assert!(disabled.contains("disabled"), "{disabled}");
     }
 
     #[test]

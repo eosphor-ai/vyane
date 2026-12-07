@@ -116,6 +116,28 @@ impl SeatbeltPolicy {
         self
     }
 
+    /// Fold every input into `field`. The bytes are a fingerprint, not a log.
+    pub(crate) fn write_fingerprint(&self, field: &mut impl FnMut(&[u8])) {
+        field(self.workspace.as_os_str().as_encoded_bytes());
+        field(super::fingerprint_mode(self.mode));
+        field(super::fingerprint_network(self.network));
+        match &self.home {
+            None => field(b"none"),
+            Some(home) => {
+                field(b"some");
+                field(home.as_os_str().as_encoded_bytes());
+            }
+        }
+        field(&(self.writable_roots.len() as u64).to_le_bytes());
+        for path in &self.writable_roots {
+            field(path.as_os_str().as_encoded_bytes());
+        }
+        field(&(self.denied_reads.len() as u64).to_le_bytes());
+        for path in &self.denied_reads {
+            field(path.as_os_str().as_encoded_bytes());
+        }
+    }
+
     /// Validate the inputs and render the profile.
     ///
     /// Fails closed when the home directory is unknown, a path is malformed,
