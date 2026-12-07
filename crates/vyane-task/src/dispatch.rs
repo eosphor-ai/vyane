@@ -21,7 +21,9 @@
 //!
 //! Schedules are fixed-interval records. [`SqliteDispatchStore::due_schedules`]
 //! lists enabled schedules whose next due time has passed and that have room
-//! for another run. [`SqliteDispatchStore::mark_triggered`] atomically counts
+//! for another run. [`SqliteDispatchStore::list_schedules_readonly`] lists every
+//! schedule for one owner, including disabled and busy rows, without creating a
+//! missing database file. [`SqliteDispatchStore::mark_triggered`] atomically counts
 //! one run and moves the next due time past `now`; missed intervals are
 //! skipped rather than replayed. With `max_concurrency = 1` a schedule is
 //! non-reentrant until [`SqliteDispatchStore::finish_run`] is called.
@@ -40,8 +42,8 @@ use serde::{Deserialize, Serialize};
 use crate::model::validate_text;
 use crate::sqlite::{
     BUSY_TIMEOUT, LockedConnection, acquire_op_lock, configure_connection, enable_wal,
-    normalize_timestamp, open_database, prepare_database_path, process_connection_lock,
-    user_version, validate_database_files,
+    normalize_timestamp, open_database, open_readonly_database, prepare_database_path,
+    process_connection_lock, regular_database_file_exists, user_version, validate_database_files,
 };
 use crate::{Result, TaskStoreError};
 
@@ -96,6 +98,11 @@ const SCHEDULE_COLUMNS: &[&str] = &[
     "revision",
     "updated_at_ms",
 ];
+/// Column list shared by every schedule read so listing, lookup, and due scans
+/// cannot drift apart.
+const SELECT_SCHEDULES: &str = "SELECT owner, id, interval_secs, next_due_at_ms, enabled, max_concurrency, \
+            in_flight, trigger_count, last_triggered_at_ms, revision, updated_at_ms \
+     FROM work_schedules";
 
 /// The last handoff recorded on a lease.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -557,6 +564,44 @@ impl SqliteDispatchStore {
         schedule_row(&connection, owner, id)
     }
 
+    /// Every schedule for `owner`, including disabled and busy rows, ordered by id.
+    ///
+    /// Read-only: a missing database file yields an empty list and is not
+    /// created. A symlink, a non-file, a schema version other than the current
+    /// dispatch schema, or a damaged database fails closed. The call takes the
+    /// same per-path process lock as every other method on this store, and the
+    /// SQLite connection is closed before that lock is released.
+    pub fn list_schedules_readonly(
+        path: impl AsRef<Path>,
+        owner: &str,
+    ) -> Result<Vec<ScheduleRecord>> {
+        validate_text("owner", owner, MAX_ID_BYTES)?;
+        let path = path.as_ref();
+        // Absence is decided before the process lock. Taking that lock resolves
+        // the parent directory, which would create a missing parent.
+        if !regular_database_file_exists(path)? {
+            return Ok(Vec::new());
+        }
+        let lock = process_connection_lock(path)?;
+        let op = acquire_op_lock(&lock);
+        if !regular_database_file_exists(path)? {
+            return Ok(Vec::new());
+        }
+        let connection = open_readonly_database(path)?;
+        connection.busy_timeout(BUSY_TIMEOUT)?;
+        connection.pragma_update(None, "query_only", true)?;
+        require_current_schema(&connection)?;
+        let connection = LockedConnection::new(connection, op);
+        let schedules = {
+            let mut statement = connection.prepare(&format!(
+                "{SELECT_SCHEDULES} WHERE owner = ?1 ORDER BY id ASC"
+            ))?;
+            let rows = statement.query_map(params![owner], row_to_schedule)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        Ok(schedules)
+    }
+
     /// Turn a schedule on or off. Guarded by the expected revision.
     pub fn set_schedule_enabled(
         &self,
@@ -590,14 +635,12 @@ impl SqliteDispatchStore {
         }
         let now = normalize_timestamp(now)?;
         let connection = self.connection()?;
-        let mut statement = connection.prepare(
-            "SELECT owner, id, interval_secs, next_due_at_ms, enabled, max_concurrency, \
-                    in_flight, trigger_count, last_triggered_at_ms, revision, updated_at_ms \
-             FROM work_schedules \
+        let mut statement = connection.prepare(&format!(
+            "{SELECT_SCHEDULES} \
              WHERE owner = ?1 AND enabled = 1 AND next_due_at_ms <= ?2 \
                    AND in_flight < max_concurrency \
-             ORDER BY next_due_at_ms ASC, id ASC LIMIT ?3",
-        )?;
+             ORDER BY next_due_at_ms ASC, id ASC LIMIT ?3"
+        ))?;
         let rows = statement.query_map(
             params![owner, now.timestamp_millis(), usize_to_i64(limit)?],
             row_to_schedule,
@@ -1052,9 +1095,7 @@ fn lease_row(connection: &Connection, owner: &str, work_id: &str) -> Result<Opti
 fn schedule_row(connection: &Connection, owner: &str, id: &str) -> Result<Option<ScheduleRecord>> {
     Ok(connection
         .query_row(
-            "SELECT owner, id, interval_secs, next_due_at_ms, enabled, max_concurrency, \
-                    in_flight, trigger_count, last_triggered_at_ms, revision, updated_at_ms \
-             FROM work_schedules WHERE owner = ?1 AND id = ?2",
+            &format!("{SELECT_SCHEDULES} WHERE owner = ?1 AND id = ?2"),
             params![owner, id],
             row_to_schedule,
         )
@@ -1347,5 +1388,264 @@ mod tests {
             .unwrap();
         reader.join().unwrap();
         opener.join().unwrap();
+    }
+
+    #[test]
+    fn list_schedules_readonly_does_not_create_a_missing_database() {
+        let directory = crate::test_support::private_tempdir();
+        let missing = directory.path().join("missing").join("dispatch.sqlite3");
+
+        let listed = SqliteDispatchStore::list_schedules_readonly(&missing, "local").unwrap();
+        assert!(listed.is_empty());
+        assert!(!missing.exists(), "read-only list must not create the file");
+        assert!(
+            !missing.parent().expect("parent").exists(),
+            "read-only list must not create a missing parent"
+        );
+
+        let error = SqliteDispatchStore::list_schedules_readonly(&missing, " ").unwrap_err();
+        assert!(matches!(error, TaskStoreError::InvalidInput(_)));
+        assert!(!missing.parent().expect("parent").exists());
+
+        let error =
+            SqliteDispatchStore::list_schedules_readonly(directory.path(), "local").unwrap_err();
+        assert!(matches!(error, TaskStoreError::InvalidInput(_)));
+        assert!(error.to_string().contains("regular file"));
+    }
+
+    #[test]
+    fn list_schedules_readonly_reads_an_empty_database_and_keeps_it_writable() {
+        let directory = crate::test_support::private_tempdir();
+        let path = directory.path().join("dispatch.sqlite3");
+        let store = SqliteDispatchStore::open(&path).unwrap();
+
+        assert!(
+            SqliteDispatchStore::list_schedules_readonly(&path, "local")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(path.is_file());
+
+        let created = store
+            .create_schedule("local", ScheduleSpec::new("later", 60, at(0)), at(1))
+            .unwrap();
+        assert_eq!(
+            SqliteDispatchStore::list_schedules_readonly(&path, "local").unwrap(),
+            vec![created]
+        );
+    }
+
+    #[test]
+    fn list_schedules_readonly_returns_every_field_in_id_order() {
+        let directory = crate::test_support::private_tempdir();
+        let path = directory.path().join("dispatch#1.sqlite3");
+        let store = SqliteDispatchStore::open(&path).unwrap();
+        let zeta = store
+            .create_schedule("local", ScheduleSpec::new("zeta", 60, at(100)), at(0))
+            .unwrap();
+        let mut disabled = ScheduleSpec::new("alpha", 30, at(0));
+        disabled.enabled = false;
+        let alpha = store.create_schedule("local", disabled, at(0)).unwrap();
+        let busy = store
+            .create_schedule("local", ScheduleSpec::new("busy", 60, at(0)), at(0))
+            .unwrap();
+        let busy = store
+            .mark_triggered("local", "busy", busy.revision, at(0))
+            .unwrap();
+        store
+            .create_schedule("other", ScheduleSpec::new("hidden", 60, at(0)), at(0))
+            .unwrap();
+
+        let listed = SqliteDispatchStore::list_schedules_readonly(&path, "local").unwrap();
+        assert_eq!(listed, vec![alpha, busy, zeta]);
+        assert!(!listed[0].enabled);
+        assert_eq!(listed[1].in_flight, 1);
+        assert_eq!(listed[1].trigger_count, 1);
+        assert_eq!(listed[2].next_due_at, at(100));
+
+        for step in 0..8 {
+            let id = format!("work-{step}");
+            let lease = store
+                .claim("local", &id, "holder", TimeDelta::seconds(30), at(step))
+                .unwrap();
+            assert_eq!(
+                SqliteDispatchStore::list_schedules_readonly(&path, "local")
+                    .unwrap()
+                    .len(),
+                3
+            );
+            store
+                .release("local", &id, "holder", lease.lease_epoch, at(step))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn list_schedules_readonly_rejects_bad_schema_and_damaged_files() {
+        let directory = crate::test_support::private_tempdir();
+        let path = directory.path().join("dispatch.sqlite3");
+        SqliteDispatchStore::open(&path).unwrap();
+
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .pragma_update(None, "user_version", 0_i64)
+                .unwrap();
+        }
+        let error = SqliteDispatchStore::list_schedules_readonly(&path, "local").unwrap_err();
+        assert_eq!(error.as_str(), "corrupt_data");
+        assert!(error.to_string().contains("schema"));
+
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .pragma_update(None, "user_version", DISPATCH_SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        let error = SqliteDispatchStore::list_schedules_readonly(&path, "local").unwrap_err();
+        assert_eq!(error.as_str(), "unsupported_schema");
+        let connection = Connection::open(&path).unwrap();
+        let version: i64 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, i64::from(DISPATCH_SCHEMA_VERSION + 1));
+        drop(connection);
+
+        let damaged = directory.path().join("damaged.sqlite3");
+        SqliteDispatchStore::open(&damaged).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&damaged)
+            .unwrap();
+        std::io::Write::write_all(&mut file, b"not a sqlite database").unwrap();
+        drop(file);
+        let error = SqliteDispatchStore::list_schedules_readonly(&damaged, "local").unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TaskStoreError::Sqlite(_) | TaskStoreError::CorruptData(_)
+            ),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&damaged).unwrap(), b"not a sqlite database");
+
+        let tasks = directory.path().join("tasks.sqlite3");
+        crate::SqliteTaskStore::open(&tasks).unwrap();
+        let error = SqliteDispatchStore::list_schedules_readonly(&tasks, "local").unwrap_err();
+        assert_eq!(error.as_str(), "corrupt_data");
+        assert!(error.to_string().contains("not a dispatch database"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_schedules_readonly_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let directory = crate::test_support::private_tempdir();
+        let real_parent = directory.path().join("real");
+        crate::test_support::create_private_dir(&real_parent);
+        let db = real_parent.join("dispatch.sqlite3");
+        SqliteDispatchStore::open(&db).unwrap();
+
+        let link = directory.path().join("dispatch-link.sqlite3");
+        symlink(&db, &link).unwrap();
+        let error = SqliteDispatchStore::list_schedules_readonly(&link, "local").unwrap_err();
+        assert_eq!(error.as_str(), "invalid_input");
+        assert!(error.to_string().contains("symlink"));
+        assert!(db.is_file());
+
+        let linked_parent = directory.path().join("linked");
+        symlink(&real_parent, &linked_parent).unwrap();
+        let error = SqliteDispatchStore::list_schedules_readonly(
+            linked_parent.join("dispatch.sqlite3"),
+            "local",
+        )
+        .unwrap_err();
+        assert_eq!(error.as_str(), "invalid_input");
+        assert!(db.is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn list_schedules_readonly_rejects_junctions() {
+        let directory = crate::test_support::private_tempdir();
+        let real_parent = directory.path().join("real");
+        crate::test_support::create_private_dir(&real_parent);
+        let db = real_parent.join("dispatch.sqlite3");
+        SqliteDispatchStore::open(&db).unwrap();
+
+        let junction = directory.path().join("junction");
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&real_parent)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let error = SqliteDispatchStore::list_schedules_readonly(&junction, "local").unwrap_err();
+        assert_eq!(error.as_str(), "invalid_input");
+        let error = SqliteDispatchStore::list_schedules_readonly(
+            junction.join("dispatch.sqlite3"),
+            "local",
+        )
+        .unwrap_err();
+        assert_eq!(error.as_str(), "invalid_input");
+        assert!(db.is_file());
+        let _ = std::fs::remove_dir(&junction);
+    }
+
+    #[test]
+    fn list_schedules_readonly_shares_the_process_lock_and_unblocks() {
+        use std::sync::mpsc::RecvTimeoutError;
+        use std::time::Duration;
+
+        let directory = crate::test_support::private_tempdir();
+        let direct = directory.path().join("dispatch.sqlite3");
+        let aliased = directory.path().join(".").join("dispatch.sqlite3");
+        let other = directory.path().join("other.sqlite3");
+        let store = SqliteDispatchStore::open(&direct).unwrap();
+        let other_store = SqliteDispatchStore::open(&other).unwrap();
+        store
+            .create_schedule("local", ScheduleSpec::new("job", 60, at(0)), at(0))
+            .unwrap();
+        other_store
+            .create_schedule("local", ScheduleSpec::new("other-job", 60, at(0)), at(0))
+            .unwrap();
+
+        let held = store.connection().unwrap();
+        let other_rows = SqliteDispatchStore::list_schedules_readonly(&other, "local").unwrap();
+        assert_eq!(other_rows.len(), 1);
+        assert_eq!(other_rows[0].id, "other-job");
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let rows = SqliteDispatchStore::list_schedules_readonly(&aliased, "local");
+            done_tx.send(rows).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            matches!(
+                done_rx.recv_timeout(Duration::from_millis(80)),
+                Err(RecvTimeoutError::Timeout)
+            ),
+            "readonly list ran while another connection to the same database was live"
+        );
+
+        drop(held);
+        let rows = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("readonly list must unblock once the held connection closes")
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "job");
+        reader.join().unwrap();
     }
 }

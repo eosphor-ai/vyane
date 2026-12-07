@@ -1244,6 +1244,49 @@ pub(crate) fn open_database(path: &Path) -> Result<Connection> {
     Ok(Connection::open_with_flags(path, flags)?)
 }
 
+/// `Ok(true)` when `path` is an existing regular file.
+///
+/// A missing path is `Ok(false)` and is not created. A symlink or any other
+/// non-file fails closed. The check uses `symlink_metadata`, so the final
+/// component is not followed.
+pub(crate) fn regular_database_file_exists(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(TaskStoreError::InvalidInput(
+            "task database path must not traverse a symlink".into(),
+        )),
+        Ok(metadata) if !metadata.is_file() => Err(TaskStoreError::InvalidInput(
+            "task database files must be regular files".into(),
+        )),
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Open an existing database without creating it or its parent directory.
+///
+/// Callers must already have rejected a missing path. The flags match
+/// [`open_database`] except the connection is read-only, so SQLite cannot
+/// create the main database file.
+pub(crate) fn open_readonly_database(path: &Path) -> Result<Connection> {
+    #[cfg(unix)]
+    {
+        reject_symlink_components(path)?;
+        reject_existing_sidecar_symlinks(path)?;
+        validate_database_files(path)?;
+    }
+    #[cfg(windows)]
+    {
+        reject_symlink_components(path)?;
+        reject_existing_sidecar_symlinks(path)?;
+        validate_database_files_strict(path)?;
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    Ok(Connection::open_with_flags(path, flags)?)
+}
+
 pub(crate) fn process_connection_lock(path: &Path) -> Result<Arc<Mutex<()>>> {
     let key = connection_lock_key(path)?;
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
