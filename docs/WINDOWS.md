@@ -82,7 +82,11 @@ CLI contracts. The platform split in source is:
   `vyane-harness` `spawn_with_job` / `attach_child_to_job` (including
   `ResidentChild::spawn` and `ResidentChild::spawn_with_sandbox` used for
   resident children such as `CodexAppServerHarness`, wired via explicit
-  `AssemblerFactory::make_codex_app_server`). After the direct child exits,
+  `AssemblerFactory::make_codex_app_server`). `CodexAppServerHarness::with_sandbox_wrap`
+  opts into `ResidentChild::spawn_with_sandbox` and folds the sandbox policy
+  into the launch fingerprint; an enabled policy fails closed before spawn on
+  Windows with a sanitized error (no argument text or environment values).
+  After the direct child exits,
   `cleanup_residual_job` polls `JobObject::active_processes` and can call
   `TerminateJobObject`. This is tree containment for that spawn. It is not a
   Linux pid-namespace, bubblewrap, Landlock, or Seatbelt sandbox.
@@ -158,8 +162,9 @@ CLI contracts. The platform split in source is:
   harness spawn path drops the pinned workdir descriptor, the seccomp filter,
   and the command file descriptors used by the Linux native lane. The opt-in
   `vyane_harness::sandbox` module wires `SandboxWrapConfig` into `CommandSpec`,
-  `RunControl`, and `ResidentChild::spawn_with_sandbox` (`ResidentChild::spawn`
-  stays unchanged with `None`) for macOS `/usr/bin/sandbox-exec` direct argv
+  `RunControl`, `ResidentChild::spawn_with_sandbox` (`ResidentChild::spawn`
+  stays unchanged with `None`), and `CodexAppServerHarness::with_sandbox_wrap`
+  for macOS `/usr/bin/sandbox-exec` direct argv
   execution, and fails closed before spawn with a sanitized typed error on
   Windows (and Linux) rather than launching an unconfined process; default
   spawns leave it disabled, `sandbox::landlock` remains validation-only, and

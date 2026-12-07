@@ -392,11 +392,12 @@ VYANE_A2A_TOKEN="example-token" vyane a2a serve --bind 127.0.0.1:9730 --bearer-e
 VYANE_A2A_TOKEN="example-token" vyane a2a discover --url http://127.0.0.1:9730 --bearer-env VYANE_A2A_TOKEN --json
 VYANE_A2A_TOKEN="example-token" vyane a2a http-send --http http://127.0.0.1:9730 --bearer-env VYANE_A2A_TOKEN --id task-1 --text "summarize status" --json
 VYANE_A2A_TOKEN="example-token" vyane a2a http-subscribe --http http://127.0.0.1:9730 --bearer-env VYANE_A2A_TOKEN --id task-1 --text "summarize status" --json
+VYANE_A2A_TOKEN="example-token" vyane a2a http-resubscribe --http http://127.0.0.1:9730 --bearer-env VYANE_A2A_TOKEN --id task-1 --json
 VYANE_A2A_TOKEN="example-token" vyane a2a http-get --http http://127.0.0.1:9730 --bearer-env VYANE_A2A_TOKEN --id task-1 --json
 VYANE_A2A_TOKEN="example-token" vyane a2a http-cancel --http http://127.0.0.1:9730 --bearer-env VYANE_A2A_TOKEN --id task-1 --json
 ```
 
-Shared client flags (`discover`, `http-send`, `http-subscribe`, `http-get`, `http-cancel`):
+Shared client flags (`discover`, `http-send`, `http-subscribe`, `http-resubscribe`, `http-get`, `http-cancel`):
 
 - `--bearer-env <ENV_NAME>` (required): environment variable holding the bearer
   token. A raw `--bearer <TOKEN>` flag is discarded and rejected without echoing
@@ -405,7 +406,8 @@ Shared client flags (`discover`, `http-send`, `http-subscribe`, `http-get`, `htt
   `http` stays restricted to loopback hosts.
 - `--timeout-seconds <SECONDS>`: whole-second request timeout (default `30`; `0`
   is rejected).
-- `--json`: emit machine-readable JSON (NDJSON event lines for `http-subscribe`).
+- `--json`: emit machine-readable JSON (NDJSON event lines for `http-subscribe`
+  and `http-resubscribe`).
 
 Command-specific flags:
 
@@ -424,7 +426,14 @@ Command-specific flags:
   `<id> <state> final`, or `<id> artifact <label>`); `--json` prints one NDJSON
   object per event (`{"status":"event","type":"status",...}` or
   `{"status":"event","type":"artifact",...}`). Fails closed if the stream ends
-  before a final event.
+  before a final event and exits `2` on error.
+- `http-resubscribe`: calls `tasks/resubscribe` for an existing task with
+  `--http <URL>` (visible alias `--url <URL>`), `--id <ID>`, and the same
+  pre-socket validated stream caps (`--max-events <N>` default `1024`,
+  `--max-event-bytes <BYTES>` default `200000`, `--max-total-bytes <BYTES>`
+  default `4194304`; zero or over-ceiling caps fail before dialing). Shares
+  `http-subscribe` human and `--json` NDJSON event output, fails closed if the
+  stream ends before a final event, and exits `2` on error.
 - `http-get`: `--http <URL>`, `--id <ID>`, and optional `--history-length <N>`.
 - `http-cancel`: `--http <URL>` and `--id <ID>`.
 - `serve`: `--bind <ADDR>` (`127.0.0.1:<port>` or `[::1]:<port>`; port `0` is
@@ -433,10 +442,7 @@ Command-specific flags:
   `"Vyane loopback A2A task endpoint"`), and `--agent-version <VERSION>`
   (default `"0.1.0"`).
 
-Bounded `tasks/resubscribe` SSE streaming (`A2aHttpClient::resubscribe_task`) is
-implemented in `vyane-protocol::a2a_http` for Rust callers, while CLI
-`http-resubscribe` wiring is not yet exposed (and push delivery remains
-unimplemented).
+A2A push delivery remains unimplemented.
 
 ## Local presence table
 
@@ -494,6 +500,35 @@ so a failed read does not blank the list. JSON uses schema `waiting-list.v1`.
 
 This is not an HTTP waiting inbox. It does not mutate a board, send a
 notification, read a secret, or snooze an item.
+
+## Wake dead-letter inspection
+
+`vyane wake-dlq` prints a read-only view of a persisted `FileDeadLetterStore`
+snapshot without writing, creating, or repairing the file:
+
+```sh
+vyane wake-dlq --path ./dead-letters.json
+vyane wake-dlq --path ./dead-letters.json --limit 20 --json
+```
+
+Flags:
+
+- `--path <PATH>` (required): persisted dead-letter snapshot file to inspect.
+- `--limit <N>`: print at most `N` records, newest first, from `1` through `128`
+  (default `50`).
+- `--json`: emit `{"status":"success","total":N,"returned":N,"evicted_count":N,"records":[...]}`
+  on success and `{"status":"error","error":{"code":...,"message":...}}` on
+  failure.
+
+Records are listed newest first and show `id`, `event_id`, `event_type`,
+`category`, `source_label`, `sender`, `target`, `attempts`, `failure_class`,
+`last_error_code`, redacted `last_error_summary`, `occurred_at`, and
+`dead_lettered_at`. Envelope summaries and idempotency keys are deliberately
+omitted. Human output escapes control characters. A missing (`not_found`),
+symlinked/junction (`symlink`), non-regular (`not_a_file`), non-private
+(`not_private`), oversized (`too_large`), wrong-schema (`schema`), malformed
+(`malformed`), or unreadable (`io`) file fails closed with exit code `2` and a
+fixed error message that names neither the path nor any stored value.
 
 ## Work leases and interval schedules
 
