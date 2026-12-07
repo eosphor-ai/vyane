@@ -396,3 +396,264 @@ fn non_private_snapshot_fails_closed() {
     let mode = fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
     assert_eq!(mode, 0o644, "the command must not repair permissions");
 }
+
+/// A record with its own failure class, error code, and dead-letter minute.
+fn classified(n: u32, class: FailureClass, code: &'static str, minute: u32) -> NewDeadLetter {
+    NewDeadLetter {
+        failure_class: class,
+        last_error_code: code,
+        dead_lettered_at: Utc.with_ymd_and_hms(2026, 1, 2, 3, minute, 0).unwrap(),
+        ..record(n)
+    }
+}
+
+/// Write a snapshot with one record of each class, out of time order.
+fn mixed(dir: &Path) -> PathBuf {
+    let path = dir.join("dead-letters.json");
+    let mut store = FileDeadLetterStore::load(&path, 128).expect("load empty store");
+    for entry in [
+        classified(1, FailureClass::Transient, "wake_sink_timeout", 20),
+        classified(2, FailureClass::Permanent, "wake_sink_rejected", 5),
+        classified(3, FailureClass::Uncertain, "wake_sink_unknown", 40),
+        classified(4, FailureClass::Transient, "wake_sink_timeout", 10),
+    ] {
+        store.push_and_save(entry).expect("save record");
+    }
+    path
+}
+
+/// Summary output must hold no record field, payload, key, or path.
+fn assert_summary_is_aggregate_only(output: &std::process::Output, path: &Path) {
+    assert_no_leak(output, path);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for needle in [
+        "event-",
+        "agent-",
+        "broker",
+        "wake-key-",
+        "transport-",
+        "envelope summary",
+        "sink refused",
+        "wake_sink_",
+        "build.failed",
+        "Bearer",
+    ] {
+        assert!(!stdout.contains(needle), "{needle} leaked: {stdout}");
+    }
+}
+
+#[test]
+fn summary_missing_file_fails_closed_and_creates_nothing() {
+    let home = common::private_tempdir();
+    let path = home.path().join("dead-letters.json");
+
+    let output = vyane(home.path())
+        .args(["wake-dlq", "--summary", "--json", "--path"])
+        .arg(&path)
+        .output()
+        .expect("run");
+    assert_eq!(output.status.code(), Some(2));
+    let body = stdout_json(&output);
+    assert_eq!(body["status"], "error");
+    assert_eq!(body["error"]["code"], "not_found");
+    assert_no_leak(&output, &path);
+
+    let output = vyane(home.path())
+        .args(["wake-dlq", "--summary", "--path"])
+        .arg(&path)
+        .output()
+        .expect("run");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("(not_found)"));
+    assert_no_leak(&output, &path);
+    assert!(!path.exists(), "the command must not create the snapshot");
+}
+
+#[test]
+fn summary_of_empty_store_reports_zero_counts() {
+    let home = common::private_tempdir();
+    let path = populated(home.path(), 0);
+    let before = fs::read(&path).expect("read");
+
+    let output = vyane(home.path())
+        .args(["wake-dlq", "--summary", "--json", "--path"])
+        .arg(&path)
+        .output()
+        .expect("run");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        stdout_json(&output),
+        serde_json::json!({
+            "status": "success",
+            "total": 0,
+            "evicted_count": 0,
+            "transient": 0,
+            "permanent": 0,
+            "uncertain": 0,
+            "oldest_failed_at": null,
+            "newest_failed_at": null,
+        })
+    );
+
+    let output = vyane(home.path())
+        .args(["wake-dlq", "--summary", "--path"])
+        .arg(&path)
+        .output()
+        .expect("run");
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "dead letters: 0 stored, 0 evicted\n\
+         by class: transient=0 permanent=0 uncertain=0\n\
+         oldest: none\n\
+         newest: none\n"
+    );
+    assert_unchanged(&path, &before);
+}
+
+#[test]
+fn summary_json_counts_classes_and_time_bounds() {
+    let home = common::private_tempdir();
+    let path = mixed(home.path());
+    let before = fs::read(&path).expect("read");
+
+    let output = vyane(home.path())
+        .args(["wake-dlq", "--summary", "--json", "--path"])
+        .arg(&path)
+        .output()
+        .expect("run");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_summary_is_aggregate_only(&output, &path);
+    // An exact match also proves no record or path field is present.
+    assert_eq!(
+        stdout_json(&output),
+        serde_json::json!({
+            "status": "success",
+            "total": 4,
+            "evicted_count": 0,
+            "transient": 2,
+            "permanent": 1,
+            "uncertain": 1,
+            "oldest_failed_at": "2026-01-02T03:05:00Z",
+            "newest_failed_at": "2026-01-02T03:40:00Z",
+        })
+    );
+    assert_unchanged(&path, &before);
+}
+
+#[test]
+fn summary_human_mode_prints_counts_only() {
+    let home = common::private_tempdir();
+    let path = mixed(home.path());
+    let before = fs::read(&path).expect("read");
+
+    let output = vyane(home.path())
+        .args(["wake-dlq", "--summary", "--path"])
+        .arg(&path)
+        .output()
+        .expect("run");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_summary_is_aggregate_only(&output, &path);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "dead letters: 4 stored, 0 evicted\n\
+         by class: transient=2 permanent=1 uncertain=1\n\
+         oldest: 2026-01-02T03:05:00Z\n\
+         newest: 2026-01-02T03:40:00Z\n"
+    );
+    assert!(output.stderr.is_empty());
+    assert_unchanged(&path, &before);
+}
+
+#[test]
+fn summary_reports_evicted_records() {
+    let home = common::private_tempdir();
+    let path = home.path().join("dead-letters.json");
+    let mut store = FileDeadLetterStore::load(&path, 2).expect("load empty store");
+    for n in 1..=3 {
+        store.push_and_save(record(n)).expect("save record");
+    }
+
+    let output = vyane(home.path())
+        .args(["wake-dlq", "--summary", "--json", "--path"])
+        .arg(&path)
+        .output()
+        .expect("run");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let body = stdout_json(&output);
+    assert_eq!(body["total"], 2);
+    assert_eq!(body["permanent"], 2);
+    assert_eq!(body["evicted_count"], 1);
+}
+
+#[test]
+fn summary_with_limit_is_a_usage_error() {
+    let home = common::private_tempdir();
+    let path = populated(home.path(), 1);
+    let before = fs::read(&path).expect("read");
+    for limit in ["1", "50"] {
+        let output = vyane(home.path())
+            .args([
+                "wake-dlq",
+                "--summary",
+                "--json",
+                "--limit",
+                limit,
+                "--path",
+            ])
+            .arg(&path)
+            .output()
+            .expect("run");
+        assert_eq!(output.status.code(), Some(2), "limit {limit}");
+        assert!(output.stdout.is_empty(), "limit {limit}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("--summary"), "{stderr}");
+        assert!(stderr.contains("--limit"), "{stderr}");
+    }
+    assert_unchanged(&path, &before);
+}
+
+#[test]
+fn summary_of_corrupt_file_fails_closed_without_leaking_content() {
+    let home = common::private_tempdir();
+    let path = populated(home.path(), 1);
+    let corrupt = format!("{{\"schema\": \"{DEAD_LETTER_STORE_SCHEMA}\", \"token\": \"{SECRET}\"");
+    overwrite(&path, corrupt.as_bytes());
+
+    for json in [true, false] {
+        let mut command = vyane(home.path());
+        command.args(["wake-dlq", "--summary"]);
+        if json {
+            command.arg("--json");
+        }
+        let output = command.arg("--path").arg(&path).output().expect("run");
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert_no_leak(&output, &path);
+        if json {
+            let body = stdout_json(&output);
+            assert_eq!(body["status"], "error");
+            assert_eq!(body["error"]["code"], "malformed");
+        } else {
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("(malformed)"));
+        }
+    }
+    assert_eq!(fs::read(&path).expect("read"), corrupt.as_bytes());
+}
+
+#[test]
+fn summary_of_directory_path_fails_closed() {
+    let home = common::private_tempdir();
+    let dir = home.path().join("dead-letters.json");
+    fs::create_dir(&dir).expect("mkdir");
+
+    let output = vyane(home.path())
+        .args(["wake-dlq", "--summary", "--json", "--path"])
+        .arg(&dir)
+        .output()
+        .expect("run");
+    assert_eq!(output.status.code(), Some(2));
+    assert_no_leak(&output, &dir);
+    assert_eq!(stdout_json(&output)["error"]["code"], "not_a_file");
+}

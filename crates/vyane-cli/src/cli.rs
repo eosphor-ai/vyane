@@ -111,7 +111,7 @@ pub enum Command {
     /// Inspect a persisted wake dead-letter snapshot (read-only).
     #[command(
         name = "wake-dlq",
-        long_about = "Inspect a persisted wake dead-letter snapshot without changing it. Records are listed newest first, at most --limit of them. Each record shows its event id, target, failure class, attempt count, error code, and the redacted error summary; envelope summaries and idempotency keys are not printed. A missing, symlinked, non-regular, non-private, oversized, wrong-schema, or malformed file exits 2 with a fixed error that names neither the path nor any stored value. --json prints {\"status\":\"success\",\"total\":N,\"returned\":N,\"evicted_count\":N,\"records\":[...]} on success and {\"status\":\"error\",\"error\":{\"code\":...,\"message\":...}} on failure. The command never writes, creates, or repairs the file."
+        long_about = "Inspect a persisted wake dead-letter snapshot without changing it. Records are listed newest first, at most --limit of them. Each record shows its event id, target, failure class, attempt count, error code, and the redacted error summary; envelope summaries and idempotency keys are not printed. A missing, symlinked, non-regular, non-private, oversized, wrong-schema, or malformed file exits 2 with a fixed error that names neither the path nor any stored value. --json prints {\"status\":\"success\",\"total\":N,\"returned\":N,\"evicted_count\":N,\"records\":[...]} on success and {\"status\":\"error\",\"error\":{\"code\":...,\"message\":...}} on failure. --summary prints only aggregate counts instead of records: the stored total, the evicted count, a count per failure class (transient, permanent, uncertain), and the oldest and newest dead-letter times; with --json it prints {\"status\":\"success\",\"total\":N,\"evicted_count\":N,\"transient\":N,\"permanent\":N,\"uncertain\":N,\"oldest_failed_at\":TIME|null,\"newest_failed_at\":TIME|null}. --summary cannot be combined with --limit (exit 2). The command never writes, creates, or repairs the file."
     )]
     WakeDlq(WakeDlqArgs),
     /// Read-only process liveness views.
@@ -162,12 +162,12 @@ pub struct McpSmokeArgs {
     )]
     pub timeout: f64,
 
-    /// Maximum tool names to print (default: 13).
+    /// Maximum tool names to print (default: 14).
     #[arg(
         long,
         value_name = "N",
         allow_negative_numbers = true,
-        default_value_t = 13
+        default_value_t = 14
     )]
     pub tool_limit: i64,
 
@@ -2077,6 +2077,9 @@ pub struct WakeDlqArgs {
         value_parser = parse_wake_dlq_limit
     )]
     pub limit: usize,
+    /// Print aggregate counts by failure class instead of records.
+    #[arg(long, conflicts_with = "limit")]
+    pub summary: bool,
     /// Emit machine-readable JSON.
     #[arg(long)]
     pub json: bool,
@@ -2486,7 +2489,7 @@ mod tests {
             panic!("expected mcp-smoke");
         };
         assert_eq!(args.timeout, 10.0);
-        assert_eq!(args.tool_limit, 13);
+        assert_eq!(args.tool_limit, 14);
         assert!(!args.json);
 
         let parsed = Cli::try_parse_from([

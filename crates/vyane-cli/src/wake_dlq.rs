@@ -7,6 +7,10 @@
 //! malformed file is refused. Unlike the loader, a missing file is an error
 //! here, because an operator who names a path expects a snapshot to be there.
 //!
+//! With `--summary` the command prints only the counts and time bounds from
+//! [`vyane_broker::FileDeadLetterStore::summary`] plus the evicted count, and
+//! never a record field.
+//!
 //! The command never writes, creates, or repairs the snapshot. Error text
 //! never includes the path, a stored value, or file content.
 
@@ -15,10 +19,11 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::Result;
-use chrono::SecondsFormat;
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 use vyane_broker::{
-    DeadLetterRecord, FileDeadLetterStore, MAX_DEAD_LETTER_CAPACITY, WakeStoreError,
+    DeadLetterRecord, DeadLetterSummary, FileDeadLetterStore, MAX_DEAD_LETTER_CAPACITY,
+    WakeStoreError,
 };
 
 use crate::cli::WakeDlqArgs;
@@ -80,6 +85,35 @@ struct SuccessView {
     records: Vec<RecordView>,
 }
 
+/// Aggregate view printed by `--summary`: counts and times only.
+#[derive(Debug, Serialize)]
+struct SummaryView {
+    status: &'static str,
+    total: usize,
+    evicted_count: u64,
+    transient: usize,
+    permanent: usize,
+    uncertain: usize,
+    oldest_failed_at: Option<String>,
+    newest_failed_at: Option<String>,
+}
+
+impl SummaryView {
+    fn new(summary: DeadLetterSummary, evicted_count: u64) -> Self {
+        let time = |at: DateTime<Utc>| at.to_rfc3339_opts(SecondsFormat::Secs, true);
+        Self {
+            status: "success",
+            total: summary.total,
+            evicted_count,
+            transient: summary.transient,
+            permanent: summary.permanent,
+            uncertain: summary.uncertain,
+            oldest_failed_at: summary.oldest_failed_at.map(time),
+            newest_failed_at: summary.newest_failed_at.map(time),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct ErrorBody {
     code: &'static str,
@@ -101,6 +135,7 @@ struct LoadFailure {
 
 pub fn run(args: WakeDlqArgs) -> Result<ExitCode> {
     match load(&args.path) {
+        Ok(store) if args.summary => Ok(print_summary(&store, args.json)),
         Ok(store) => Ok(print_success(&store, args.limit, args.json)),
         Err(failure) => Ok(print_failure(failure, args.json)),
     }
@@ -174,22 +209,65 @@ fn print_success(store: &FileDeadLetterStore, limit: usize, json: bool) -> ExitC
         records,
     };
     if json {
-        let mut bytes = match serde_json::to_vec(&view) {
-            Ok(bytes) => bytes,
-            Err(_) => return write_failed(),
-        };
-        bytes.push(b'\n');
-        return if write_stdout(&bytes) {
-            ExitCode::SUCCESS
-        } else {
-            write_failed()
-        };
+        return print_json(&view);
     }
-    if write_stdout(format_human(&view).as_bytes()) {
+    print_text(&format_human(&view))
+}
+
+fn print_summary(store: &FileDeadLetterStore, json: bool) -> ExitCode {
+    let view = SummaryView::new(store.summary(), store.queue().evicted_count());
+    if json {
+        return print_json(&view);
+    }
+    print_text(&format_summary(&view))
+}
+
+fn print_json<T: Serialize>(view: &T) -> ExitCode {
+    let mut bytes = match serde_json::to_vec(view) {
+        Ok(bytes) => bytes,
+        Err(_) => return write_failed(),
+    };
+    bytes.push(b'\n');
+    if write_stdout(&bytes) {
         ExitCode::SUCCESS
     } else {
         write_failed()
     }
+}
+
+fn print_text(text: &str) -> ExitCode {
+    if write_stdout(text.as_bytes()) {
+        ExitCode::SUCCESS
+    } else {
+        write_failed()
+    }
+}
+
+fn format_summary(view: &SummaryView) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "dead letters: {} stored, {} evicted",
+        view.total, view.evicted_count
+    );
+    let _ = writeln!(
+        out,
+        "by class: transient={} permanent={} uncertain={}",
+        view.transient, view.permanent, view.uncertain
+    );
+    let _ = writeln!(
+        out,
+        "oldest: {}",
+        view.oldest_failed_at.as_deref().unwrap_or("none")
+    );
+    let _ = writeln!(
+        out,
+        "newest: {}",
+        view.newest_failed_at.as_deref().unwrap_or("none")
+    );
+    out
 }
 
 fn format_human(view: &SuccessView) -> String {
@@ -280,6 +358,18 @@ mod tests {
         assert!(!failure.message.contains("last_error_summary"));
         assert_eq!(classify(&WakeStoreError::Symlink).code, "symlink");
         assert_eq!(classify(&WakeStoreError::Schema).code, "schema");
+    }
+
+    #[test]
+    fn summary_text_reports_none_for_an_empty_store() {
+        let view = SummaryView::new(DeadLetterSummary::default(), 0);
+        assert_eq!(
+            format_summary(&view),
+            "dead letters: 0 stored, 0 evicted\n\
+             by class: transient=0 permanent=0 uncertain=0\n\
+             oldest: none\n\
+             newest: none\n"
+        );
     }
 
     #[test]

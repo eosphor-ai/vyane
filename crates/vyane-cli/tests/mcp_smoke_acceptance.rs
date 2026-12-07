@@ -30,9 +30,9 @@ const TOOLS: &[&str] = &[
     "vyane_workflow_submit",
 ];
 
-/// `vyane mcp-smoke` prints at most its default of 13 names. `tool_count` stays
+/// `vyane mcp-smoke` prints at most its default of 14 names. `tool_count` stays
 /// the full sorted set.
-const SMOKE_DEFAULT_NAME_LIMIT: usize = 13;
+const SMOKE_DEFAULT_NAME_LIMIT: usize = 14;
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -189,6 +189,8 @@ fn mcp_smoke_json_lists_live_tools_without_touching_home() {
 
 #[test]
 fn mcp_smoke_human_output_lists_sorted_names() {
+    // The default limit lists every advertised tool.
+    assert_eq!(SMOKE_DEFAULT_NAME_LIMIT, TOOLS.len());
     let isolated = Isolated::new();
     let output = isolated
         .command()
