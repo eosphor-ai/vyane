@@ -136,32 +136,38 @@ CLI contracts. The platform split in source is:
   every inherited ACE has been given a Unix-mode equivalent.
 - All four SQLite stores (`vyane-task`, `vyane-goal`, `vyane-agent`,
   `vyane-message`) serialize same-process SQLite connections per canonical
-  database path (closing the SQLite `Connection` before releasing its mutex
-  guard) and fold lock-key casing on Windows so case-varied spellings of one
-  physical database share a single process mutex. `vyane-goal`, `vyane-agent`,
-  and `vyane-message` also verify `PRAGMA journal_mode = WAL` readback and fail
-  closed if SQLite remains in a non-WAL mode, whereas `vyane-task`'s shared
-  `enable_wal` queries the current `journal_mode` and calls `pragma_update`
-  without checking the returned mode row. On Windows, lock-key normalization
-  differs by store: `vyane-goal` and `vyane-message` (`canonical_lock_key`)
-  resolve absolute paths, canonicalize the deepest existing ancestor, and replay
-  not-yet-created trailing components (including `.`/`..` parent-traversal
-  aliases) without creating directories on disk, and `vyane-message`
-  additionally strips non-verbatim trailing dots and spaces (preserving verbatim
-  paths and rejecting dot-only or whitespace-only leaf names); `vyane-task` and
-  `vyane-agent` (`connection_lock_key`) call `std::path::absolute`, ensure and
-  canonicalize the parent directory (creating missing parent directories), and
-  join the normalized file name. This serialization is same-process only;
-  cross-process concurrency continues to rely on SQLite WAL, `BEGIN IMMEDIATE`,
-  and `busy_timeout`. Read-only
-  schedule listing via `SqliteDispatchStore::list_schedules_readonly` in
-  `vyane-task` opens with `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX | SQLITE_OPEN_NOFOLLOW`,
-  leaves a missing database absent (returning an empty list), rejects symlinks,
-  junctions, non-regular files, and schema mismatches, and closes the SQLite
-  handle before releasing its per-path lock. The `vyane-cli` `list_schedules`
-  helper similarly uses `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_FULL_MUTEX | SQLITE_OPEN_NOFOLLOW`
-  with symlink/non-regular/schema checks and connection-before-lock drop
-  ordering on the dispatch database.
+  database path (`LockedConnection` closes the SQLite `Connection` before
+  releasing its mutex guard) and verify `PRAGMA journal_mode = WAL` readback
+  via `pragma_update_and_check`, failing closed if SQLite remains in a non-WAL
+  mode. All four resolve their lock key (`connection_lock_key` in `vyane-task`,
+  `canonical_lock_key` in `vyane-goal`, `vyane-agent`, and `vyane-message`)
+  without creating directories on disk: they call `std::path::absolute`,
+  canonicalize the deepest existing ancestor, and replay not-yet-created
+  trailing components (including `.`/`..` parent-traversal aliases), leaving
+  parent-directory creation on write/initialization paths while the lock is
+  held. On Windows, all four strip non-verbatim trailing ASCII dots and spaces
+  (`trim_windows_component`) on replayed components while preserving verbatim
+  (`\\?\` and `\\?\UNC\`) paths and rejecting dot-only or space-only components
+  (`vyane-goal` also validates all normal components upfront and trims
+  non-verbatim trailing dots and spaces on SQLite `-wal`/`-shm` sidecar paths
+  so sidecar validation targets the same physical files opened by SQLite).
+  All four fold lock-key casing on Windows (and macOS; Linux preserves exact
+  case) so case-varied spellings of one physical database share a single
+  process mutex: `vyane-task` folds bidirectionally through
+  `to_uppercase().to_lowercase()` (collapsing Unicode case aliases such as
+  Greek final sigma and long s before file creation), whereas `vyane-goal`,
+  `vyane-agent`, and `vyane-message` fold via `to_lowercase()`. This
+  serialization is same-process only; cross-process concurrency continues to
+  rely on SQLite WAL, `BEGIN IMMEDIATE`, and `busy_timeout`. Read-only schedule
+  listing in `vyane-cli` (`vyane task schedule list`) validates any existing
+  database file through `SqliteDispatchStore::open` first (leaving a missing
+  database absent) and delegates to `SqliteDispatchStore::list_schedules_readonly`
+  in `vyane-task`, which opens with
+  `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX | SQLITE_OPEN_NOFOLLOW`,
+  returns an empty list when the file is missing, rejects symlinks, junctions,
+  non-regular files, and schema mismatches, and closes the SQLite handle before
+  releasing its per-path lock; `vyane-cli` production code no longer depends
+  directly on `rusqlite` (moved to `dev-dependencies`).
 - Live run ledger (`ledger.jsonl`) appends, monthly `history_archive`
   rotations, and `vyane-ledger::audit` appends lock on sibling
   `.{file}.vyane-lock` files so Windows mandatory `LockFileEx` locking does
