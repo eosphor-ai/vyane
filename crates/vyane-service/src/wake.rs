@@ -33,7 +33,7 @@ use vyane_broker::{
     FileWakePolicyStore, NewDeadLetter, RetryPolicy, RetryingWakeSink, TokioWakeSleeper,
     WakeDecision, WakeDenyReason, WakeDispatch, WakePolicy, WakePolicyConfig, WakePolicyError,
     WakePolicyState, WakeRequest, WakeRetryOutcome, WakeSink, WakeSinkError, WakeSinkReceipt,
-    WakeSleeper, WakeStoreError,
+    WakeSleeper, WakeStoreError, WakeStoreMetrics,
 };
 
 /// Default per-dispatch delivery deadline budget handed to [`WakeDispatch`].
@@ -296,6 +296,38 @@ impl WakeReplayOutcome {
     }
 }
 
+/// Path-free, secret-free commit observability for both stores behind a
+/// [`DurableWakeService`].
+///
+/// Each field is a [`WakeStoreMetrics`] snapshot counting saves that crossed
+/// the atomic rename commit boundary on this service instance, including how
+/// often the best-effort post-rename parent directory `fsync` fell back.
+/// Counters start at zero when the service is opened and are not persisted.
+/// The type holds only counters and coarse outcome tags, so it is safe to
+/// log or export as telemetry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DurableWakeMetrics {
+    /// Commit metrics for the wake policy (dedup and storm) snapshot store.
+    pub policy: WakeStoreMetrics,
+    /// Commit metrics for the dead-letter snapshot store.
+    pub dead_letter: WakeStoreMetrics,
+}
+
+impl DurableWakeMetrics {
+    /// Commit metrics for the wake policy snapshot store.
+    #[must_use]
+    pub const fn policy(&self) -> WakeStoreMetrics {
+        self.policy
+    }
+
+    /// Commit metrics for the dead-letter snapshot store.
+    #[must_use]
+    pub const fn dead_letter(&self) -> WakeStoreMetrics {
+        self.dead_letter
+    }
+}
+
 /// Opt-in, restart-safe wake delivery facade composing [`WakePolicy`],
 /// [`FileWakePolicyStore`], [`RetryingWakeSink`], and [`FileDeadLetterStore`].
 pub struct DurableWakeService {
@@ -403,6 +435,16 @@ impl DurableWakeService {
     #[must_use]
     pub fn policy_storm_keys(&self) -> usize {
         self.policy.storm_keys()
+    }
+
+    /// Path-free, secret-free commit metrics for the policy and dead-letter
+    /// snapshot stores since this service was opened.
+    #[must_use]
+    pub fn store_metrics(&self) -> DurableWakeMetrics {
+        DurableWakeMetrics {
+            policy: self.policy_store.metrics(),
+            dead_letter: self.dead_letter_store.metrics(),
+        }
     }
 
     /// Evaluate policy for `request` at `now`, persist admitted policy state,
