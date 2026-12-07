@@ -41,8 +41,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::validate_text;
 use crate::sqlite::{
-    BUSY_TIMEOUT, LockedConnection, acquire_op_lock, configure_connection, enable_wal,
-    normalize_timestamp, open_database, open_readonly_database, prepare_database_path,
+    BUSY_TIMEOUT, DatabaseHeader, LockedConnection, acquire_op_lock, configure_connection,
+    enable_wal, normalize_timestamp, open_database, open_readonly_database, prepare_database_path,
     process_connection_lock, regular_database_file_exists, user_version, validate_database_files,
 };
 use crate::{Result, TaskStoreError};
@@ -588,7 +588,7 @@ impl SqliteDispatchStore {
         if !regular_database_file_exists(path)? {
             return Ok(Vec::new());
         }
-        let connection = open_readonly_database(path)?;
+        let connection = open_readonly_database(path, check_header)?;
         connection.busy_timeout(BUSY_TIMEOUT)?;
         connection.pragma_update(None, "query_only", true)?;
         require_current_schema(&connection)?;
@@ -1021,6 +1021,31 @@ fn check_version(connection: &Connection) -> Result<u32> {
         });
     }
     Ok(found)
+}
+
+/// Reject, from the raw file header and before SQLite opens the file, a
+/// database that cannot be a supported dispatch database.
+///
+/// The checks mirror [`check_version`]. In WAL mode the main-file header may
+/// still read `application_id = 0, user_version = 0` while the migration that
+/// stamps both sits in an un-checkpointed WAL, so that pair is deferred to the
+/// post-open checks. The migration writes both fields in one transaction, so a
+/// valid dispatch header never carries a foreign or zero `application_id`
+/// next to a non-zero `user_version`, and the version never moves backwards.
+fn check_header(header: &DatabaseHeader) -> Result<()> {
+    let stamped = header.user_version != 0 || header.application_id != 0;
+    if stamped && header.application_id != DISPATCH_APPLICATION_ID {
+        return Err(TaskStoreError::CorruptData(
+            "database is not a dispatch database".into(),
+        ));
+    }
+    if header.user_version > DISPATCH_SCHEMA_VERSION {
+        return Err(TaskStoreError::UnsupportedSchema {
+            found: header.user_version,
+            supported: DISPATCH_SCHEMA_VERSION,
+        });
+    }
+    Ok(())
 }
 
 fn application_id(connection: &Connection) -> Result<i64> {
