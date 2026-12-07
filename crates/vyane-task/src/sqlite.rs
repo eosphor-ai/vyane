@@ -1,7 +1,10 @@
+use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 #[cfg(any(unix, windows))]
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -71,17 +74,69 @@ const TASK_COLUMNS: &str = "\
 /// SQLite-backed durable task metadata.
 ///
 /// The store keeps only a path and opens a short-lived connection per
-/// operation. SQLite serializes cross-process writers; every state transition
-/// uses an IMMEDIATE transaction and a revision/epoch compare-and-swap.
-#[derive(Debug, Clone)]
+/// operation. Same-process callers share a per-file mutex across the full
+/// connection lifetime so `SQLITE_OPEN_NO_MUTEX` handles never overlap inside
+/// SQLite's Unix VFS lock tables; SQLite serializes cross-process writers via
+/// IMMEDIATE transactions and revision/epoch compare-and-swap.
+#[derive(Clone)]
 pub struct SqliteTaskStore {
     path: PathBuf,
+    /// Serializes every same-process use of this database file.
+    ///
+    /// `SQLITE_OPEN_NO_MUTEX` plus a short-lived `Connection` per call can
+    /// deadlock SQLite's Unix VFS (`unixBigLock` vs `unixInodeInfo.pLockMutex`
+    /// when `sqlite3WalClose` overlaps `unixClose` or `findReusableFd`) past
+    /// the 5s busy timeout, wedging `unixBigLock` for the whole process.
+    op_lock: Arc<Mutex<()>>,
+}
+
+pub(crate) struct LockedConnection<'store> {
+    // `connection` must precede `_op` so Rust drops and closes the SQLite
+    // handle completely before releasing the per-file process mutex.
+    connection: Connection,
+    _op: MutexGuard<'store, ()>,
+}
+
+impl<'store> LockedConnection<'store> {
+    pub(crate) fn new(connection: Connection, op: MutexGuard<'store, ()>) -> Self {
+        Self {
+            connection,
+            _op: op,
+        }
+    }
+}
+
+impl Deref for LockedConnection<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.connection
+    }
+}
+
+impl DerefMut for LockedConnection<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.connection
+    }
+}
+
+impl std::fmt::Debug for SqliteTaskStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SqliteTaskStore")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SqliteTaskStore {
     /// Open or create a task database and apply supported migrations.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
-        let store = Self { path: path.into() };
+        let path = path.into();
+        let store = Self {
+            op_lock: process_connection_lock(&path)?,
+            path,
+        };
         store.initialize()?;
         Ok(store)
     }
@@ -92,6 +147,7 @@ impl SqliteTaskStore {
     }
 
     fn initialize(&self) -> Result<()> {
+        let _op = acquire_op_lock(&self.op_lock);
         prepare_database_path(&self.path)?;
 
         let mut connection = open_database(&self.path)?;
@@ -140,13 +196,14 @@ impl SqliteTaskStore {
         validate_database_files(&self.path)
     }
 
-    fn connection(&self) -> Result<Connection> {
+    fn connection(&self) -> Result<LockedConnection<'_>> {
+        let op = acquire_op_lock(&self.op_lock);
         let connection = open_database(&self.path)?;
         connection.busy_timeout(BUSY_TIMEOUT)?;
         require_current_schema(&connection)?;
         configure_connection(&connection)?;
         validate_database_files(&self.path)?;
-        Ok(connection)
+        Ok(LockedConnection::new(connection, op))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1187,20 +1244,73 @@ pub(crate) fn open_database(path: &Path) -> Result<Connection> {
     Ok(Connection::open_with_flags(path, flags)?)
 }
 
+pub(crate) fn process_connection_lock(path: &Path) -> Result<Arc<Mutex<()>>> {
+    let key = connection_lock_key(path)?;
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+    let mut locks = LOCKS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // The store holds the strong Arc; the registry only keeps Weak so the
+    // mutex dies with the last store handle. Sweep dead entries on lookup so
+    // transient database paths cannot accumulate.
+    locks.retain(|_, weak| weak.upgrade().is_some());
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return Ok(lock);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    Ok(lock)
+}
+
+pub(crate) fn acquire_op_lock(lock: &Mutex<()>) -> MutexGuard<'_, ()> {
+    lock.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn database_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|value| !value.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Key the process lock on the canonical parent directory plus file name.
+///
+/// `open` acquires this lock before `initialize`, so the database file itself
+/// may not exist yet. Ensuring and canonicalizing the parent collapses `.`,
+/// `..`, and relative vs absolute spellings while still rejecting symlink or
+/// junction ancestors before any directory creation or path normalization.
+fn connection_lock_key(path: &Path) -> Result<PathBuf> {
+    let Some(file_name) = path.file_name() else {
+        return Err(TaskStoreError::InvalidInput(
+            "task database path must include a file name".into(),
+        ));
+    };
+    let parent = database_parent(path);
+    ensure_parent_directory(parent)?;
+    #[cfg(windows)]
+    let canonical_parent = std::fs::canonicalize(std::path::absolute(parent)?)?;
+    #[cfg(not(windows))]
+    let canonical_parent = std::fs::canonicalize(parent)?;
+    Ok(canonical_parent.join(file_name))
+}
+
 #[cfg(unix)]
-pub(crate) fn prepare_database_path(path: &Path) -> Result<()> {
+fn ensure_parent_directory(parent: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let parent = path
-        .parent()
-        .filter(|value| !value.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
     reject_symlink_components(parent)?;
     if !parent.try_exists()? {
         std::fs::create_dir_all(parent)?;
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
     }
-    validate_private_directory(parent)?;
+    validate_private_directory(parent)
+}
+
+#[cfg(unix)]
+pub(crate) fn prepare_database_path(path: &Path) -> Result<()> {
+    let parent = database_parent(path);
+    ensure_parent_directory(parent)?;
     reject_symlink_components(path)?;
     reject_existing_sidecar_symlinks(path)?;
 
@@ -1721,10 +1831,16 @@ fn validate_database_file(
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn prepare_database_path(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent().filter(|value| !value.as_os_str().is_empty()) {
+fn ensure_parent_directory(parent: &Path) -> Result<()> {
+    if !parent.as_os_str().is_empty() {
         std::fs::create_dir_all(parent)?;
     }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn prepare_database_path(path: &Path) -> Result<()> {
+    ensure_parent_directory(database_parent(path))?;
     std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -2743,21 +2859,25 @@ fn data_error(index: usize, value_type: Type, message: String) -> rusqlite::Erro
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
     use std::process::Command;
     #[cfg(unix)]
-    use std::sync::{Arc, Barrier};
+    use std::sync::Barrier;
 
     #[cfg(unix)]
     use rusqlite::ErrorCode;
 
-    use crate::{TaskKind, TaskOrigin};
+    use crate::{SqliteDispatchStore, TaskKind, TaskOrigin};
     use vyane_core::ErrorKind;
 
     use super::*;
 
     #[cfg(unix)]
     const LOCK_PROBE_DATABASE: &str = "VYANE_TASK_LOCK_PROBE_DATABASE";
+    const READ_GAP_SETTLE_DATABASE: &str = "VYANE_TASK_READ_GAP_DATABASE";
+    const READ_GAP_SETTLE_TASK_ID: &str = "VYANE_TASK_READ_GAP_TASK_ID";
+    const READ_GAP_SETTLE_REVISION: &str = "VYANE_TASK_READ_GAP_REVISION";
+    const READ_GAP_SETTLE_EPOCH: &str = "VYANE_TASK_READ_GAP_EPOCH";
+    const READ_GAP_SETTLE_AT_MS: &str = "VYANE_TASK_READ_GAP_AT_MS";
 
     #[cfg(unix)]
     #[test]
@@ -3005,6 +3125,41 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "subprocess-only cross-process settlement helper for read-gap snapshot test"]
+    fn read_gap_settle_probe() {
+        let Some(path) = std::env::var_os(READ_GAP_SETTLE_DATABASE) else {
+            return;
+        };
+        let id = std::env::var(READ_GAP_SETTLE_TASK_ID).expect("read-gap task id");
+        let revision: u64 = std::env::var(READ_GAP_SETTLE_REVISION)
+            .expect("read-gap revision")
+            .parse()
+            .expect("parse read-gap revision");
+        let epoch: u64 = std::env::var(READ_GAP_SETTLE_EPOCH)
+            .expect("read-gap epoch")
+            .parse()
+            .expect("parse read-gap epoch");
+        let at_ms: i64 = std::env::var(READ_GAP_SETTLE_AT_MS)
+            .expect("read-gap timestamp")
+            .parse()
+            .expect("parse read-gap timestamp");
+        let store = SqliteTaskStore::open(path).expect("open read-gap task store");
+        store
+            .settle(
+                "local",
+                &id,
+                revision,
+                epoch,
+                TaskSettlement::Succeeded {
+                    ledger_run_id: Some("run-gap".into()),
+                    persistence: Some(failed_ledger_persistence()),
+                },
+                DateTime::<Utc>::from_timestamp_millis(at_ms).expect("valid read-gap timestamp"),
+            )
+            .expect("settle task from external process during read gap");
+    }
+
+    #[test]
     fn settlement_between_task_and_persistence_reads_stays_one_snapshot() {
         let directory = crate::test_support::private_tempdir();
         let store =
@@ -3017,7 +3172,7 @@ mod tests {
         set_task_persistence_read_gap_hook({
             let store = store.clone();
             move || {
-                settle_succeeded(&store, &get_running, persistence);
+                settle_succeeded_from_subprocess(&store, &get_running);
             }
         });
         let during_get = store
@@ -3034,7 +3189,7 @@ mod tests {
         set_task_persistence_read_gap_hook({
             let store = store.clone();
             move || {
-                settle_succeeded(&store, &list_running, persistence);
+                settle_succeeded_from_subprocess(&store, &list_running);
             }
         });
         let during_list = store
@@ -3104,24 +3259,27 @@ mod tests {
         }
     }
 
-    fn settle_succeeded(
-        store: &SqliteTaskStore,
-        running: &TaskRecord,
-        persistence: TaskDispatchPersistence,
-    ) {
-        store
-            .settle(
-                "local",
-                &running.id,
-                running.revision,
-                running.executor_epoch,
-                TaskSettlement::Succeeded {
-                    ledger_run_id: Some("run-gap".into()),
-                    persistence: Some(persistence),
-                },
-                running.updated_at + chrono::TimeDelta::seconds(1),
+    fn settle_succeeded_from_subprocess(store: &SqliteTaskStore, running: &TaskRecord) {
+        let settled_at = running.updated_at + chrono::TimeDelta::seconds(1);
+        let status = Command::new(std::env::current_exe().expect("resolve test executable"))
+            .arg("sqlite::tests::read_gap_settle_probe")
+            .arg("--exact")
+            .arg("--ignored")
+            .arg("--nocapture")
+            .env(READ_GAP_SETTLE_DATABASE, store.path())
+            .env(READ_GAP_SETTLE_TASK_ID, &running.id)
+            .env(READ_GAP_SETTLE_REVISION, running.revision.to_string())
+            .env(READ_GAP_SETTLE_EPOCH, running.executor_epoch.to_string())
+            .env(
+                READ_GAP_SETTLE_AT_MS,
+                settled_at.timestamp_millis().to_string(),
             )
-            .expect("settle during read gap");
+            .status()
+            .expect("spawn external settlement process during read gap");
+        assert!(
+            status.success(),
+            "external read-gap settlement process failed with {status}"
+        );
     }
 
     fn assert_presettlement_snapshot(record: &TaskRecord) {
@@ -3138,6 +3296,125 @@ mod tests {
         assert!(record.finished_at.is_some());
         assert_eq!(record.ledger_run_id.as_deref(), Some("run-gap"));
         assert!(record.failure_code.is_none());
+    }
+
+    #[test]
+    fn same_process_task_connections_serialize_across_aliased_handles_without_blocking_distinct_files()
+     {
+        use std::sync::mpsc::RecvTimeoutError;
+
+        let directory = crate::test_support::private_tempdir();
+        let direct = directory.path().join("tasks.sqlite3");
+        let dotted = directory.path().join(".").join("tasks.sqlite3");
+        let via_parent = directory
+            .path()
+            .join("nested")
+            .join("..")
+            .join("tasks.sqlite3");
+        let other = directory.path().join("other.sqlite3");
+
+        let store_direct = SqliteTaskStore::open(&direct).expect("open direct task store");
+        let store_via_parent = SqliteTaskStore::open(&via_parent).expect("open aliased task store");
+        let store_other = SqliteTaskStore::open(&other).expect("open distinct task store");
+        let seeded = running_task(&store_direct, "job-1");
+
+        let held = store_direct
+            .connection()
+            .expect("hold live task connection");
+
+        let other_running = running_task(&store_other, "job-other");
+        assert_eq!(other_running.id, "job-other");
+
+        let (read_started_tx, read_started_rx) = std::sync::mpsc::channel();
+        let (read_done_tx, read_done_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            read_started_tx.send(()).expect("signal reader start");
+            let loaded = store_via_parent.get("local", "job-1");
+            read_done_tx.send(loaded).expect("send reader result");
+        });
+        read_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reader started");
+        assert!(
+            matches!(
+                read_done_rx.recv_timeout(Duration::from_millis(80)),
+                Err(RecvTimeoutError::Timeout)
+            ),
+            "aliased same-process task read opened an overlapping SQLite connection while another handle was live"
+        );
+
+        let (open_started_tx, open_started_rx) = std::sync::mpsc::channel();
+        let (open_done_tx, open_done_rx) = std::sync::mpsc::channel();
+        let opener = std::thread::spawn(move || {
+            open_started_tx.send(()).expect("signal opener start");
+            let reopened = SqliteTaskStore::open(&dotted);
+            open_done_tx
+                .send(reopened.map(|_| ()))
+                .expect("send opener result");
+        });
+        open_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("opener started");
+        assert!(
+            matches!(
+                open_done_rx.recv_timeout(Duration::from_millis(80)),
+                Err(RecvTimeoutError::Timeout)
+            ),
+            "aliased same-process task open ran while another handle to the same database was live"
+        );
+
+        drop(held);
+
+        let loaded = read_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("aliased task read must unblock once the held connection closes")
+            .expect("aliased task read succeeded");
+        assert_eq!(loaded, Some(seeded));
+        open_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("aliased task open must unblock once the held connection closes")
+            .expect("aliased task open succeeded");
+        reader.join().expect("join reader");
+        opener.join().expect("join opener");
+    }
+
+    #[test]
+    fn aliased_paths_share_the_process_connection_lock_and_reclaim_on_drop() {
+        let directory = crate::test_support::private_tempdir();
+        let direct = directory.path().join("x.sqlite3");
+        let dotted = directory.path().join(".").join("x.sqlite3");
+        let via_parent = directory.path().join("nested").join("..").join("x.sqlite3");
+        let dispatch = directory.path().join("dispatch.sqlite3");
+        let dispatch_dotted = directory.path().join(".").join("dispatch.sqlite3");
+        let other = directory.path().join("y.sqlite3");
+
+        let a = SqliteTaskStore::open(&direct).expect("open direct task store");
+        let b = SqliteTaskStore::open(&dotted).expect("open dotted task store");
+        let c = SqliteTaskStore::open(&via_parent).expect("open parent-aliased task store");
+        let d = SqliteTaskStore::open(&other).expect("open distinct task store");
+        assert!(Arc::ptr_eq(&a.op_lock, &b.op_lock));
+        assert!(Arc::ptr_eq(&a.op_lock, &c.op_lock));
+        assert!(!Arc::ptr_eq(&a.op_lock, &d.op_lock));
+
+        let dispatch_a = SqliteDispatchStore::open(&dispatch).expect("open direct dispatch store");
+        let dispatch_b =
+            SqliteDispatchStore::open(&dispatch_dotted).expect("open dotted dispatch store");
+        assert!(Arc::ptr_eq(
+            &process_connection_lock(&dispatch).expect("lookup dispatch lock"),
+            &process_connection_lock(&dispatch_dotted).expect("lookup dotted dispatch lock")
+        ));
+        drop((dispatch_a, dispatch_b));
+
+        let stale = Arc::downgrade(&a.op_lock);
+        drop((a, b, c));
+        assert!(
+            stale.upgrade().is_none(),
+            "registry must not keep a dropped store's mutex alive"
+        );
+        let _probe = process_connection_lock(&other).expect("sweep dead registry entries");
+        assert!(stale.upgrade().is_none());
+        let again = process_connection_lock(&direct).expect("reallocate lock after drop");
+        assert!(!stale.ptr_eq(&Arc::downgrade(&again)));
     }
 }
 

@@ -31,6 +31,7 @@
 //! prompt, model output or credential.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, TransactionBehavior, params};
@@ -38,8 +39,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::validate_text;
 use crate::sqlite::{
-    BUSY_TIMEOUT, configure_connection, enable_wal, normalize_timestamp, open_database,
-    prepare_database_path, user_version, validate_database_files,
+    BUSY_TIMEOUT, LockedConnection, acquire_op_lock, configure_connection, enable_wal,
+    normalize_timestamp, open_database, prepare_database_path, process_connection_lock,
+    user_version, validate_database_files,
 };
 use crate::{Result, TaskStoreError};
 
@@ -197,11 +199,25 @@ impl ScheduleRecord {
 /// SQLite-backed work leases and interval schedules.
 ///
 /// Like [`crate::SqliteTaskStore`], the store keeps only a path and opens a
-/// short-lived connection per operation. Every write runs in an IMMEDIATE
-/// transaction, so SQLite serializes writers across threads and processes.
-#[derive(Debug, Clone)]
+/// short-lived connection per operation. Same-process callers share a per-file
+/// mutex across the full connection lifetime so `SQLITE_OPEN_NO_MUTEX` handles
+/// never overlap inside SQLite's Unix VFS lock tables; every write runs in an
+/// IMMEDIATE transaction so SQLite serializes writers across processes.
+#[derive(Clone)]
 pub struct SqliteDispatchStore {
     path: PathBuf,
+    /// Serializes every same-process use of this database file; see
+    /// [`crate::SqliteTaskStore`].
+    op_lock: Arc<Mutex<()>>,
+}
+
+impl std::fmt::Debug for SqliteDispatchStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SqliteDispatchStore")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SqliteDispatchStore {
@@ -210,7 +226,11 @@ impl SqliteDispatchStore {
     /// Use a separate file from the task database. An existing database that
     /// is not a dispatch database is rejected without modification.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
-        let store = Self { path: path.into() };
+        let path = path.into();
+        let store = Self {
+            op_lock: process_connection_lock(&path)?,
+            path,
+        };
         store.initialize()?;
         Ok(store)
     }
@@ -221,6 +241,7 @@ impl SqliteDispatchStore {
     }
 
     fn initialize(&self) -> Result<()> {
+        let _op = acquire_op_lock(&self.op_lock);
         prepare_database_path(&self.path)?;
         let mut connection = open_database(&self.path)?;
         connection.busy_timeout(BUSY_TIMEOUT)?;
@@ -252,13 +273,14 @@ impl SqliteDispatchStore {
         validate_database_files(&self.path)
     }
 
-    fn connection(&self) -> Result<Connection> {
+    fn connection(&self) -> Result<LockedConnection<'_>> {
+        let op = acquire_op_lock(&self.op_lock);
         let connection = open_database(&self.path)?;
         connection.busy_timeout(BUSY_TIMEOUT)?;
         require_current_schema(&connection)?;
         configure_connection(&connection)?;
         validate_database_files(&self.path)?;
-        Ok(connection)
+        Ok(LockedConnection::new(connection, op))
     }
 
     fn write<T>(&self, operation: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
@@ -1243,5 +1265,87 @@ mod tests {
         assert!(lease.is_live_at(at(9)));
         assert!(!lease.is_live_at(at(10)));
         assert!(!lease.is_live_at(at(11)));
+    }
+
+    #[test]
+    fn same_process_connections_serialize_across_aliased_handles_without_blocking_distinct_files() {
+        use std::sync::mpsc::RecvTimeoutError;
+        use std::time::Duration;
+
+        let directory = crate::test_support::private_tempdir();
+        let direct = directory.path().join("dispatch.sqlite3");
+        let dotted = directory.path().join(".").join("dispatch.sqlite3");
+        let via_parent = directory
+            .path()
+            .join("nested")
+            .join("..")
+            .join("dispatch.sqlite3");
+        let other = directory.path().join("other.sqlite3");
+
+        let store_direct = SqliteDispatchStore::open(&direct).unwrap();
+        let store_via_parent = SqliteDispatchStore::open(&via_parent).unwrap();
+        let store_other = SqliteDispatchStore::open(&other).unwrap();
+        let seeded = store_direct
+            .claim("local", "job", "worker-a", TimeDelta::seconds(30), at(0))
+            .unwrap();
+
+        let held = store_direct.connection().unwrap();
+
+        // A distinct database file must remain concurrently usable while a
+        // connection to `dispatch.sqlite3` is live in this process.
+        let other_lease = store_other
+            .claim("local", "job", "worker-b", TimeDelta::seconds(30), at(0))
+            .unwrap();
+        assert_eq!(other_lease.holder.as_deref(), Some("worker-b"));
+
+        let (read_started_tx, read_started_rx) = std::sync::mpsc::channel();
+        let (read_done_tx, read_done_rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            read_started_tx.send(()).unwrap();
+            let lease = store_via_parent.get_lease("local", "job");
+            read_done_tx.send(lease).unwrap();
+        });
+        read_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            matches!(
+                read_done_rx.recv_timeout(Duration::from_millis(80)),
+                Err(RecvTimeoutError::Timeout)
+            ),
+            "aliased same-process read opened an overlapping SQLite connection while another handle was live"
+        );
+
+        let (open_started_tx, open_started_rx) = std::sync::mpsc::channel();
+        let (open_done_tx, open_done_rx) = std::sync::mpsc::channel();
+        let opener = std::thread::spawn(move || {
+            open_started_tx.send(()).unwrap();
+            let reopened = SqliteDispatchStore::open(&dotted);
+            open_done_tx.send(reopened.map(|_| ())).unwrap();
+        });
+        open_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(
+            matches!(
+                open_done_rx.recv_timeout(Duration::from_millis(80)),
+                Err(RecvTimeoutError::Timeout)
+            ),
+            "aliased same-process open ran while another handle to the same database was live"
+        );
+
+        drop(held);
+
+        let loaded = read_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("aliased read must unblock once the held connection closes")
+            .unwrap();
+        assert_eq!(loaded, Some(seeded));
+        open_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("aliased open must unblock once the held connection closes")
+            .unwrap();
+        reader.join().unwrap();
+        opener.join().unwrap();
     }
 }

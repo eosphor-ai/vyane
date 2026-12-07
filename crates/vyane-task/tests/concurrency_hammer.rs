@@ -1,20 +1,21 @@
 #![allow(clippy::unwrap_used)]
 
-//! Same-process multi-connection hammer for `SqliteTaskStore`.
+//! Same-process multi-connection hammers for `SqliteTaskStore` and
+//! `SqliteDispatchStore`.
 //!
-//! Positive control for the fingerprint-2 pairing: `get` (read connection,
-//! no writer lock) overlapping `settle` / `attach_controller` (IMMEDIATE
-//! write, also no companion `.write-lock` file). Message and agent stores
-//! add that flock on writes; this store does not.
+//! Both stores open short-lived `SQLITE_OPEN_NO_MUTEX` WAL connections per
+//! operation and serialize same-process connection lifetimes with a per-file
+//! mutex so overlapping opens and closes cannot deadlock SQLite's Unix VFS
+//! (`unixBigLock` vs `unixInodeInfo.pLockMutex`) past the 5s busy timeout.
 //!
-//! This test is a hammer, not a deterministic reproducer. The deadlock is
-//! probabilistic. Default runtime is a few seconds for CI; raise
-//! `VYANE_STORE_HAMMER_MS` for longer probes.
+//! Default runtime is a few seconds for CI; raise `VYANE_STORE_HAMMER_MS` for
+//! longer probes.
 
 mod common;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -22,7 +23,8 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
 use vyane_task::{
-    ControllerRef, Lease, NewTask, SqliteTaskStore, TaskKind, TaskOrigin, TaskSettlement, TaskStore,
+    ControllerRef, Lease, NewTask, ScheduleSpec, SqliteDispatchStore, SqliteTaskStore, TaskKind,
+    TaskOrigin, TaskSettlement, TaskStore, TaskStoreError,
 };
 
 const OWNER: &str = "local";
@@ -365,6 +367,200 @@ fn same_process_connections_do_not_stall_under_get_vs_settle_overlap() {
     let duration_ms = env_u64("VYANE_STORE_HAMMER_MS", DEFAULT_DURATION_MS);
     let stall_ms = env_u64("VYANE_STORE_HAMMER_STALL_MS", DEFAULT_STALL_MS);
     hammer(
+        threads,
+        Duration::from_millis(duration_ms),
+        Duration::from_millis(stall_ms),
+    );
+}
+
+fn is_expected_dispatch_contention(error: &TaskStoreError) -> bool {
+    matches!(
+        error,
+        TaskStoreError::LeaseOwnerMismatch { .. }
+            | TaskStoreError::LeaseAlreadyExpired { .. }
+            | TaskStoreError::Conflict { .. }
+            | TaskStoreError::InvalidInput(_)
+    )
+}
+
+fn dispatch_worker_loop(
+    store: SqliteDispatchStore,
+    aliased_path: PathBuf,
+    shared: Arc<Shared>,
+    probe: Arc<Probe>,
+    worker: usize,
+) {
+    let ttl = TimeDelta::seconds(30);
+    while !shared.stop.load(Ordering::SeqCst) && !shared.stalled.load(Ordering::SeqCst) {
+        match worker {
+            0 => run_op(&shared, &probe, worker, "reopen_and_get_lease", || {
+                match SqliteDispatchStore::open(&aliased_path) {
+                    Ok(reopened) => {
+                        if reopened.get_lease(OWNER, "shared-lease").is_err() {
+                            shared.errors.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    Err(_) => {
+                        shared.errors.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }),
+            1 => run_op(&shared, &probe, worker, "claim_heartbeat_release", || {
+                let seq = shared.seq.fetch_add(1, Ordering::SeqCst);
+                let base = i64::try_from(seq % 10_000).unwrap_or(0) * 40;
+                let holder = format!("worker-{worker}");
+                match store.claim(OWNER, "shared-lease", &holder, ttl, timestamp(base)) {
+                    Ok(lease) => {
+                        if let Err(error) = store.heartbeat(
+                            OWNER,
+                            "shared-lease",
+                            &holder,
+                            lease.lease_epoch,
+                            ttl,
+                            timestamp(base + 5),
+                        ) && !is_expected_dispatch_contention(&error)
+                        {
+                            shared.errors.fetch_add(1, Ordering::SeqCst);
+                        }
+                        if let Err(error) = store.release(
+                            OWNER,
+                            "shared-lease",
+                            &holder,
+                            lease.lease_epoch,
+                            timestamp(base + 10),
+                        ) && !is_expected_dispatch_contention(&error)
+                        {
+                            shared.errors.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    Err(error) if is_expected_dispatch_contention(&error) => {}
+                    Err(_) => {
+                        shared.errors.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }),
+            _ if worker.is_multiple_of(2) => {
+                run_op(&shared, &probe, worker, "read_lease_and_due", || {
+                    if store.get_lease(OWNER, "shared-lease").is_err() {
+                        shared.errors.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if store.due_schedules(OWNER, timestamp(60), 10).is_err() {
+                        shared.errors.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+            _ => run_op(&shared, &probe, worker, "contend_claim_and_expire", || {
+                let seq = shared.seq.fetch_add(1, Ordering::SeqCst);
+                let base = i64::try_from(seq % 10_000).unwrap_or(0) * 40;
+                let holder = format!("worker-{worker}");
+                if let Err(error) =
+                    store.claim(OWNER, "shared-lease", &holder, ttl, timestamp(base + 31))
+                    && !is_expected_dispatch_contention(&error)
+                {
+                    shared.errors.fetch_add(1, Ordering::SeqCst);
+                }
+                if store
+                    .expire_stale_leases(OWNER, timestamp(base + 35))
+                    .is_err()
+                {
+                    shared.errors.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+        }
+    }
+}
+
+fn hammer_dispatch(threads: usize, duration: Duration, stall: Duration) {
+    let directory = common::private_tempdir();
+    let direct_path = directory.path().join("dispatch.sqlite3");
+    let aliased_path = directory.path().join(".").join("dispatch.sqlite3");
+    let store = SqliteDispatchStore::open(&direct_path).unwrap();
+    store
+        .create_schedule(
+            OWNER,
+            ScheduleSpec::new("tick", 60, timestamp(0)),
+            timestamp(0),
+        )
+        .unwrap();
+
+    let shared = Arc::new(Shared {
+        stop: AtomicBool::new(false),
+        stalled: AtomicBool::new(false),
+        in_flight: AtomicUsize::new(0),
+        max_in_flight: AtomicUsize::new(0),
+        completed: AtomicU64::new(0),
+        errors: AtomicU64::new(0),
+        seq: AtomicU64::new(0),
+        origin: Instant::now(),
+        stall_ms: u64::try_from(stall.as_millis()).unwrap_or(u64::MAX),
+        log: Mutex::new(VecDeque::new()),
+        latest_id: Mutex::new(None),
+    });
+    let probes: Vec<Arc<Probe>> = (0..threads)
+        .map(|_| {
+            Arc::new(Probe {
+                last_start_ms: AtomicU64::new(0),
+                last_finish_ms: AtomicU64::new(0),
+                in_op: AtomicBool::new(false),
+                op: Mutex::new(String::from("idle")),
+            })
+        })
+        .collect();
+    let mut joins = Vec::with_capacity(threads);
+    for (worker, probe) in probes.iter().enumerate() {
+        let store = store.clone();
+        let aliased = aliased_path.clone();
+        let shared = Arc::clone(&shared);
+        let probe = Arc::clone(probe);
+        joins.push(thread::spawn(move || {
+            dispatch_worker_loop(store, aliased, shared, probe, worker);
+        }));
+    }
+    let stop_at = Instant::now() + duration;
+    loop {
+        if check_stall(&shared, &probes) {
+            break;
+        }
+        if Instant::now() >= stop_at {
+            shared.stop.store(true, Ordering::SeqCst);
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for join in joins {
+            let _ = join.join();
+        }
+        let _ = tx.send(());
+    });
+    if rx.recv_timeout(stall).is_err() && !shared.stalled.load(Ordering::SeqCst) {
+        record_stall(&shared, &probes, "dispatch workers did not exit after stop");
+    }
+    assert!(
+        !shared.stalled.load(Ordering::SeqCst),
+        "same-process dispatch-store connections stalled past the 5s busy timeout"
+    );
+    assert_eq!(
+        shared.errors.load(Ordering::SeqCst),
+        0,
+        "dispatch hammer encountered unexpected store or SQLite busy errors"
+    );
+    let completed = shared.completed.load(Ordering::SeqCst);
+    let max_in_flight = shared.max_in_flight.load(Ordering::SeqCst);
+    assert!(completed > 0, "dispatch hammer completed no operations");
+    assert!(
+        max_in_flight >= 2,
+        "dispatch hammer never overlapped two store operations (max_in_flight={max_in_flight})"
+    );
+}
+
+#[test]
+fn same_process_dispatch_connections_do_not_stall_under_open_claim_and_read_overlap() {
+    let threads = env_usize("VYANE_STORE_HAMMER_THREADS", DEFAULT_THREADS).clamp(2, 16);
+    let duration_ms = env_u64("VYANE_STORE_HAMMER_MS", DEFAULT_DURATION_MS);
+    let stall_ms = env_u64("VYANE_STORE_HAMMER_STALL_MS", DEFAULT_STALL_MS);
+    hammer_dispatch(
         threads,
         Duration::from_millis(duration_ms),
         Duration::from_millis(stall_ms),
