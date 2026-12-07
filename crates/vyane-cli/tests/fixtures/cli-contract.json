@@ -290,7 +290,7 @@
       "--help"
     ],
     "exit_code": 0,
-    "stdout": "Use a local SQLite inbox; this is not authenticated A2A protocol transport\n\nUsage: vyane a2a [OPTIONS] <COMMAND>\n\nCommands:\n  send         Queue one local message for an agent mailbox\n  inbox        List one local agent mailbox without changing delivery state\n  read         Deliver one exact mailbox message, then acknowledge after stdout flushes\n  discover     Read an Agent Card over authenticated HTTP\n  http-send    Submit one task over authenticated HTTP\n  http-get     Read one task over authenticated HTTP\n  http-cancel  Cancel one task over authenticated HTTP\n  serve        Serve authenticated A2A HTTP on a loopback address\n  help         Print this message or the help of the given subcommand(s)\n\nOptions:\n      --config <PATH>  Config file to load instead of the default user + project files\n  -h, --help           Print help\n",
+    "stdout": "Use a local SQLite inbox; this is not authenticated A2A protocol transport\n\nUsage: vyane a2a [OPTIONS] <COMMAND>\n\nCommands:\n  send            Queue one local message for an agent mailbox\n  inbox           List one local agent mailbox without changing delivery state\n  read            Deliver one exact mailbox message, then acknowledge after stdout flushes\n  discover        Read an Agent Card over authenticated HTTP\n  http-send       Submit one task over authenticated HTTP\n  http-subscribe  Subscribe to task events over authenticated HTTP\n  http-get        Read one task over authenticated HTTP\n  http-cancel     Cancel one task over authenticated HTTP\n  serve           Serve authenticated A2A HTTP on a loopback address\n  help            Print this message or the help of the given subcommand(s)\n\nOptions:\n      --config <PATH>  Config file to load instead of the default user + project files\n  -h, --help           Print help\n",
     "stderr": ""
   },
   {
@@ -811,6 +811,17 @@
     ],
     "exit_code": 0,
     "stdout": "Submit one task over authenticated HTTP\n\nUsage: vyane a2a http-send [OPTIONS] --http <URL> --bearer-env <ENV_NAME> --id <ID>\n\nOptions:\n      --config <PATH>              Config file to load instead of the default user + project files\n      --http <URL>                 A2A JSON-RPC endpoint URL\n      --bearer-env <ENV_NAME>      Environment variable that holds the bearer token. The token value is not a command argument\n      --allow-host <HOST>          Exact host allowed over https. Repeatable. http stays limited to loopback\n      --timeout-seconds <SECONDS>  Request timeout in whole seconds. Zero is rejected [default: 30]\n      --json                       Emit machine-readable JSON\n      --id <ID>                    Task id\n      --session-id <ID>            Optional conversation id sent with the task\n      --text <TEXT>                User text for the task. Stdin is read when omitted\n      --history-length <N>         How many recent messages to include in the response\n  -h, --help                       Print help\n",
+    "stderr": ""
+  },
+  {
+    "name": "a2a-http-subscribe-help",
+    "args": [
+      "a2a",
+      "http-subscribe",
+      "--help"
+    ],
+    "exit_code": 0,
+    "stdout": "Subscribe to task events over authenticated HTTP\n\nUsage: vyane a2a http-subscribe [OPTIONS] --http <URL> --bearer-env <ENV_NAME> --id <ID>\n\nOptions:\n      --config <PATH>              Config file to load instead of the default user + project files\n      --http <URL>                 A2A JSON-RPC endpoint URL\n      --bearer-env <ENV_NAME>      Environment variable that holds the bearer token. The token value is not a command argument\n      --allow-host <HOST>          Exact host allowed over https. Repeatable. http stays limited to loopback\n      --timeout-seconds <SECONDS>  Request timeout in whole seconds. Zero is rejected [default: 30]\n      --json                       Emit machine-readable JSON\n      --id <ID>                    Task id\n      --session-id <ID>            Optional conversation id sent with the task\n      --text <TEXT>                User text for the task. Stdin is read when omitted\n      --history-length <N>         How many recent messages to include in the response\n      --max-events <N>             Maximum events accepted from one stream. Zero is rejected [default: 1024]\n      --max-event-bytes <BYTES>    Maximum bytes of one stream event. Zero is rejected [default: 200000]\n      --max-total-bytes <BYTES>    Maximum bytes of the whole stream. Zero is rejected [default: 4194304]\n  -h, --help                       Print help\n",
     "stderr": ""
   },
   {

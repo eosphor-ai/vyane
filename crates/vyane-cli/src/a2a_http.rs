@@ -12,14 +12,14 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::Serialize;
 use vyane_protocol::{
-    A2aHttpClient, A2aHttpServer, A2aHttpServerConfig, AgentAuthentication, AgentCapabilities,
-    AgentCard, AgentSkill, Message, MessageRole, Part, Task, TaskGetParams, TaskIdParams,
-    TaskSendParams, TaskState,
+    A2aHttpClient, A2aHttpServer, A2aHttpServerConfig, A2aStreamEvent, A2aStreamLimits,
+    AgentAuthentication, AgentCapabilities, AgentCard, AgentSkill, Artifact, Message, MessageRole,
+    Part, Task, TaskGetParams, TaskIdParams, TaskSendParams, TaskState,
 };
 
 use crate::cli::{
     A2aDiscoverArgs, A2aHttpAuthArgs, A2aHttpCancelArgs, A2aHttpGetArgs, A2aHttpSendArgs,
-    A2aServeArgs,
+    A2aHttpSubscribeArgs, A2aServeArgs,
 };
 
 const LOOPBACK_BIND_ERROR: &str =
@@ -35,6 +35,31 @@ struct DiscoverOutput<'a> {
 struct TaskOutput<'a> {
     status: &'static str,
     task: &'a Task,
+}
+
+#[derive(Serialize)]
+struct StatusEventJson<'a> {
+    status: &'static str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    id: &'a str,
+    state: &'static str,
+    #[serde(rename = "final")]
+    is_final: bool,
+}
+
+#[derive(Serialize)]
+struct ArtifactEventJson<'a> {
+    status: &'static str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    index: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<String>,
 }
 
 pub(crate) async fn discover(args: A2aDiscoverArgs) -> Result<ExitCode> {
@@ -72,6 +97,38 @@ pub(crate) async fn http_send(args: A2aHttpSendArgs) -> Result<ExitCode> {
         .await
         .map_err(|error| anyhow!("{error}"))?;
     print_task(args.auth.json, &task)
+}
+
+pub(crate) async fn http_subscribe(args: A2aHttpSubscribeArgs) -> Result<ExitCode> {
+    let limits = stream_limits(args.max_events, args.max_event_bytes, args.max_total_bytes)?;
+    let text = task_text(args.text)?;
+    let id = require_task_id(args.id)?;
+    let client = open_client(&args.http, &args.auth)?;
+    let params = TaskSendParams {
+        id,
+        session_id: args.session_id,
+        message: user_text(text),
+        history_length: args.history_length,
+        metadata: None,
+    };
+    let mut events = if limits == A2aStreamLimits::default() {
+        client.send_task_subscribe(&params).await
+    } else {
+        client
+            .send_task_subscribe_with_limits(&params, limits)
+            .await
+    }
+    .map_err(|error| anyhow!("{error}"))?;
+    let mut saw_final = false;
+    while let Some(item) = events.next_event().await {
+        let event = item.map_err(|error| anyhow!("{error}"))?;
+        saw_final |= event.is_final();
+        write_stream_event(args.auth.json, &event)?;
+    }
+    if !saw_final {
+        bail!("A2A stream ended before a final event");
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 pub(crate) async fn http_get(args: A2aHttpGetArgs) -> Result<ExitCode> {
@@ -269,6 +326,94 @@ fn user_text(text: String) -> Message {
     }
 }
 
+fn stream_limits(
+    max_events: usize,
+    max_event_bytes: usize,
+    max_total_bytes: usize,
+) -> Result<A2aStreamLimits> {
+    A2aStreamLimits::new(max_events, max_event_bytes, max_total_bytes)
+        .map_err(|_| anyhow!("A2A stream cap must be non-zero and within the protocol limit"))
+}
+
+fn write_stream_event(json: bool, event: &A2aStreamEvent) -> Result<()> {
+    match event {
+        A2aStreamEvent::Status(update) => {
+            let state = task_state_name(update.status.state);
+            if json {
+                crate::a2a::print_json(&StatusEventJson {
+                    status: "event",
+                    kind: "status",
+                    id: &update.id,
+                    state,
+                    is_final: update.is_final,
+                })?;
+            } else {
+                write_stdout_line(&crate::output::format_a2a_http_stream_status_line(
+                    &update.id,
+                    state,
+                    update.is_final,
+                ))?;
+            }
+        }
+        A2aStreamEvent::Artifact(update) => {
+            if json {
+                crate::a2a::print_json(&ArtifactEventJson {
+                    status: "event",
+                    kind: "artifact",
+                    id: &update.id,
+                    name: update
+                        .artifact
+                        .name
+                        .as_deref()
+                        .filter(|name| !name.is_empty()),
+                    index: update.artifact.index,
+                    text: artifact_text(&update.artifact),
+                })?;
+            } else {
+                write_stdout_line(&crate::output::format_a2a_http_stream_artifact_line(
+                    &update.id,
+                    &artifact_label(&update.artifact),
+                ))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_stdout_line(line: &str) -> Result<()> {
+    let stdout = std::io::stdout();
+    let mut stdout = stdout.lock();
+    writeln!(stdout, "{line}").context("write A2A stream event")?;
+    stdout.flush().context("flush A2A stream event")?;
+    Ok(())
+}
+
+fn artifact_text(artifact: &Artifact) -> Option<String> {
+    let mut parts = Vec::new();
+    for part in &artifact.parts {
+        if let Part::Text { text } = part
+            && !text.is_empty()
+        {
+            parts.push(text.as_str());
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+fn artifact_label(artifact: &Artifact) -> String {
+    if let Some(name) = artifact.name.as_deref().filter(|name| !name.is_empty()) {
+        return name.to_string();
+    }
+    if let Some(index) = artifact.index {
+        return index.to_string();
+    }
+    "chunk".to_string()
+}
+
 fn print_task(json: bool, task: &Task) -> Result<ExitCode> {
     if json {
         crate::a2a::print_json(&TaskOutput {
@@ -330,8 +475,10 @@ fn serve_card(args: &A2aServeArgs) -> AgentCard {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::{
-        LOOPBACK_BIND_ERROR, client_from_parts, parse_loopback_bind, read_bearer_token, task_text,
+        LOOPBACK_BIND_ERROR, client_from_parts, parse_loopback_bind, read_bearer_token,
+        stream_limits, task_text,
     };
+    use vyane_protocol::A2aStreamLimits;
 
     #[test]
     fn missing_bearer_env_names_the_variable_and_not_a_value() {
@@ -465,5 +612,34 @@ mod tests {
     fn explicit_text_does_not_read_as_empty() {
         assert_eq!(task_text(Some("hello".to_string())).unwrap(), "hello");
         assert!(task_text(Some(String::new())).is_err());
+    }
+
+    #[test]
+    fn stream_caps_reject_zero_and_values_above_the_protocol_limit() {
+        let defaults = stream_limits(
+            vyane_protocol::DEFAULT_A2A_STREAM_MAX_EVENTS,
+            vyane_protocol::DEFAULT_A2A_STREAM_MAX_EVENT_BYTES,
+            vyane_protocol::DEFAULT_A2A_STREAM_MAX_TOTAL_BYTES,
+        )
+        .unwrap();
+        assert_eq!(defaults, A2aStreamLimits::default());
+
+        for (events, event_bytes, total) in [
+            (0, 10, 10),
+            (1, 0, 10),
+            (1, 10, 0),
+            (65_537, 10, 10),
+            (1, 200_001, 4_194_304),
+            (1, 10, 67_108_865),
+            (1, 100, 50),
+        ] {
+            let error = stream_limits(events, event_bytes, total).unwrap_err();
+            let text = error.to_string();
+            assert!(
+                text.contains("within the protocol limit"),
+                "{events}/{event_bytes}/{total}: {text}"
+            );
+            assert!(!text.contains("sk-"), "{text}");
+        }
     }
 }
