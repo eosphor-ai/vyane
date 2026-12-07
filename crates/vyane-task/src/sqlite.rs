@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 #[cfg(any(unix, windows))]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -728,8 +728,18 @@ pub(crate) fn enable_wal(connection: &Connection) -> Result<()> {
             }
             Err(error) => return Err(error.into()),
         }
-        match connection.pragma_update(None, "journal_mode", "WAL") {
-            Ok(()) => return Ok(()),
+        match connection
+            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0))
+        {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(mode) => {
+                return Err(TaskStoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    format!(
+                        "failed to enable SQLite WAL journal mode: active journal_mode is `{mode}`"
+                    ),
+                )));
+            }
             Err(rusqlite::Error::SqliteFailure(error, _))
                 if matches!(
                     error.code,
@@ -1268,6 +1278,14 @@ pub(crate) fn regular_database_file_exists(path: &Path) -> Result<bool> {
 /// Callers must already have rejected a missing path. The flags match
 /// [`open_database`] except the connection is read-only, so SQLite cannot
 /// create the main database file.
+///
+/// Sidecar checks run before `open_with_flags`. A read-only WAL connection may
+/// create a missing `-shm` while opening, and SQLite can also rewrite an
+/// existing sidecar's mode during that open. Checking first sees the at-rest
+/// state. The check is metadata-only: Unix uses [`validate_database_files`],
+/// and Windows uses [`validate_database_files_strict`] so a read-only open
+/// never tightens ACLs. Validating again after open would either reject
+/// SQLite's new `-shm` or, on Windows, write to it.
 pub(crate) fn open_readonly_database(path: &Path) -> Result<Connection> {
     #[cfg(unix)]
     {
@@ -1311,60 +1329,167 @@ pub(crate) fn acquire_op_lock(lock: &Mutex<()>) -> MutexGuard<'_, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+#[cfg(not(windows))]
 fn database_parent(path: &Path) -> &Path {
     path.parent()
         .filter(|value| !value.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
 }
 
-/// Key the process lock on the canonical parent directory plus file name.
-///
-/// `open` acquires this lock before `initialize`, so the database file itself
-/// may not exist yet. Ensuring and canonicalizing the parent collapses `.`,
-/// `..`, and relative vs absolute spellings while still rejecting symlink or
-/// junction ancestors before any directory creation or path normalization.
-///
-/// On Windows the file name is taken from the absolute path so Win32
-/// normalization (for example a trailing `.`) matches what SQLite opens. On
-/// Windows and macOS the key is then case-folded: their default file systems
-/// are case-insensitive, and `Task.db` and `task.db` must not get two
-/// mutexes for one physical file. A case-sensitive volume on those platforms
-/// only over-serializes distinct files, which is safe. Linux keeps the exact
-/// spelling.
-fn connection_lock_key(path: &Path) -> Result<PathBuf> {
+fn ends_with_path_separator(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
     #[cfg(windows)]
-    let path = &std::path::absolute(path)?;
-    let Some(file_name) = path.file_name() else {
-        return Err(TaskStoreError::InvalidInput(
-            "task database path must include a file name".into(),
-        ));
-    };
-    let parent = database_parent(path);
-    ensure_parent_directory(parent)?;
-    #[cfg(windows)]
-    let canonical_parent = std::fs::canonicalize(std::path::absolute(parent)?)?;
+    {
+        bytes.ends_with(b"\\") || bytes.ends_with(b"/")
+    }
     #[cfg(not(windows))]
-    let canonical_parent = std::fs::canonicalize(parent)?;
-    Ok(fold_lock_key_case(canonical_parent.join(file_name)))
-}
-
-/// Fold case for platforms whose default file systems are case-insensitive.
-///
-/// Folding through uppercase and then lowercase merges the special cases
-/// either direction alone misses (for example `ſ`/`s` and `K`/`k`); merging
-/// too much only serializes more, while merging too little would let two
-/// same-process connections overlap on one file.
-#[cfg(any(windows, target_os = "macos"))]
-fn fold_lock_key_case(key: PathBuf) -> PathBuf {
-    match key.into_os_string().into_string() {
-        Ok(text) => PathBuf::from(text.to_uppercase().to_lowercase()),
-        Err(raw) => PathBuf::from(raw),
+    {
+        bytes.ends_with(b"/")
     }
 }
 
+/// Normalize a task database path into a stable per-file lock key without
+/// creating directories or files on disk.
+///
+/// Canonicalizes the deepest existing ancestor and replays any not-yet-created
+/// trailing components, so `open` (before parent or file creation) and later
+/// opens share one key. `.` and `..` collapse, including `..` through a missing
+/// directory. On Windows, `std::path::absolute` plus a non-verbatim trailing
+/// dot/space trim match Win32 and SQLite; verbatim paths keep those characters
+/// because they name a different file. On Windows and macOS the key is then
+/// case-folded. Linux keeps the exact spelling. Parent creation stays in
+/// `prepare_database_path`, which runs only on the write path after this lock
+/// is held.
+fn connection_lock_key(path: &Path) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() || path.file_name().is_none() || ends_with_path_separator(path) {
+        return Err(TaskStoreError::InvalidInput(
+            "task database path must include a file name".into(),
+        ));
+    }
+    #[cfg(windows)]
+    let verbatim = is_windows_verbatim(path);
+    #[cfg(windows)]
+    if !verbatim && let Some(raw_name) = path.file_name() {
+        let _ = trim_windows_component(raw_name)?;
+    }
+    let absolute = std::path::absolute(path)?;
+    if absolute.file_name().is_none() || ends_with_path_separator(&absolute) {
+        return Err(TaskStoreError::InvalidInput(
+            "task database path must include a file name".into(),
+        ));
+    }
+    let mut cursor = absolute.as_path();
+    let mut tail = Vec::new();
+    let canonical_base = loop {
+        match std::fs::canonicalize(cursor) {
+            Ok(canonical) => break canonical,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                let Some(parent) = cursor.parent() else {
+                    return Err(error.into());
+                };
+                let component = cursor
+                    .components()
+                    .next_back()
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+                if matches!(component, Component::RootDir | Component::Prefix(_)) {
+                    return Err(error.into());
+                }
+                tail.push(component);
+                cursor = parent;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let mut resolved = canonical_base;
+    for component in tail.into_iter().rev() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                #[cfg(windows)]
+                if !verbatim {
+                    resolved.push(trim_windows_component(name)?);
+                    continue;
+                }
+                resolved.push(name);
+            }
+            Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    if resolved.file_name().is_none() {
+        return Err(TaskStoreError::InvalidInput(
+            "task database path must include a file name".into(),
+        ));
+    }
+    Ok(fold_lock_key_case(resolved))
+}
+
+#[cfg(windows)]
+fn is_windows_verbatim(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim()
+    )
+}
+
+#[cfg(windows)]
+fn trim_windows_component(name: &std::ffi::OsStr) -> Result<std::ffi::OsString> {
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+
+    let mut units: Vec<u16> = name.encode_wide().collect();
+    while matches!(units.last().copied(), Some(0x0020 | 0x002E)) {
+        units.pop();
+    }
+    if units.is_empty() {
+        return Err(TaskStoreError::InvalidInput(
+            "task database path must include a file name".into(),
+        ));
+    }
+    Ok(std::ffi::OsString::from_wide(&units))
+}
+
+#[cfg(windows)]
+fn fold_lock_key_case(path: PathBuf) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+
+    if let Some(utf8) = path.to_str() {
+        return PathBuf::from(utf8.to_lowercase());
+    }
+    let mut folded = Vec::new();
+    for unit in path.as_os_str().encode_wide() {
+        if let Some(ch) = char::from_u32(u32::from(unit)) {
+            let mut buf = [0_u16; 2];
+            for lower in ch.to_lowercase() {
+                folded.extend_from_slice(lower.encode_utf16(&mut buf));
+            }
+        } else {
+            folded.push(unit);
+        }
+    }
+    PathBuf::from(std::ffi::OsString::from_wide(&folded))
+}
+
+#[cfg(target_os = "macos")]
+fn fold_lock_key_case(path: PathBuf) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+
+    if let Some(utf8) = path.to_str() {
+        return PathBuf::from(utf8.to_lowercase());
+    }
+    let bytes = path.as_os_str().as_bytes().to_ascii_lowercase();
+    PathBuf::from(std::ffi::OsString::from_vec(bytes))
+}
+
 #[cfg(not(any(windows, target_os = "macos")))]
-fn fold_lock_key_case(key: PathBuf) -> PathBuf {
-    key
+fn fold_lock_key_case(path: PathBuf) -> PathBuf {
+    path
 }
 
 #[cfg(unix)]
@@ -3544,6 +3669,224 @@ mod tests {
         assert!(Arc::ptr_eq(
             &process_connection_lock(&plain).expect("lookup plain lock"),
             &process_connection_lock(&dotted).expect("lookup trailing-dot lock")
+        ));
+    }
+
+    #[test]
+    fn enable_wal_verifies_journal_mode_readback_and_fails_closed_when_unsupported() {
+        let memory = Connection::open_in_memory().expect("open in-memory sqlite connection");
+        let memory_err = enable_wal(&memory)
+            .expect_err("in-memory connection cannot enter WAL mode and must fail closed");
+        assert!(
+            matches!(
+                &memory_err,
+                TaskStoreError::Io(io) if io.kind() == std::io::ErrorKind::Unsupported
+            ),
+            "expected Unsupported Io error on in-memory WAL failure, got {memory_err:?}"
+        );
+        let memory_msg = memory_err.to_string();
+        assert!(
+            memory_msg.contains("WAL") && memory_msg.contains("memory"),
+            "error message must name WAL and the returned mode, got: {memory_msg}"
+        );
+
+        let temp = Connection::open("").expect("open anonymous temporary sqlite connection");
+        let temp_err = enable_wal(&temp)
+            .expect_err("anonymous temporary database cannot enter WAL mode and must fail closed");
+        assert!(
+            matches!(
+                &temp_err,
+                TaskStoreError::Io(io) if io.kind() == std::io::ErrorKind::Unsupported
+            ),
+            "expected Unsupported Io error on temporary db WAL failure, got {temp_err:?}"
+        );
+
+        let directory = crate::test_support::private_tempdir();
+        let db_path = directory.path().join("wal-readback.sqlite3");
+        {
+            let writer = Connection::open(&db_path).expect("create DELETE-mode sqlite file");
+            let mode: String = writer
+                .pragma_update_and_check(None, "journal_mode", "DELETE", |row| row.get(0))
+                .expect("set DELETE journal mode");
+            assert!(mode.eq_ignore_ascii_case("delete"));
+        }
+
+        let readonly = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .expect("open readonly DELETE-mode sqlite connection");
+        let readonly_err = enable_wal(&readonly)
+            .expect_err("read-only DELETE-mode connection must fail closed when enabling WAL");
+        assert!(
+            matches!(
+                &readonly_err,
+                TaskStoreError::Io(io) if io.kind() == std::io::ErrorKind::Unsupported
+            ) || matches!(&readonly_err, TaskStoreError::Sqlite(_)),
+            "expected fail-closed WAL error on readonly handle, got {readonly_err:?}"
+        );
+        drop(readonly);
+
+        let rw = Connection::open(&db_path).expect("open read-write sqlite connection");
+        enable_wal(&rw).expect("read-write disk database must enter WAL mode");
+        let applied: String = rw
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .expect("read back journal_mode");
+        assert!(
+            applied.eq_ignore_ascii_case("wal"),
+            "expected wal journal_mode after enable_wal, got `{applied}`"
+        );
+        enable_wal(&rw).expect("enable_wal must be idempotent once WAL is active");
+    }
+
+    #[test]
+    fn connection_lock_key_does_not_create_missing_parents_and_stays_stable() {
+        let directory = crate::test_support::private_tempdir();
+        let uncreated_nested = directory
+            .path()
+            .join("uncreated-a")
+            .join("uncreated-b")
+            .join("tasks.sqlite3");
+        let pre_create_key =
+            connection_lock_key(&uncreated_nested).expect("lock key for uncreated nested path");
+        assert!(
+            !directory.path().join("uncreated-a").exists(),
+            "connection_lock_key must not create directories on disk"
+        );
+        let _lock = process_connection_lock(&uncreated_nested).expect("lookup uncreated lock");
+        assert!(
+            !directory.path().join("uncreated-a").exists(),
+            "process_connection_lock must not create directories on disk"
+        );
+
+        let store = SqliteTaskStore::open(&uncreated_nested).expect("open nested task store");
+        assert!(
+            directory
+                .path()
+                .join("uncreated-a")
+                .join("uncreated-b")
+                .is_dir(),
+            "write-path open still creates the parent after the lock is held"
+        );
+        let post_create_key = connection_lock_key(&uncreated_nested)
+            .expect("lock key after nested database creation");
+        assert_eq!(
+            pre_create_key, post_create_key,
+            "lock key must remain stable before and after parent/file creation"
+        );
+        drop(store);
+
+        let direct = directory.path().join("tasks.sqlite3");
+        let dotted = directory.path().join(".").join("tasks.sqlite3");
+        let via_uncreated_parent = directory
+            .path()
+            .join("phantom")
+            .join("..")
+            .join("tasks.sqlite3");
+        assert_eq!(
+            connection_lock_key(&direct).expect("direct key"),
+            connection_lock_key(&dotted).expect("dotted key")
+        );
+        assert_eq!(
+            connection_lock_key(&direct).expect("direct key"),
+            connection_lock_key(&via_uncreated_parent).expect("parent-traversal key")
+        );
+        assert!(
+            !directory.path().join("phantom").exists(),
+            "parent traversal lookup must not create intermediate directories"
+        );
+
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let upper = directory.path().join("TASKS.SQLITE3");
+            let mixed = directory.path().join("Tasks.Sqlite3");
+            let uncreated_lower = directory.path().join("case-dir").join("tasks.sqlite3");
+            let uncreated_mixed = directory.path().join("Case-Dir").join("Tasks.Sqlite3");
+            assert_eq!(
+                connection_lock_key(&uncreated_lower).expect("uncreated lowercase nested key"),
+                connection_lock_key(&uncreated_mixed).expect("uncreated mixed-case nested key")
+            );
+            assert!(
+                !directory.path().join("case-dir").exists(),
+                "case-folded lookup must not create the missing parent"
+            );
+            assert_eq!(
+                connection_lock_key(&direct).expect("lowercase key"),
+                connection_lock_key(&upper).expect("uppercase key before file creation")
+            );
+            assert_eq!(
+                connection_lock_key(&direct).expect("lowercase key"),
+                connection_lock_key(&mixed).expect("mixed-case key before file creation")
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            let direct_key = connection_lock_key(&direct).expect("direct windows key");
+            let trailing_dot = directory.path().join("tasks.sqlite3.");
+            let trailing_dots = directory.path().join("tasks.sqlite3...");
+            let nested_trailing_dot = directory
+                .path()
+                .join("uncreated-dot.")
+                .join("tasks.sqlite3.");
+            let nested_clean = directory.path().join("uncreated-dot").join("tasks.sqlite3");
+            assert_eq!(
+                direct_key,
+                connection_lock_key(&trailing_dot).expect("trailing-dot alias key")
+            );
+            assert_eq!(
+                direct_key,
+                connection_lock_key(&trailing_dots).expect("multi-trailing-dot alias key")
+            );
+            assert_eq!(
+                connection_lock_key(&nested_clean).expect("nested clean key"),
+                connection_lock_key(&nested_trailing_dot).expect("nested trailing-dot key")
+            );
+            assert!(!directory.path().join("uncreated-dot").exists());
+
+            let canonical_dir = std::fs::canonicalize(directory.path()).expect("canonical dir");
+            let verbatim_direct = canonical_dir.join("tasks.sqlite3");
+            assert!(is_windows_verbatim(&verbatim_direct));
+            assert_eq!(
+                direct_key,
+                connection_lock_key(&verbatim_direct).expect("verbatim prefix alias key")
+            );
+
+            assert!(matches!(
+                connection_lock_key(&directory.path().join("...")),
+                Err(TaskStoreError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                connection_lock_key(&directory.path().join("   ")),
+                Err(TaskStoreError::InvalidInput(_))
+            ));
+        }
+
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let upper = directory.path().join("TASKS.SQLITE3");
+            assert_ne!(
+                connection_lock_key(&direct).expect("lowercase linux key"),
+                connection_lock_key(&upper).expect("uppercase linux key"),
+                "Linux must preserve exact case semantics in lock keys"
+            );
+        }
+
+        assert!(matches!(
+            connection_lock_key(Path::new("")),
+            Err(TaskStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            connection_lock_key(&directory.path().join("..")),
+            Err(TaskStoreError::InvalidInput(_))
+        ));
+        let trailing_sep =
+            PathBuf::from(format!("{}{}", direct.display(), std::path::MAIN_SEPARATOR));
+        assert!(matches!(
+            connection_lock_key(&trailing_sep),
+            Err(TaskStoreError::InvalidInput(_))
         ));
     }
 }

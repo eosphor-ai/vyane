@@ -23,7 +23,7 @@
 //! lists enabled schedules whose next due time has passed and that have room
 //! for another run. [`SqliteDispatchStore::list_schedules_readonly`] lists every
 //! schedule for one owner, including disabled and busy rows, without creating a
-//! missing database file. [`SqliteDispatchStore::mark_triggered`] atomically counts
+//! missing database file or its parent directories. [`SqliteDispatchStore::mark_triggered`] atomically counts
 //! one run and moves the next due time past `now`; missed intervals are
 //! skipped rather than replayed. With `max_concurrency = 1` a schedule is
 //! non-reentrant until [`SqliteDispatchStore::finish_run`] is called.
@@ -577,8 +577,9 @@ impl SqliteDispatchStore {
     ) -> Result<Vec<ScheduleRecord>> {
         validate_text("owner", owner, MAX_ID_BYTES)?;
         let path = path.as_ref();
-        // Absence is decided before the process lock. Taking that lock resolves
-        // the parent directory, which would create a missing parent.
+        // A missing file is an empty list, before any lock. Lock-key
+        // normalization does not create parents, so a file that disappears
+        // after this check still cannot recreate its directory.
         if !regular_database_file_exists(path)? {
             return Ok(Vec::new());
         }
@@ -1411,6 +1412,87 @@ mod tests {
             SqliteDispatchStore::list_schedules_readonly(directory.path(), "local").unwrap_err();
         assert!(matches!(error, TaskStoreError::InvalidInput(_)));
         assert!(error.to_string().contains("regular file"));
+    }
+
+    #[test]
+    fn list_schedules_readonly_does_not_create_missing_nested_parents() {
+        let directory = crate::test_support::private_tempdir();
+        let nested = directory
+            .path()
+            .join("missing-a")
+            .join("missing-b")
+            .join("dispatch.sqlite3");
+
+        let listed = SqliteDispatchStore::list_schedules_readonly(&nested, "local").unwrap();
+        assert!(listed.is_empty());
+        assert!(
+            !directory.path().join("missing-a").exists(),
+            "read-only list must not create a missing nested parent"
+        );
+
+        // The race after the file was observed: the parent is already gone
+        // when the process lock is taken. That lookup must not recreate it.
+        let _lock = process_connection_lock(&nested).unwrap();
+        assert!(
+            !directory.path().join("missing-a").exists(),
+            "lock lookup must not recreate a deleted parent"
+        );
+        assert!(!nested.exists());
+    }
+
+    #[test]
+    fn list_schedules_readonly_tolerates_a_missing_wal_index() {
+        let directory = crate::test_support::private_tempdir();
+        let path = directory.path().join("dispatch.sqlite3");
+        let store = SqliteDispatchStore::open(&path).unwrap();
+        drop(store);
+
+        let mut shared_memory = path.as_os_str().to_os_string();
+        shared_memory.push("-shm");
+        let shared_memory = std::path::PathBuf::from(shared_memory);
+        let _ = std::fs::remove_file(&shared_memory);
+
+        assert!(
+            SqliteDispatchStore::list_schedules_readonly(&path, "local")
+                .unwrap()
+                .is_empty()
+        );
+
+        let store = SqliteDispatchStore::open(&path).unwrap();
+        let created = store
+            .create_schedule("local", ScheduleSpec::new("later", 60, at(0)), at(1))
+            .unwrap();
+        assert_eq!(created.id, "later");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_schedules_readonly_rejects_unsafe_sidecars_without_repairing_them() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let directory = crate::test_support::private_tempdir();
+        let path = directory.path().join("dispatch.sqlite3");
+        SqliteDispatchStore::open(&path).unwrap();
+
+        let mut wal = path.as_os_str().to_os_string();
+        wal.push("-wal");
+        let wal = std::path::PathBuf::from(wal);
+        if !wal.exists() {
+            std::fs::write(&wal, b"wal-fixture").unwrap();
+        }
+        std::fs::set_permissions(&wal, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let error = SqliteDispatchStore::list_schedules_readonly(&path, "local").unwrap_err();
+        assert_eq!(error.as_str(), "invalid_input");
+        assert_eq!(
+            std::fs::symlink_metadata(&wal)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o644,
+            "read-only sidecar validation must not repair permissions"
+        );
     }
 
     #[test]
