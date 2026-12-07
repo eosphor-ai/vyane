@@ -1080,3 +1080,300 @@ fn schedule_state_survives_restart() {
     // re-enter a run that is still going.
     assert!(store.due_schedules(OWNER, at(120), 10).unwrap().is_empty());
 }
+
+// ----- read-only schedule listing -------------------------------------------
+
+#[test]
+fn list_schedules_readonly_missing_file_is_empty_and_creates_nothing() {
+    let directory = common::private_tempdir();
+    let missing = directory.path().join("absent").join("dispatch.sqlite3");
+
+    let listed = SqliteDispatchStore::list_schedules_readonly(&missing, OWNER).unwrap();
+    assert!(listed.is_empty());
+    assert!(!missing.exists());
+    assert!(!missing.parent().expect("parent").exists());
+
+    let error = SqliteDispatchStore::list_schedules_readonly(&missing, "").unwrap_err();
+    assert!(matches!(error, TaskStoreError::InvalidInput(_)));
+    assert!(!missing.parent().expect("parent").exists());
+
+    let error = SqliteDispatchStore::list_schedules_readonly(directory.path(), OWNER).unwrap_err();
+    assert_eq!(error.as_str(), "invalid_input");
+}
+
+#[test]
+fn list_schedules_readonly_empty_database_stays_empty_and_writable() {
+    let directory = common::private_tempdir();
+    let path = directory.path().join("dispatch.sqlite3");
+    let store = SqliteDispatchStore::open(&path).unwrap();
+
+    assert!(
+        SqliteDispatchStore::list_schedules_readonly(&path, OWNER)
+            .unwrap()
+            .is_empty()
+    );
+    let created = store
+        .create_schedule(OWNER, ScheduleSpec::new("later", 60, at(0)), at(1))
+        .unwrap();
+    assert_eq!(
+        SqliteDispatchStore::list_schedules_readonly(&path, OWNER).unwrap(),
+        vec![created]
+    );
+}
+
+#[test]
+fn list_schedules_readonly_orders_full_records_by_id() {
+    let directory = common::private_tempdir();
+    let path = directory.path().join("dispatch#1.sqlite3");
+    let store = SqliteDispatchStore::open(&path).unwrap();
+    let zeta = store
+        .create_schedule(OWNER, ScheduleSpec::new("zeta", 60, at(100)), at(0))
+        .unwrap();
+    let mut disabled = ScheduleSpec::new("alpha", 30, at(0));
+    disabled.enabled = false;
+    disabled.max_concurrency = 2;
+    let alpha = store.create_schedule(OWNER, disabled, at(0)).unwrap();
+    let busy = store
+        .create_schedule(OWNER, ScheduleSpec::new("busy", 60, at(0)), at(0))
+        .unwrap();
+    let busy = store
+        .mark_triggered(OWNER, "busy", busy.revision, at(0))
+        .unwrap();
+    store
+        .create_schedule("other", ScheduleSpec::new("hidden", 60, at(0)), at(0))
+        .unwrap();
+
+    let listed = SqliteDispatchStore::list_schedules_readonly(&path, OWNER).unwrap();
+    assert_eq!(listed, vec![alpha, busy.clone(), zeta]);
+    assert!(!listed[0].enabled);
+    assert_eq!(listed[0].max_concurrency, 2);
+    assert_eq!(listed[1].in_flight, 1);
+    assert_eq!(listed[1].trigger_count, 1);
+    assert_eq!(listed[1].last_triggered_at, Some(at(0)));
+    assert_eq!(listed[1].revision, busy.revision);
+    assert_eq!(listed[2].interval_secs, 60);
+    assert_eq!(listed[2].next_due_at, at(100));
+    assert!(listed.iter().all(|row| row.owner == OWNER));
+
+    let reopened = SqliteDispatchStore::open(&path).unwrap();
+    assert_eq!(
+        SqliteDispatchStore::list_schedules_readonly(&path, OWNER).unwrap(),
+        vec![
+            reopened.get_schedule(OWNER, "alpha").unwrap().unwrap(),
+            reopened.get_schedule(OWNER, "busy").unwrap().unwrap(),
+            reopened.get_schedule(OWNER, "zeta").unwrap().unwrap(),
+        ]
+    );
+}
+
+#[test]
+fn list_schedules_readonly_rejects_schema_mismatch_and_damage() {
+    let directory = common::private_tempdir();
+    let path = directory.path().join("dispatch.sqlite3");
+    SqliteDispatchStore::open(&path).unwrap();
+
+    {
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .pragma_update(None, "user_version", 0_i64)
+            .unwrap();
+    }
+    let error = SqliteDispatchStore::list_schedules_readonly(&path, OWNER).unwrap_err();
+    assert_eq!(error.as_str(), "corrupt_data");
+    assert!(error.to_string().contains("schema"));
+
+    {
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .pragma_update(None, "user_version", DISPATCH_SCHEMA_VERSION + 1)
+            .unwrap();
+    }
+    let error = SqliteDispatchStore::list_schedules_readonly(&path, OWNER).unwrap_err();
+    assert_eq!(error.as_str(), "unsupported_schema");
+    let connection = Connection::open(&path).unwrap();
+    let version: i64 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, i64::from(DISPATCH_SCHEMA_VERSION + 1));
+    drop(connection);
+
+    let damaged = directory.path().join("damaged.sqlite3");
+    SqliteDispatchStore::open(&damaged).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&damaged)
+        .unwrap();
+    std::io::Write::write_all(&mut file, b"not a sqlite database").unwrap();
+    drop(file);
+    let before = std::fs::read(&damaged).unwrap();
+    let error = SqliteDispatchStore::list_schedules_readonly(&damaged, OWNER).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            TaskStoreError::Sqlite(_) | TaskStoreError::CorruptData(_)
+        ),
+        "{error}"
+    );
+    assert_eq!(std::fs::read(&damaged).unwrap(), before);
+
+    let tasks = directory.path().join("tasks.sqlite3");
+    SqliteTaskStore::open(&tasks).unwrap();
+    let error = SqliteDispatchStore::list_schedules_readonly(&tasks, OWNER).unwrap_err();
+    assert_eq!(error.as_str(), "corrupt_data");
+    assert!(error.to_string().contains("not a dispatch database"));
+}
+
+#[cfg(unix)]
+#[test]
+fn list_schedules_readonly_rejects_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let directory = common::private_tempdir();
+    let real_parent = directory.path().join("real");
+    let db = real_parent.join("dispatch.sqlite3");
+    SqliteDispatchStore::open(&db).unwrap();
+
+    let link = directory.path().join("dispatch-link.sqlite3");
+    symlink(&db, &link).unwrap();
+    let error = SqliteDispatchStore::list_schedules_readonly(&link, OWNER).unwrap_err();
+    assert_eq!(error.as_str(), "invalid_input");
+    assert!(error.to_string().contains("symlink"));
+
+    let linked_parent = directory.path().join("linked");
+    symlink(&real_parent, &linked_parent).unwrap();
+    let error =
+        SqliteDispatchStore::list_schedules_readonly(linked_parent.join("dispatch.sqlite3"), OWNER)
+            .unwrap_err();
+    assert_eq!(error.as_str(), "invalid_input");
+    assert!(db.is_file());
+}
+
+#[cfg(windows)]
+#[test]
+fn list_schedules_readonly_rejects_junctions() {
+    let directory = common::private_tempdir();
+    let real_parent = directory.path().join("real");
+    let db = real_parent.join("dispatch.sqlite3");
+    SqliteDispatchStore::open(&db).unwrap();
+
+    let junction = directory.path().join("junction");
+    let output = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&real_parent)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "mklink /J failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let error = SqliteDispatchStore::list_schedules_readonly(&junction, OWNER).unwrap_err();
+    assert_eq!(error.as_str(), "invalid_input");
+    let error =
+        SqliteDispatchStore::list_schedules_readonly(junction.join("dispatch.sqlite3"), OWNER)
+            .unwrap_err();
+    assert_eq!(error.as_str(), "invalid_input");
+    assert!(db.is_file());
+    let _ = std::fs::remove_dir(&junction);
+}
+
+#[test]
+fn list_schedules_readonly_alternates_with_writes_without_deadlock() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let directory = common::private_tempdir();
+    let direct = directory.path().join("dispatch.sqlite3");
+    let aliased = directory.path().join(".").join("dispatch.sqlite3");
+    let store = SqliteDispatchStore::open(&direct).unwrap();
+    store
+        .create_schedule(OWNER, ScheduleSpec::new("a", 60, at(0)), at(0))
+        .unwrap();
+    store
+        .create_schedule(OWNER, ScheduleSpec::new("b", 30, at(0)), at(0))
+        .unwrap();
+    let busy = store
+        .create_schedule(OWNER, ScheduleSpec::new("busy", 60, at(0)), at(0))
+        .unwrap();
+    store
+        .mark_triggered(OWNER, "busy", busy.revision, at(0))
+        .unwrap();
+    drop(store);
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let direct_for_worker = direct.clone();
+    let aliased_for_worker = aliased.clone();
+    let worker = thread::spawn(move || {
+        let threads = 6;
+        let barrier = Arc::new(Barrier::new(threads));
+        std::thread::scope(|scope| {
+            for index in 0..threads {
+                let barrier = Arc::clone(&barrier);
+                let direct = direct_for_worker.clone();
+                let aliased = aliased_for_worker.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    let writer =
+                        SqliteDispatchStore::open(if index % 2 == 0 { &direct } else { &aliased })
+                            .unwrap();
+                    for step in 0..20 {
+                        if index < 3 {
+                            let path = if step % 2 == 0 { &direct } else { &aliased };
+                            let rows =
+                                SqliteDispatchStore::list_schedules_readonly(path, OWNER).unwrap();
+                            assert!(rows.len() >= 3, "{}", rows.len());
+                            assert!(rows.windows(2).all(|pair| pair[0].id <= pair[1].id));
+                            assert!(rows.iter().any(|row| row.id == "a" && row.owner == OWNER));
+                            assert!(rows.iter().any(|row| row.id == "b"));
+                            assert!(rows.iter().any(|row| row.id == "busy"));
+                        } else if index == 3 {
+                            let id = format!("job-{step}");
+                            let lease = writer.claim(OWNER, &id, "holder", TTL, at(step)).unwrap();
+                            writer
+                                .heartbeat(OWNER, &id, "holder", lease.lease_epoch, TTL, at(step))
+                                .unwrap();
+                            writer
+                                .release(OWNER, &id, "holder", lease.lease_epoch, at(step))
+                                .unwrap();
+                        } else if index == 4 {
+                            let current = writer.get_schedule(OWNER, "busy").unwrap().unwrap();
+                            if current.in_flight == 0 {
+                                let now = current.next_due_at.max(at(step));
+                                writer
+                                    .mark_triggered(OWNER, "busy", current.revision, now)
+                                    .unwrap();
+                            } else {
+                                writer.finish_run(OWNER, "busy", at(step)).unwrap();
+                            }
+                        } else {
+                            let id = format!("mixed-{step}");
+                            writer.claim(OWNER, &id, "holder", TTL, at(step)).unwrap();
+                            let rows = SqliteDispatchStore::list_schedules_readonly(&direct, OWNER)
+                                .unwrap();
+                            assert!(rows.iter().any(|row| row.id == "a"));
+                        }
+                    }
+                });
+            }
+        });
+        done_tx.send(()).unwrap();
+    });
+
+    match done_rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(()) => worker.join().unwrap(),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            panic!("readonly schedule list deadlocked with claim or schedule writes")
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            worker.join().expect("schedule list worker panicked");
+        }
+    }
+
+    let listed = SqliteDispatchStore::list_schedules_readonly(&aliased, OWNER).unwrap();
+    let ids: Vec<_> = listed.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(ids, vec!["a", "b", "busy"]);
+    assert!(listed.windows(2).all(|pair| pair[0].id <= pair[1].id));
+}
