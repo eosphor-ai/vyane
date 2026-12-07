@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::File;
 use std::ops::{Deref, DerefMut};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 #[cfg(any(unix, windows))]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -5233,7 +5233,7 @@ fn open_database(path: &Path) -> Result<Connection> {
 }
 
 fn process_connection_lock(path: &Path) -> Result<Arc<Mutex<()>>> {
-    let key = connection_lock_key(path)?;
+    let key = canonical_lock_key(path)?;
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
     let mut locks = LOCKS
         .get_or_init(|| Mutex::new(HashMap::new()))
@@ -5252,39 +5252,110 @@ fn process_connection_lock(path: &Path) -> Result<Arc<Mutex<()>>> {
     Ok(lock)
 }
 
-/// Key the process lock on the canonical parent plus the file name.
+/// Normalize an agent database path into a stable per-file lock key without
+/// creating directories or files on disk.
 ///
-/// `open_with_clock` takes this lock before `initialize`, so the database file
-/// may not exist yet. Creating the parent and canonicalizing it still collapses
-/// `.` / `..` and relative vs absolute spellings. Symlink aliases are rejected
-/// later by `reject_symlink_components`. A failed normalization is returned as
-/// a store error; the raw path is never used as a fallback.
-///
-/// On Windows the path is first made absolute, which applies the Win32 rules
-/// that strip trailing dots and spaces from every component, so `x.sqlite3.`
-/// and `x.sqlite3` share a key. On Windows and macOS the key is then
-/// case-folded so case-varied spellings of one file share a mutex whether or
-/// not the file exists yet. Other platforms keep exact-case keys.
-fn connection_lock_key(path: &Path) -> Result<PathBuf> {
-    if path.file_name().is_none() {
+/// Canonicalizes the deepest existing ancestor and replays any not-yet-created
+/// trailing components so `open` (before file/parent creation) and subsequent
+/// `open` calls (after creation) map to the same shard key. On Windows,
+/// non-verbatim DOS trailing dots and spaces are normalized to match Win32 and
+/// SQLite path resolution. On Windows and macOS, the key is case-folded so
+/// case-varied spellings of the same file share one mutex while Linux retains
+/// exact case sensitivity. Parent directories are created later, by
+/// `initialize` while it holds this lock, never during key resolution.
+fn canonical_lock_key(path: &Path) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() || path.file_name().is_none() {
         return Err(AgentStoreError::InvalidInput(
             "agent database path must include a file name".into(),
         ));
     }
     #[cfg(windows)]
-    let absolute = std::path::absolute(path)?;
+    let verbatim = is_windows_verbatim(path);
     #[cfg(windows)]
-    let path = absolute.as_path();
-    let Some(file_name) = path.file_name() else {
+    if !verbatim && let Some(raw_name) = path.file_name() {
+        let _ = trim_windows_component(raw_name)?;
+    }
+    let absolute = std::path::absolute(path)?;
+    if absolute.file_name().is_none() {
         return Err(AgentStoreError::InvalidInput(
             "agent database path must include a file name".into(),
         ));
+    }
+    let mut cursor = absolute.as_path();
+    let mut tail = Vec::new();
+    let canonical_base = loop {
+        match std::fs::canonicalize(cursor) {
+            Ok(canonical) => break canonical,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                let Some(parent) = cursor.parent() else {
+                    return Err(error.into());
+                };
+                let component = cursor
+                    .components()
+                    .next_back()
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+                if matches!(component, Component::RootDir | Component::Prefix(_)) {
+                    return Err(error.into());
+                }
+                tail.push(component);
+                cursor = parent;
+            }
+            Err(error) => return Err(error.into()),
+        }
     };
-    let parent = database_parent(path);
-    ensure_parent_directory(parent)?;
-    Ok(fold_lock_key_case(
-        std::fs::canonicalize(parent)?.join(file_name),
-    ))
+    let mut resolved = canonical_base;
+    for component in tail.into_iter().rev() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                #[cfg(windows)]
+                if !verbatim {
+                    resolved.push(trim_windows_component(name)?);
+                    continue;
+                }
+                resolved.push(name);
+            }
+            Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    if resolved.file_name().is_none() {
+        return Err(AgentStoreError::InvalidInput(
+            "agent database path must include a file name".into(),
+        ));
+    }
+    Ok(fold_lock_key_case(resolved))
+}
+
+#[cfg(windows)]
+fn is_windows_verbatim(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim()
+    )
+}
+
+#[cfg(windows)]
+fn trim_windows_component(name: &std::ffi::OsStr) -> Result<std::ffi::OsString> {
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+
+    let mut units: Vec<u16> = name.encode_wide().collect();
+    while matches!(units.last().copied(), Some(0x0020 | 0x002E)) {
+        units.pop();
+    }
+    if units.is_empty() {
+        return Err(AgentStoreError::InvalidInput(
+            "agent database path must include a file name".into(),
+        ));
+    }
+    Ok(std::ffi::OsString::from_wide(&units))
 }
 
 #[cfg(windows)]
@@ -6312,20 +6383,67 @@ mod lock_key_tests {
             .join("uncreated")
             .join("nested")
             .join("agents.sqlite3");
-        let before = connection_lock_key(&path).unwrap();
+        let before = canonical_lock_key(&path).unwrap();
+        assert!(
+            !directory.path().join("uncreated").exists(),
+            "lock key resolution must not create directories"
+        );
         let store = SqliteAgentStore::open(&path).unwrap();
-        let after = connection_lock_key(&path).unwrap();
+        let after = canonical_lock_key(&path).unwrap();
         assert_eq!(before, after);
         drop(store);
 
         assert!(matches!(
-            connection_lock_key(Path::new("")),
+            canonical_lock_key(Path::new("")),
             Err(AgentStoreError::InvalidInput(_))
         ));
         assert!(matches!(
-            connection_lock_key(&directory.path().join("..")),
+            canonical_lock_key(&directory.path().join("..")),
             Err(AgentStoreError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn lock_key_resolution_never_writes_to_the_filesystem() {
+        let directory = private_tempdir();
+        let deep = directory
+            .path()
+            .join("missing-a")
+            .join("missing-b")
+            .join("missing-c")
+            .join("agents.sqlite3");
+        let via_phantom = directory
+            .path()
+            .join("phantom")
+            .join("..")
+            .join("agents.sqlite3");
+        let direct = directory.path().join("agents.sqlite3");
+
+        let deep_key = canonical_lock_key(&deep).unwrap();
+        let _ = process_connection_lock(&deep).unwrap();
+        assert_eq!(
+            canonical_lock_key(&via_phantom).unwrap(),
+            canonical_lock_key(&direct).unwrap()
+        );
+        assert!(!directory.path().join("missing-a").exists());
+        assert!(!directory.path().join("phantom").exists());
+        assert!(!direct.exists());
+        assert_eq!(
+            std::fs::read_dir(directory.path()).unwrap().count(),
+            0,
+            "lock key resolution must leave the directory untouched"
+        );
+
+        let store = SqliteAgentStore::open(&deep).unwrap();
+        assert_eq!(deep_key, canonical_lock_key(&deep).unwrap());
+        assert!(
+            directory
+                .path()
+                .join("missing-a")
+                .join("missing-b")
+                .is_dir()
+        );
+        drop(store);
     }
 
     #[test]
@@ -6336,10 +6454,10 @@ mod lock_key_tests {
         let mixed_parent = directory.path().join("Parent").join("agents.sqlite3");
         let lower_parent = directory.path().join("parent").join("agents.sqlite3");
 
-        let lower_before = connection_lock_key(&lower).unwrap();
-        let upper_before = connection_lock_key(&upper).unwrap();
-        let mixed_parent_key = connection_lock_key(&mixed_parent).unwrap();
-        let lower_parent_key = connection_lock_key(&lower_parent).unwrap();
+        let lower_before = canonical_lock_key(&lower).unwrap();
+        let upper_before = canonical_lock_key(&upper).unwrap();
+        let mixed_parent_key = canonical_lock_key(&mixed_parent).unwrap();
+        let lower_parent_key = canonical_lock_key(&lower_parent).unwrap();
 
         if cfg!(any(windows, target_os = "macos")) {
             assert_eq!(lower_before, upper_before, "uncreated case alias");
@@ -6348,8 +6466,8 @@ mod lock_key_tests {
             let store = SqliteAgentStore::open(&upper).unwrap();
             let alias = SqliteAgentStore::open(&lower).unwrap();
             assert!(Arc::ptr_eq(&store.op_lock, &alias.op_lock));
-            assert_eq!(lower_before, connection_lock_key(&lower).unwrap());
-            assert_eq!(lower_before, connection_lock_key(&upper).unwrap());
+            assert_eq!(lower_before, canonical_lock_key(&lower).unwrap());
+            assert_eq!(lower_before, canonical_lock_key(&upper).unwrap());
         } else {
             assert_ne!(lower_before, upper_before, "exact-case keys on Linux");
 
@@ -6361,25 +6479,51 @@ mod lock_key_tests {
 
     #[cfg(windows)]
     #[test]
-    fn lock_key_collapses_windows_trailing_dot_aliases() {
+    fn lock_key_collapses_windows_trailing_dot_space_and_verbatim_aliases() {
         let directory = private_tempdir();
         let plain = directory.path().join("agents.sqlite3");
         let dotted_file = directory.path().join("agents.sqlite3.");
-        let dotted_parent = directory.path().join("nested.").join("agents.sqlite3");
-        let plain_parent = directory.path().join("nested").join("agents.sqlite3");
+        let dotted_files = directory.path().join("agents.sqlite3...");
+        let spaced_file = directory.path().join("agents.sqlite3 ");
+        let dot_space_file = directory.path().join("agents.sqlite3. ");
+        let canonical_dir = std::fs::canonicalize(directory.path()).unwrap();
+        let verbatim = canonical_dir.join("agents.sqlite3");
+        assert!(is_windows_verbatim(&verbatim));
 
-        assert_eq!(
-            connection_lock_key(&plain).unwrap(),
-            connection_lock_key(&dotted_file).unwrap()
-        );
-        assert_eq!(
-            connection_lock_key(&plain_parent).unwrap(),
-            connection_lock_key(&dotted_parent).unwrap()
-        );
+        let plain_key = canonical_lock_key(&plain).unwrap();
+        for alias in [&dotted_file, &dotted_files, &spaced_file, &dot_space_file] {
+            assert_eq!(plain_key, canonical_lock_key(alias).unwrap(), "{alias:?}");
+        }
+        assert_eq!(plain_key, canonical_lock_key(&verbatim).unwrap());
+
+        let plain_parent = directory.path().join("nested").join("agents.sqlite3");
+        let dotted_parent = directory.path().join("NeStEd.").join("AGENTS.sqlite3.");
+        let spaced_parent = directory.path().join("nested ").join("agents.sqlite3 ");
+        let parent_key = canonical_lock_key(&plain_parent).unwrap();
+        assert_eq!(parent_key, canonical_lock_key(&dotted_parent).unwrap());
+        assert_eq!(parent_key, canonical_lock_key(&spaced_parent).unwrap());
+        assert!(!directory.path().join("nested").exists());
 
         let store = SqliteAgentStore::open(&plain).unwrap();
-        let alias = process_connection_lock(&dotted_file).unwrap();
-        assert!(Arc::ptr_eq(&store.op_lock, &alias));
+        for alias in [&dotted_file, &spaced_file, &verbatim] {
+            let lock = process_connection_lock(alias).unwrap();
+            assert!(Arc::ptr_eq(&store.op_lock, &lock), "{alias:?}");
+        }
+        assert_eq!(plain_key, canonical_lock_key(&dotted_file).unwrap());
+
+        let parent_store = SqliteAgentStore::open(&plain_parent).unwrap();
+        let parent_alias = process_connection_lock(&dotted_parent).unwrap();
+        assert!(Arc::ptr_eq(&parent_store.op_lock, &parent_alias));
+        assert_eq!(parent_key, canonical_lock_key(&spaced_parent).unwrap());
+
+        assert!(matches!(
+            canonical_lock_key(&directory.path().join("...")),
+            Err(AgentStoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            canonical_lock_key(&directory.path().join(" . ")),
+            Err(AgentStoreError::InvalidInput(_))
+        ));
     }
 
     #[test]
