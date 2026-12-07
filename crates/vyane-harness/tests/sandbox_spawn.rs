@@ -7,12 +7,15 @@
 #![allow(clippy::unwrap_used)]
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
-#[cfg(not(target_os = "macos"))]
+use tokio_util::sync::CancellationToken;
 use vyane_core::error::ErrorKind;
-use vyane_harness::CommandSpec;
 use vyane_harness::sandbox::SandboxWrapConfig;
 use vyane_harness::sandbox::seatbelt::SeatbeltPolicy;
+use vyane_harness::{CommandSpec, ResidentChild};
+
+const RESIDENT_GRACE: Duration = Duration::from_secs(60);
 
 const ARG_SECRET: &str = "argv-secret-hunter2";
 const ENV_SECRET: &str = "env-secret-hunter2";
@@ -104,6 +107,24 @@ fn assert_no_secret(text: &str) {
     assert!(!text.contains("hunter2"), "{text}");
 }
 
+async fn finish_resident(
+    command: HostCommand,
+    sandbox: Option<&SandboxWrapConfig>,
+    cwd: Option<&std::path::Path>,
+) -> vyane_core::error::Result<vyane_harness::CommandOutput> {
+    ResidentChild::spawn_with_sandbox(
+        &command.program,
+        &command.args,
+        cwd,
+        &command.env,
+        &CancellationToken::new(),
+        sandbox,
+    )
+    .await?
+    .collect_output(RESIDENT_GRACE)
+    .await
+}
+
 #[tokio::test]
 async fn default_and_disabled_spawns_run_the_original_command() {
     for sandbox in [None, Some(SandboxWrapConfig::disabled())] {
@@ -136,6 +157,38 @@ async fn default_and_disabled_spawns_run_the_original_command() {
 
 #[cfg(not(target_os = "macos"))]
 #[tokio::test]
+async fn resident_enabled_strict_sandbox_does_not_spawn_on_this_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("ran.txt");
+    let mut command = host_write();
+    command
+        .env
+        .insert("SECRET_TOKEN".into(), ENV_SECRET.to_string());
+    let config = SandboxWrapConfig::enabled(SeatbeltPolicy::new(dir.path()));
+    let err = ResidentChild::spawn_with_sandbox(
+        &command.program,
+        &command.args,
+        Some(dir.path()),
+        &command.env,
+        &CancellationToken::new(),
+        Some(&config),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Unsupported, "{}", err.message);
+    assert!(
+        err.message.contains("seatbelt") || err.message.contains("not supported"),
+        "{}",
+        err.message
+    );
+    assert!(!marker.exists(), "child ran despite the sandbox refusal");
+    assert_no_secret(&err.message);
+    assert_no_secret(&err.to_string());
+    assert!(err.source.is_none());
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
 async fn enabled_strict_sandbox_does_not_spawn_on_this_host() {
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("ran.txt");
@@ -154,6 +207,107 @@ async fn enabled_strict_sandbox_does_not_spawn_on_this_host() {
         err.message
     );
     assert!(!marker.exists(), "child ran despite the sandbox refusal");
+    assert_no_secret(&err.message);
+    assert_no_secret(&err.to_string());
+    assert!(err.source.is_none());
+}
+
+#[tokio::test]
+async fn resident_default_and_disabled_spawns_run_the_original_command() {
+    for sandbox in [None, Some(SandboxWrapConfig::disabled())] {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran.txt");
+        let mut command = host_write();
+        command
+            .env
+            .insert("SECRET_TOKEN".into(), ENV_SECRET.to_string());
+        let output = finish_resident(command, sandbox.as_ref(), Some(dir.path()))
+            .await
+            .unwrap();
+        assert_eq!(output.exit_code, 0, "stderr={}", output.stderr);
+        assert!(
+            marker.is_file(),
+            "passthrough resident child did not run; stdout={} stderr={}",
+            output.stdout,
+            output.stderr
+        );
+        let echoed = finish_resident(host_echo("vyane-sandbox-spawn-ok"), sandbox.as_ref(), None)
+            .await
+            .unwrap();
+        assert_eq!(echoed.exit_code, 0, "stderr={}", echoed.stderr);
+        assert!(
+            echoed.stdout.contains("vyane-sandbox-spawn-ok"),
+            "stdout={}",
+            echoed.stdout
+        );
+    }
+}
+
+#[tokio::test]
+async fn resident_enabled_sandbox_rejects_invalid_argv_before_spawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("ran.txt");
+    let mut command = host_write();
+    command.args.push(format!("{ARG_SECRET}\0"));
+    command
+        .env
+        .insert("SECRET_TOKEN".into(), ENV_SECRET.to_string());
+    let config = SandboxWrapConfig::enabled(SeatbeltPolicy::new(dir.path()));
+    let err = ResidentChild::spawn_with_sandbox(
+        &command.program,
+        &command.args,
+        Some(dir.path()),
+        &command.env,
+        &CancellationToken::new(),
+        Some(&config),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Config, "{}", err.message);
+    assert!(
+        err.message.contains("argument") && err.message.contains("NUL"),
+        "{}",
+        err.message
+    );
+    assert!(!marker.exists(), "child ran despite the invalid command");
+    assert_no_secret(&err.message);
+    assert_no_secret(&err.to_string());
+    assert!(err.source.is_none());
+}
+
+#[tokio::test]
+async fn resident_enabled_invalid_policy_does_not_spawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("ran.txt");
+    let mut command = host_write();
+    command
+        .env
+        .insert("SECRET_TOKEN".into(), ENV_SECRET.to_string());
+    let config = SandboxWrapConfig::enabled(
+        SeatbeltPolicy::new(dir.path()).writable_root(dir.path().join("extra")),
+    );
+    let err = ResidentChild::spawn_with_sandbox(
+        &command.program,
+        &command.args,
+        Some(dir.path()),
+        &command.env,
+        &CancellationToken::new(),
+        Some(&config),
+    )
+    .await
+    .unwrap_err();
+    #[cfg(target_os = "macos")]
+    assert_eq!(err.kind, ErrorKind::Config, "{}", err.message);
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{}", err.message);
+        assert!(
+            err.message.contains("seatbelt") || err.message.contains("not supported"),
+            "{}",
+            err.message
+        );
+    }
+    assert!(!marker.exists(), "child ran despite the policy refusal");
     assert_no_secret(&err.message);
     assert_no_secret(&err.to_string());
     assert!(err.source.is_none());
@@ -242,6 +396,61 @@ mod macos {
             .spawn()
             .await
             .unwrap();
+        assert_ne!(write.exit_code, 0, "read-only workspace accepted a write");
+        assert!(!created.exists(), "sandboxed touch created a file");
+        assert_no_secret(&write.stdout);
+        assert_no_secret(&write.stderr);
+    }
+
+    async fn finish_sandboxed(
+        layout: &Layout,
+        program: &str,
+        args: &[&str],
+    ) -> vyane_harness::CommandOutput {
+        let spec = sandboxed(layout, program, args);
+        ResidentChild::spawn_with_sandbox(
+            &spec.program,
+            &spec.args,
+            spec.cwd.as_deref(),
+            &spec.env,
+            &CancellationToken::new(),
+            spec.sandbox.as_ref(),
+        )
+        .await
+        .unwrap()
+        .collect_output(RESIDENT_GRACE)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn resident_wrapped_child_runs_under_seatbelt_and_respects_denial() {
+        let layout = layout();
+        let readme = layout.work.join("readme.txt");
+        let allowed = finish_sandboxed(&layout, "/bin/cat", &[readme.to_str().unwrap()]).await;
+        assert_eq!(allowed.exit_code, 0, "stderr={}", allowed.stderr);
+        assert_eq!(allowed.stdout, "workspace-content\n");
+
+        let bare = CommandSpec::new(
+            "/bin/cat".to_string(),
+            vec![layout.secret.to_str().unwrap().to_string()],
+        )
+        .spawn()
+        .await
+        .unwrap();
+        assert_eq!(bare.exit_code, 0, "stderr={}", bare.stderr);
+        assert_eq!(bare.stdout, "not-a-real-key\n");
+
+        let denied =
+            finish_sandboxed(&layout, "/bin/cat", &[layout.secret.to_str().unwrap()]).await;
+        assert_ne!(denied.exit_code, 0, "secret read was allowed");
+        assert!(denied.stdout.is_empty(), "stdout={}", denied.stdout);
+        assert!(!denied.stdout.contains("not-a-real-key"));
+        assert_no_secret(&denied.stdout);
+        assert_no_secret(&denied.stderr);
+
+        let created = layout.work.join("created.txt");
+        let write = finish_sandboxed(&layout, "/usr/bin/touch", &[created.to_str().unwrap()]).await;
         assert_ne!(write.exit_code, 0, "read-only workspace accepted a write");
         assert!(!created.exists(), "sandboxed touch created a file");
         assert_no_secret(&write.stdout);

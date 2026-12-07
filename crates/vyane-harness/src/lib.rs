@@ -139,10 +139,11 @@
 //! filesystem or network sandbox. [`sandbox::prepare_sandboxed_command`] is the
 //! opt-in wrapping point: disabled by default, `sandbox-exec` on macOS, and a
 //! typed fail-closed error everywhere it cannot enforce the policy.
-//! [`CommandSpec`] carries that choice into subprocess spawn. No sandbox, or a
-//! disabled configuration, spawns the original program. An enabled
-//! configuration is prepared before any child is created, and preparation
-//! failure returns without starting one.
+//! [`CommandSpec`] and [`ResidentChild::spawn_with_sandbox`] carry that choice
+//! into subprocess spawn. No sandbox, or a disabled configuration, spawns the
+//! original program. An enabled configuration is prepared before any child is
+//! created, and preparation failure returns without starting one.
+//! `ResidentChild::spawn` does not take a sandbox configuration.
 //!
 //! When the endpoint is `None`, Claude Code and the Codex CLI authenticate
 //! natively and inject nothing for auth — the scrubbed baseline is all the
@@ -196,7 +197,7 @@ pub use grok_build::GrokBuildHarness;
 pub use kimi_code::KimiCodeHarness;
 pub use opencode::OpencodeHarness;
 pub use sandbox::{SandboxBackend, SandboxCapability, detect_sandbox_capabilities};
-pub use spawn::{CommandOutput, CommandSpec};
+pub use spawn::{CommandOutput, CommandSpec, ResidentChild};
 pub use vyane_protocol::codex_app_server::{
     ApprovalDecision as CodexApprovalDecision, ApprovalKind as CodexApprovalKind,
     ApprovalRequest as CodexApprovalRequest,
