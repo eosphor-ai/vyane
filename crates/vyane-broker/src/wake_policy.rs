@@ -258,6 +258,43 @@ impl WakeDecision {
     }
 }
 
+/// One remembered idempotency key, as exported by [`WakePolicy::export_state`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeDedupEntry {
+    /// Sender that used the key.
+    pub sender: String,
+    /// The envelope idempotency key.
+    pub idempotency_key: String,
+    /// Policy time when the allowed wake was recorded.
+    pub recorded_at: DateTime<Utc>,
+}
+
+/// One storm window, as exported by [`WakePolicy::export_state`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeStormEntry {
+    /// Woken target.
+    pub target: String,
+    /// Wake category.
+    pub category: WakeCategory,
+    /// Policy times of the wakes still counted in the window, oldest first.
+    pub admitted_at: Vec<DateTime<Utc>>,
+}
+
+/// Live dedup and storm state of a [`WakePolicy`].
+///
+/// The allowlist and limits are configuration and are not part of the state.
+/// A restarted process rebuilds the policy from its configuration and then
+/// calls [`WakePolicy::restore_state`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WakePolicyState {
+    /// Latest policy time seen. `None` only for a policy that never ran.
+    pub high_water: Option<DateTime<Utc>>,
+    /// Remembered idempotency keys, oldest first.
+    pub dedup: Vec<WakeDedupEntry>,
+    /// Tracked storm windows.
+    pub storm: Vec<WakeStormEntry>,
+}
+
 type DedupKey = (String, String);
 type StormKey = (String, &'static str);
 
@@ -332,6 +369,152 @@ impl WakePolicy {
     #[must_use]
     pub fn storm_keys(&self) -> usize {
         self.storm.len()
+    }
+
+    /// Export the live dedup and storm state.
+    ///
+    /// Entries already outside their window at the latest policy time are
+    /// left out, so a snapshot never carries expired state.
+    #[must_use]
+    pub fn export_state(&self) -> WakePolicyState {
+        let Some(now) = self.high_water else {
+            return WakePolicyState::default();
+        };
+        let dedup = self
+            .dedup_order
+            .iter()
+            .filter(|(at, _)| Self::live(*at, self.dedup_window, now))
+            .map(|(at, (sender, key))| WakeDedupEntry {
+                sender: sender.clone(),
+                idempotency_key: key.clone(),
+                recorded_at: *at,
+            })
+            .collect();
+        let storm = self
+            .storm
+            .iter()
+            .filter_map(|((target, category), stamps)| {
+                let admitted_at: Vec<_> = stamps
+                    .iter()
+                    .copied()
+                    .filter(|at| Self::live(*at, self.storm_window, now))
+                    .collect();
+                if admitted_at.is_empty() {
+                    return None;
+                }
+                let category = WakeCategory::parse(category).ok()?;
+                Some(WakeStormEntry {
+                    target: target.clone(),
+                    category,
+                    admitted_at,
+                })
+            })
+            .collect();
+        WakePolicyState {
+            high_water: Some(now),
+            dedup,
+            storm,
+        }
+    }
+
+    /// Replace the dedup and storm state with `state`, as of `now`.
+    ///
+    /// The policy time becomes the latest of `now`, the restored high-water
+    /// mark, and this policy's own high-water mark. Entries that have left
+    /// their window by then are dropped. When `state` holds more than this
+    /// policy's limits allow, the newest entries are kept.
+    ///
+    /// The state is validated before anything changes. An invalid sender,
+    /// target, or key fails with [`WakePolicyError::Field`]. A timestamp
+    /// after the restored high-water mark, a missing high-water mark on a
+    /// non-empty state, or a repeated key fails with
+    /// [`WakePolicyError::Limit`]. On error the policy is unchanged.
+    pub fn restore_state(
+        &mut self,
+        state: WakePolicyState,
+        now: DateTime<Utc>,
+    ) -> Result<(), WakePolicyError> {
+        let has_entries = !state.dedup.is_empty() || !state.storm.is_empty();
+        let saved_high_water = match state.high_water {
+            Some(at) => Some(at),
+            None if has_entries => return Err(WakePolicyError::Limit("high_water")),
+            None => None,
+        };
+
+        let mut dedup: Vec<(DateTime<Utc>, DedupKey)> = Vec::with_capacity(state.dedup.len());
+        let mut dedup_keys = HashSet::with_capacity(state.dedup.len());
+        for entry in state.dedup {
+            validate_identifier("sender", &entry.sender, MAX_WAKE_TEXT_BYTES)
+                .map_err(WakePolicyError::Field)?;
+            validate_identifier(
+                "idempotency_key",
+                &entry.idempotency_key,
+                MAX_WAKE_TEXT_BYTES,
+            )
+            .map_err(WakePolicyError::Field)?;
+            if saved_high_water.is_some_and(|high| entry.recorded_at > high) {
+                return Err(WakePolicyError::Limit("dedup.recorded_at"));
+            }
+            let key = (entry.sender, entry.idempotency_key);
+            if !dedup_keys.insert(key.clone()) {
+                return Err(WakePolicyError::Limit("dedup"));
+            }
+            dedup.push((entry.recorded_at, key));
+        }
+
+        let mut storm: Vec<(StormKey, Vec<DateTime<Utc>>)> = Vec::with_capacity(state.storm.len());
+        let mut storm_keys = HashSet::with_capacity(state.storm.len());
+        for entry in state.storm {
+            validate_identifier("target", &entry.target, MAX_WAKE_TEXT_BYTES)
+                .map_err(WakePolicyError::Field)?;
+            if entry
+                .admitted_at
+                .iter()
+                .any(|at| saved_high_water.is_some_and(|high| *at > high))
+            {
+                return Err(WakePolicyError::Limit("storm.admitted_at"));
+            }
+            let key: StormKey = (entry.target, entry.category.as_str());
+            if !storm_keys.insert(key.clone()) {
+                return Err(WakePolicyError::Limit("storm"));
+            }
+            storm.push((key, entry.admitted_at));
+        }
+
+        let mut effective = now;
+        for candidate in [saved_high_water, self.high_water].into_iter().flatten() {
+            effective = effective.max(candidate);
+        }
+
+        // Dedup: oldest first, live only, newest `dedup_capacity` kept.
+        dedup.sort_by_key(|(at, _)| *at);
+        dedup.retain(|(at, _)| Self::live(*at, self.dedup_window, effective));
+        let skip = dedup.len().saturating_sub(self.dedup_capacity);
+        let dedup_order: VecDeque<_> = dedup.into_iter().skip(skip).collect();
+        let dedup_seen = dedup_order.iter().map(|(_, key)| key.clone()).collect();
+
+        // Storm: live stamps only, newest `storm_max_events` per window, and
+        // the `storm_max_keys` windows with the latest activity.
+        let mut windows: Vec<(StormKey, VecDeque<DateTime<Utc>>)> = storm
+            .into_iter()
+            .filter_map(|(key, mut stamps)| {
+                stamps.sort_unstable();
+                stamps.retain(|at| Self::live(*at, self.storm_window, effective));
+                let skip = stamps.len().saturating_sub(self.storm_max_events);
+                let stamps: VecDeque<_> = stamps.into_iter().skip(skip).collect();
+                (!stamps.is_empty()).then_some((key, stamps))
+            })
+            .collect();
+        if windows.len() > self.storm_max_keys {
+            windows.sort_by_key(|(_, stamps)| std::cmp::Reverse(stamps.back().copied()));
+            windows.truncate(self.storm_max_keys);
+        }
+
+        self.high_water = Some(effective);
+        self.dedup_order = dedup_order;
+        self.dedup_seen = dedup_seen;
+        self.storm = windows.into_iter().collect();
+        Ok(())
     }
 
     /// Never go behind the latest time seen.

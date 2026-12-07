@@ -318,6 +318,24 @@ pub struct NewDeadLetter {
     pub dead_lettered_at: DateTime<Utc>,
 }
 
+impl From<DeadLetterRecord> for NewDeadLetter {
+    /// Re-enqueue an existing record, for example into a persistent store.
+    /// The id is not carried over; the receiving queue assigns its own.
+    fn from(record: DeadLetterRecord) -> Self {
+        Self {
+            sender: record.sender,
+            target: record.target,
+            transport_idempotency_key: record.transport_idempotency_key,
+            envelope: record.envelope,
+            attempts: record.attempts,
+            failure_class: record.failure_class,
+            last_error_code: record.last_error_code,
+            last_error_summary: record.last_error_summary,
+            dead_lettered_at: record.dead_lettered_at,
+        }
+    }
+}
+
 /// Bounded in-memory ring buffer of dead-lettered wake deliveries.
 ///
 /// When at capacity, pushing a new record evicts the oldest record first.
@@ -352,6 +370,31 @@ impl DeadLetterQueue {
             evicted_count: 0,
             entries: VecDeque::with_capacity(capacity.min(64)),
         })
+    }
+
+    /// Rebuild a queue from already validated persisted parts.
+    ///
+    /// `entries` must be sorted by strictly increasing id, every id below
+    /// `next_id`. When there are more entries than `capacity`, the oldest
+    /// are dropped and counted as evicted.
+    pub(crate) fn restore(
+        capacity: usize,
+        next_id: u64,
+        evicted_count: u64,
+        entries: Vec<DeadLetterRecord>,
+    ) -> Result<Self, DeadLetterQueueError> {
+        let mut queue = Self::new(capacity)?;
+        let overflow = entries.len().saturating_sub(capacity);
+        queue.next_id = next_id.max(1);
+        queue.evicted_count =
+            evicted_count.saturating_add(u64::try_from(overflow).unwrap_or(u64::MAX));
+        queue.entries = entries.into_iter().skip(overflow).collect();
+        Ok(queue)
+    }
+
+    /// Next id [`Self::push`] will assign.
+    pub(crate) const fn next_id(&self) -> u64 {
+        self.next_id
     }
 
     /// Configured maximum number of retained records.
@@ -874,7 +917,26 @@ fn is_ident_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
+fn is_secret_value_end(byte: u8) -> bool {
+    byte.is_ascii_whitespace()
+        || matches!(byte, b';' | b',' | b'&' | b'"' | b'\'' | b')' | b']' | b'}')
+}
+
 fn skip_secret_value(bytes: &[u8], mut i: usize) -> usize {
+    // An already redacted value is consumed whole, so redacting twice gives
+    // the same text. Anything glued to the placeholder is still treated as
+    // part of the secret and skipped with it.
+    let placeholder = REDACTED.as_bytes();
+    if bytes
+        .get(i..)
+        .is_some_and(|rest| rest.starts_with(placeholder))
+    {
+        i += placeholder.len();
+        while i < bytes.len() && !is_secret_value_end(bytes[i]) {
+            i += 1;
+        }
+        return i;
+    }
     if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
         let quote = bytes[i];
         i += 1;
@@ -886,13 +948,7 @@ fn skip_secret_value(bytes: &[u8], mut i: usize) -> usize {
         }
         return i;
     }
-    while i < bytes.len()
-        && !bytes[i].is_ascii_whitespace()
-        && !matches!(
-            bytes[i],
-            b';' | b',' | b'&' | b'"' | b'\'' | b')' | b']' | b'}'
-        )
-    {
+    while i < bytes.len() && !is_secret_value_end(bytes[i]) {
         i += 1;
     }
     i

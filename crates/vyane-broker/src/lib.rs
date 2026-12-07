@@ -19,6 +19,7 @@ mod wake_envelope;
 mod wake_http;
 pub mod wake_policy;
 mod wake_retry;
+mod wake_store;
 
 pub use adapter::{
     AdapterContext, AdapterFailure, AdapterOutcome, DeliveryAdapter, DeliveryEnvelope, ReplaySafety,
@@ -53,8 +54,8 @@ pub use wake_http::{
     MAX_WEBHOOK_RETRY_AFTER, WebhookConfigError, WebhookWakeSink, WebhookWakeSinkConfig,
 };
 pub use wake_policy::{
-    WakeAllowlist, WakeDecision, WakeDenyReason, WakePolicy, WakePolicyConfig, WakePolicyError,
-    WakeRequest,
+    WakeAllowlist, WakeDecision, WakeDedupEntry, WakeDenyReason, WakePolicy, WakePolicyConfig,
+    WakePolicyError, WakePolicyState, WakeRequest, WakeStormEntry,
 };
 pub use wake_retry::{
     DEFAULT_DEAD_LETTER_CAPACITY, DEFAULT_WAKE_BASE_BACKOFF_MS, DEFAULT_WAKE_MAX_BACKOFF_MS,
@@ -63,4 +64,9 @@ pub use wake_retry::{
     MAX_WAKE_RETRY_ATTEMPTS, NewDeadLetter, RetryPolicy, RetryPolicyError, RetryingWakeSink,
     TokioWakeSleeper, WakeReplayError, WakeReplayResult, WakeRetryOutcome, WakeSleeper,
     classify_sink_error, redact_error_summary,
+};
+pub use wake_store::{
+    DEAD_LETTER_STORE_SCHEMA, DEAD_LETTER_STORE_VERSION, FileDeadLetterStore, FileWakePolicyStore,
+    MAX_WAKE_STORE_FILE_BYTES, RESTORED_UNKNOWN_ERROR_CODE, WAKE_POLICY_STORE_SCHEMA,
+    WAKE_POLICY_STORE_VERSION, WakeStoreError,
 };
