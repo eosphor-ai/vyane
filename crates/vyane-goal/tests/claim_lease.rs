@@ -1834,7 +1834,8 @@ fn concurrent_writes_across_aliased_paths_serialize_claims_renewals_and_transiti
     let unexpected = state
         .unexpected_errors
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     assert!(
         unexpected_count == 0 && unexpected.is_empty(),
         "aliased write stress observed {unexpected_count} unexpected error(s):\n{}",
@@ -1867,42 +1868,71 @@ fn concurrent_writes_across_aliased_paths_serialize_claims_renewals_and_transiti
     );
 }
 
-#[test]
-fn same_process_multi_instance_open_close_and_lease_claim_hammer() {
+mod hammer_harness {
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
-    const HAMMER_QUEUE_OWNER: &str = "hammer-queue-owner";
+    use vyane_goal::GoalStoreError;
 
-    struct WorkerProbe {
-        alias: &'static str,
-        last_start_ms: AtomicU64,
-        in_op: AtomicBool,
-        op: Mutex<&'static str>,
+    pub(super) struct WorkerProbe {
+        pub(super) alias: &'static str,
+        pub(super) last_start_ms: AtomicU64,
+        pub(super) in_op: AtomicBool,
+        pub(super) op: Mutex<&'static str>,
     }
 
-    struct HammerShared {
-        stop: AtomicBool,
-        stalled: AtomicBool,
-        in_flight: AtomicUsize,
-        max_in_flight: AtomicUsize,
-        completed: AtomicU64,
-        seq: AtomicU64,
-        lease_tick: AtomicU64,
-        origin: Instant,
-        stall_ms: u64,
-        unexpected_error_count: AtomicU64,
-        unexpected_errors: Mutex<Vec<String>>,
-        winning_tenures: Mutex<HashSet<(String, u64)>>,
+    impl WorkerProbe {
+        pub(super) fn new(alias: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                alias,
+                last_start_ms: AtomicU64::new(0),
+                in_op: AtomicBool::new(false),
+                op: Mutex::new("idle"),
+            })
+        }
     }
 
-    fn elapsed_ms(origin: Instant) -> u64 {
+    pub(super) struct HammerShared {
+        pub(super) stop: AtomicBool,
+        pub(super) stalled: AtomicBool,
+        pub(super) in_flight: AtomicUsize,
+        pub(super) max_in_flight: AtomicUsize,
+        pub(super) completed: AtomicU64,
+        pub(super) seq: AtomicU64,
+        pub(super) lease_tick: AtomicU64,
+        pub(super) origin: Instant,
+        pub(super) stall_ms: u64,
+        pub(super) unexpected_error_count: AtomicU64,
+        pub(super) unexpected_errors: Mutex<Vec<String>>,
+        pub(super) winning_tenures: Mutex<HashSet<(String, u64)>>,
+    }
+
+    impl HammerShared {
+        pub(super) fn new(stall_ms: u64) -> Arc<Self> {
+            Arc::new(Self {
+                stop: AtomicBool::new(false),
+                stalled: AtomicBool::new(false),
+                in_flight: AtomicUsize::new(0),
+                max_in_flight: AtomicUsize::new(0),
+                completed: AtomicU64::new(0),
+                seq: AtomicU64::new(0),
+                lease_tick: AtomicU64::new(1),
+                origin: Instant::now(),
+                stall_ms,
+                unexpected_error_count: AtomicU64::new(0),
+                unexpected_errors: Mutex::new(Vec::new()),
+                winning_tenures: Mutex::new(HashSet::new()),
+            })
+        }
+    }
+
+    pub(super) fn elapsed_ms(origin: Instant) -> u64 {
         u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn record_error(
+    pub(super) fn record_error(
         shared: &HammerShared,
         worker: usize,
         op: &str,
@@ -1922,7 +1952,19 @@ fn same_process_multi_instance_open_close_and_lease_claim_hammer() {
         }
     }
 
-    fn format_hammer_diagnostics(shared: &HammerShared, probes: &[Arc<WorkerProbe>]) -> String {
+    pub(super) fn snapshot_unexpected_errors(shared: &HammerShared) -> Vec<String> {
+        shared
+            .unexpected_errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn format_hammer_diagnostics(
+        shared: &HammerShared,
+        probes: &[Arc<WorkerProbe>],
+        recorded_errors: &[String],
+    ) -> String {
         let now = elapsed_ms(shared.origin);
         let completed = shared.completed.load(Ordering::SeqCst);
         let in_flight = shared.in_flight.load(Ordering::SeqCst);
@@ -1944,23 +1986,34 @@ fn same_process_multi_instance_open_close_and_lease_claim_hammer() {
                 now.saturating_sub(start)
             ));
         }
-        let errors = shared
-            .unexpected_errors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !errors.is_empty() {
+        if !recorded_errors.is_empty() {
             lines.push(format!(
                 "  recorded_unexpected_errors ({} shown of {unexpected_total}):",
-                errors.len()
+                recorded_errors.len()
             ));
-            for entry in errors.iter() {
+            for entry in recorded_errors {
                 lines.push(format!("    {entry}"));
             }
         }
         lines.join("\n")
     }
 
-    fn record_tenure(shared: &HammerShared, goal_id: &str, generation: u64) {
+    pub(super) fn check_hammer_unexpected_errors(
+        shared: &HammerShared,
+        probes: &[Arc<WorkerProbe>],
+    ) -> Result<(), String> {
+        let unexpected_count = shared.unexpected_error_count.load(Ordering::SeqCst);
+        let recorded_errors = snapshot_unexpected_errors(shared);
+        if unexpected_count == 0 && recorded_errors.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "hammer observed {unexpected_count} unexpected store/SQLite error(s):\n{}",
+            format_hammer_diagnostics(shared, probes, &recorded_errors)
+        ))
+    }
+
+    pub(super) fn record_tenure(shared: &HammerShared, goal_id: &str, generation: u64) {
         let mut tenures = shared
             .winning_tenures
             .lock()
@@ -1972,7 +2025,7 @@ fn same_process_multi_instance_open_close_and_lease_claim_hammer() {
         );
     }
 
-    fn run_hammer_op(
+    pub(super) fn run_hammer_op(
         shared: &HammerShared,
         probe: &WorkerProbe,
         name: &'static str,
@@ -1996,6 +2049,91 @@ fn same_process_multi_instance_open_close_and_lease_claim_hammer() {
         probe.in_op.store(false, Ordering::SeqCst);
         shared.completed.fetch_add(1, Ordering::SeqCst);
     }
+}
+
+#[test]
+fn hammer_diagnostics_report_non_empty_unexpected_errors_without_deadlock() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let shared = hammer_harness::HammerShared::new(1_000);
+    let probes = vec![
+        hammer_harness::WorkerProbe::new("canonical"),
+        hammer_harness::WorkerProbe::new("dot-slash"),
+    ];
+
+    assert_eq!(
+        hammer_harness::check_hammer_unexpected_errors(&shared, &probes),
+        Ok(())
+    );
+
+    *probes[1]
+        .op
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = "contender.claim";
+    probes[1].in_op.store(true, Ordering::SeqCst);
+    hammer_harness::record_error(
+        &shared,
+        1,
+        "contender.claim",
+        "dot-slash",
+        &GoalStoreError::CorruptData("simulated unexpected store failure".to_string()),
+    );
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let shared_for_thread = Arc::clone(&shared);
+    let probes_for_thread = probes.clone();
+    std::thread::spawn(move || {
+        let report =
+            hammer_harness::check_hammer_unexpected_errors(&shared_for_thread, &probes_for_thread);
+        let _ = tx.send(report);
+    });
+
+    let report = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("hammer error diagnostics deadlocked with non-empty unexpected_errors")
+        .expect_err("expected non-empty unexpected_errors to return diagnostic error");
+
+    assert!(
+        report.contains("hammer observed 1 unexpected store/SQLite error(s):"),
+        "missing error count header:\n{report}"
+    );
+    assert!(
+        report.contains("unexpected_errors=1"),
+        "missing summary unexpected_errors metric:\n{report}"
+    );
+    assert!(
+        report.contains("worker=1 alias=dot-slash in_op=true op=contender.claim"),
+        "missing worker probe line:\n{report}"
+    );
+    assert!(
+        report.contains("recorded_unexpected_errors (1 shown of 1):"),
+        "missing recorded error section:\n{report}"
+    );
+    assert!(
+        report.contains("worker=1 op=contender.claim alias=dot-slash kind=corrupt_data"),
+        "missing recorded error metadata:\n{report}"
+    );
+    assert!(
+        report.contains("simulated unexpected store failure"),
+        "missing recorded error message:\n{report}"
+    );
+}
+
+#[test]
+fn same_process_multi_instance_open_close_and_lease_claim_hammer() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    use hammer_harness::{
+        HammerShared, WorkerProbe, check_hammer_unexpected_errors, elapsed_ms,
+        format_hammer_diagnostics, record_error, record_tenure, run_hammer_op,
+        snapshot_unexpected_errors,
+    };
+
+    const HAMMER_QUEUE_OWNER: &str = "hammer-queue-owner";
 
     let threads = std::env::var("VYANE_STORE_HAMMER_THREADS")
         .ok()
@@ -2016,30 +2154,10 @@ fn same_process_multi_instance_open_close_and_lease_claim_hammer() {
     queued_goal(&store, "shared-lease-goal", base);
 
     let aliased_paths = aliased_goal_db_paths_labeled(directory.path(), threads);
-    let shared = Arc::new(HammerShared {
-        stop: AtomicBool::new(false),
-        stalled: AtomicBool::new(false),
-        in_flight: AtomicUsize::new(0),
-        max_in_flight: AtomicUsize::new(0),
-        completed: AtomicU64::new(0),
-        seq: AtomicU64::new(0),
-        lease_tick: AtomicU64::new(1),
-        origin: Instant::now(),
-        stall_ms,
-        unexpected_error_count: AtomicU64::new(0),
-        unexpected_errors: Mutex::new(Vec::new()),
-        winning_tenures: Mutex::new(HashSet::new()),
-    });
+    let shared = HammerShared::new(stall_ms);
     let probes: Vec<Arc<WorkerProbe>> = aliased_paths
         .iter()
-        .map(|(alias, _)| {
-            Arc::new(WorkerProbe {
-                alias,
-                last_start_ms: AtomicU64::new(0),
-                in_op: AtomicBool::new(false),
-                op: Mutex::new("idle"),
-            })
-        })
+        .map(|(alias, _)| WorkerProbe::new(alias))
         .collect();
 
     let mut joins = Vec::with_capacity(threads);
@@ -2258,7 +2376,8 @@ fn same_process_multi_instance_open_close_and_lease_claim_hammer() {
                     .op
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let diagnostics = format_hammer_diagnostics(&shared, &probes);
+                let recorded_errors = snapshot_unexpected_errors(&shared);
+                let diagnostics = format_hammer_diagnostics(&shared, &probes, &recorded_errors);
                 panic!(
                     "worker {index} (alias={}) stalled in `{op}` for {}ms (budget {}ms)\n{diagnostics}",
                     probe.alias,
@@ -2279,20 +2398,14 @@ fn same_process_multi_instance_open_close_and_lease_claim_hammer() {
         let _ = tx.send(());
     });
     if rx.recv_timeout(Duration::from_millis(stall_ms)).is_err() {
-        let diagnostics = format_hammer_diagnostics(&shared, &probes);
+        let recorded_errors = snapshot_unexpected_errors(&shared);
+        let diagnostics = format_hammer_diagnostics(&shared, &probes, &recorded_errors);
         panic!("same-process goal-store workers stalled past shutdown budget\n{diagnostics}");
     }
 
-    let unexpected_count = shared.unexpected_error_count.load(Ordering::SeqCst);
-    let unexpected = shared
-        .unexpected_errors
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    assert!(
-        unexpected_count == 0 && unexpected.is_empty(),
-        "hammer observed {unexpected_count} unexpected store/SQLite error(s):\n{}",
-        format_hammer_diagnostics(&shared, &probes)
-    );
+    if let Err(report) = check_hammer_unexpected_errors(&shared, &probes) {
+        panic!("{report}");
+    }
     let completed = shared.completed.load(Ordering::SeqCst);
     let max_in_flight = shared.max_in_flight.load(Ordering::SeqCst);
     assert!(completed > 0, "hammer completed no operations");
