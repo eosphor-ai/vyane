@@ -60,10 +60,10 @@ pub use wake_policy::{
 pub use wake_retry::{
     DEFAULT_DEAD_LETTER_CAPACITY, DEFAULT_WAKE_BASE_BACKOFF_MS, DEFAULT_WAKE_MAX_BACKOFF_MS,
     DEFAULT_WAKE_RETRY_MAX_ATTEMPTS, DeadLetterQueue, DeadLetterQueueError, DeadLetterRecord,
-    FailureClass, MAX_DEAD_LETTER_CAPACITY, MAX_ERROR_SUMMARY_BYTES, MAX_WAKE_BACKOFF_MS,
-    MAX_WAKE_RETRY_ATTEMPTS, NewDeadLetter, RetryPolicy, RetryPolicyError, RetryingWakeSink,
-    TokioWakeSleeper, WakeReplayError, WakeReplayResult, WakeRetryOutcome, WakeSleeper,
-    classify_sink_error, redact_error_summary,
+    DeadLetterSummary, FailureClass, MAX_DEAD_LETTER_CAPACITY, MAX_ERROR_SUMMARY_BYTES,
+    MAX_WAKE_BACKOFF_MS, MAX_WAKE_RETRY_ATTEMPTS, NewDeadLetter, RetryPolicy, RetryPolicyError,
+    RetryingWakeSink, TokioWakeSleeper, WakeReplayError, WakeReplayResult, WakeRetryOutcome,
+    WakeSleeper, classify_sink_error, redact_error_summary,
 };
 pub use wake_store::{
     DEAD_LETTER_STORE_SCHEMA, DEAD_LETTER_STORE_VERSION, FileDeadLetterStore, FileWakePolicyStore,
