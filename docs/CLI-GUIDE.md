@@ -527,8 +527,9 @@ Records are listed newest first and show `id`, `event_id`, `event_type`,
 omitted. Human output escapes control characters. A missing (`not_found`),
 symlinked/junction (`symlink`), non-regular (`not_a_file`), non-private
 (`not_private`), oversized (`too_large`), wrong-schema (`schema`), malformed
-(`malformed`), or unreadable (`io`) file fails closed with exit code `2` and a
-fixed error message that names neither the path nor any stored value.
+(`malformed`), I/O-failed (`io`), or otherwise unloadable (`unreadable`, the
+fallback for other `WakeStoreError` variants) file fails closed with exit code
+`2` and a fixed error message that names neither the path nor any stored value.
 
 ## Work leases and interval schedules
 
