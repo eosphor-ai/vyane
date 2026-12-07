@@ -118,9 +118,15 @@ CLI contracts. The platform split in source is:
   entries are the current user, SYSTEM, Administrators, or OWNER RIGHTS. SQLite
   openers in `vyane-task` (both `tasks.sqlite3` via `SqliteTaskStore` and
   `dispatch.db` via `SqliteDispatchStore`), `vyane-message`, `vyane-agent`, and
-  `vyane-goal`, and `FsSessionStore`, use these helpers. Read-only inspection
-  through `SessionStore::inspect_snapshot` (`GET /v1/sessions/:id` and
-  `vyane_session_inspect`) is strictly non-mutating and does not repair
+  `vyane-goal`, and `FsSessionStore`, use these helpers. In `vyane-task`,
+  concurrent Windows opens tolerate transient WAL/SHM sidecar close delays and
+  the non-private-parent inherited ACL tightening window with bounded retries
+  (a read-only `AwaitInheritedTightening` wait during strict open without
+  mutating ACLs, plus bounded re-verification in `TightenInherited`), while main
+  database files, sidecars inside private parent directories, owner/symlink/junction
+  checks, and offline tampered sidecars remain strictly fail-closed. Read-only
+  inspection through `SessionStore::inspect_snapshot` (`GET /v1/sessions/:id`
+  and `vyane_session_inspect`) is strictly non-mutating and does not repair
   permissions or create locks. That is not a claim that every reparse point or
   every inherited ACE has been given a Unix-mode equivalent.
 - Live run ledger (`ledger.jsonl`) appends, monthly `history_archive`
@@ -150,9 +156,12 @@ CLI contracts. The platform split in source is:
 - Native command tools and `AgyHarness` require Linux bubblewrap. The non-Unix
   harness spawn path drops the pinned workdir descriptor, the seccomp filter,
   and the command file descriptors used by the Linux native lane. The opt-in
-  `vyane_harness::sandbox` module adds macOS Seatbelt SBPL generation and
-  plain-data Linux Landlock ruleset validation (neither is wired into default
-  harness spawns yet), and `detect_sandbox_capabilities` reports
+  `vyane_harness::sandbox` module wires `SandboxWrapConfig` into `CommandSpec`
+  and `RunControl` only (`ResidentChild::spawn` does not accept or apply
+  `SandboxWrapConfig`) for macOS `/usr/bin/sandbox-exec` direct argv execution,
+  and fails closed before spawn with a sanitized typed error on Windows (and
+  Linux) rather than launching an unconfined process; default spawns leave it
+  disabled, `sandbox::landlock` remains validation-only, and `detect_sandbox_capabilities` reports
   `SandboxBackend::WindowsJobObject` on Windows (`process_tree: true`,
   `filesystem: false`, `network: false`). There is still no Windows
   AppContainer or restricted-token OS sandbox in this tree.

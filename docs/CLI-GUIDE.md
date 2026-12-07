@@ -24,8 +24,11 @@ Generic success payloads have a 1 MiB cap;
 the two new diagnostics use stricter, smaller bounds. `vyane_route` is a
 Rust-side deterministic preview extension, not a same-name parity claim
 against the fixed reference baseline. `vyane_check` performs static
-configuration analysis only; it does not probe a network endpoint, spawn a
-harness, or validate a live credential. Every success result shares the generic
+configuration analysis by default and does not probe a network endpoint, spawn a
+harness, or validate a live credential; passing `include_capabilities=true`
+appends a path-free `capabilities` object (`scope="runtime_capabilities"`) with
+host sandbox backend status, rules-manifest digest/counts, and sanitized
+per-profile endpoint metadata while keeping the tool count unchanged. Every success result shares the generic
 output ceiling, but the legacy execution tools do not yet have the diagnostics'
 uniform field-level input budgets. If execution completed but detail exceeded
 the ceiling, dispatch/broadcast returns bounded run receipts with
@@ -117,6 +120,42 @@ scripts that produce no ASCII tokens. Such pairs do not contribute to the
 average. Missing or reversed recorded timestamps are excluded from speed
 rankings. Comparison accepts at most 64 input targets and rejects a larger
 request before dispatching any target.
+
+## Consensus roundtable
+
+`vyane roundtable` runs an opt-in multi-participant consensus session through
+`vyane-service::RoundtableRunner` and `vyane-goal::roundtable::RoundtableSession`:
+
+```sh
+vyane roundtable "Should we adopt this interface?" \
+  --participants alpha=openai/example-model@architect \
+  --participants beta=anthropic/example-model@reviewer \
+  --max-rounds 2 --quorum 2 --json
+```
+
+Local offline ballots exercise the consensus runner without reading config,
+opening runtime storage, or calling a model:
+
+```sh
+vyane roundtable "Release readiness" \
+  --participants alpha=openai/example-model --participants beta=anthropic/example-model \
+  --ballot "alpha=support:tests green" --ballot "beta=support:diff reviewed" \
+  --json
+```
+
+Flags:
+
+- `<TOPIC>`: positional prompt posed to every participant; it is never stored or
+  printed in output.
+- `--participants <SPEC>` (alias `--providers`, repeatable): `id=provider/model`
+  or `id=provider/model@role`. Requires 2 to 8 participants with unique ids.
+- `--max-rounds <N>`: rounds to allow, from `1` through `8` (default `1`).
+- `--quorum <N>` (alias `--threshold`): support votes required, from `1` through
+  the participant count; omit it to require every participant.
+- `--ballot <SPEC>` (repeatable): local `id=stance:reason` ballots in turn order.
+- `--json`: emit one `vyane-roundtable.v1` JSON document (topic omitted).
+
+Rejected inputs exit 2 before opening runtime storage.
 
 ## Local MCP stdio smoke
 
@@ -333,16 +372,54 @@ duplicate instead of message loss. Its JSON payload is therefore a pre-ack
 local control. The default database is the standard `messages.sqlite3` below
 the Vyane data directory.
 
-This CLI is not an A2A HTTP implementation: it has no remote send/get/cancel,
-SSE, push, or Channels adapter. (An authenticated HTTP A2A library transport —
-`vyane-protocol::a2a_http`, covering `/.well-known/agent.json` Agent Card
-discovery, `tasks/send`, `tasks/get`, `tasks/cancel`, and a loopback HTTP/1.1
-helper with mandatory loopback `Host` validation, while streaming and push
-remain planned — exists separately for Rust callers and is not wired into
-`vyane a2a`.) `--owner` and `--from` are supplied by the caller: the former is
-a logical storage scope and the latter is only a sender label, not authenticated
-principal authority or identity. Do not expose this CLI directly as a hostile
-multi-user service. See [WP-59](plan/WP-59.md) for the exact boundary.
+The local `send`, `inbox`, and `read` commands are not an A2A HTTP transport:
+`--owner` and `--from` are supplied by the caller (a logical storage scope and a
+sender label, not authenticated principal authority or identity). Do not expose
+the local inbox directly as a hostile multi-user service. See
+[WP-59](plan/WP-59.md) for the exact boundary.
+
+### Authenticated HTTP A2A commands
+
+`vyane a2a` also provides opt-in authenticated HTTP A2A subcommands backed by
+`vyane-protocol::a2a_http`, separate from the local SQLite inbox:
+
+```sh
+VYANE_A2A_TOKEN="example-token" vyane a2a serve --bind 127.0.0.1:9730 --bearer-env VYANE_A2A_TOKEN
+VYANE_A2A_TOKEN="example-token" vyane a2a discover --url http://127.0.0.1:9730 --bearer-env VYANE_A2A_TOKEN --json
+VYANE_A2A_TOKEN="example-token" vyane a2a http-send --http http://127.0.0.1:9730 --bearer-env VYANE_A2A_TOKEN --id task-1 --text "summarize status" --json
+VYANE_A2A_TOKEN="example-token" vyane a2a http-get --http http://127.0.0.1:9730 --bearer-env VYANE_A2A_TOKEN --id task-1 --json
+VYANE_A2A_TOKEN="example-token" vyane a2a http-cancel --http http://127.0.0.1:9730 --bearer-env VYANE_A2A_TOKEN --id task-1 --json
+```
+
+Shared client flags (`discover`, `http-send`, `http-get`, `http-cancel`):
+
+- `--bearer-env <ENV_NAME>` (required): environment variable holding the bearer
+  token. A raw `--bearer <TOKEN>` flag is discarded and rejected without echoing
+  the token.
+- `--allow-host <HOST>` (repeatable): exact host allowed over `https`; plain
+  `http` stays restricted to loopback hosts.
+- `--timeout-seconds <SECONDS>`: whole-second request timeout (default `30`; `0`
+  is rejected).
+- `--json`: emit machine-readable JSON.
+
+Command-specific flags:
+
+- `discover`: `--url <URL>` reads the Agent Card from `/.well-known/agent.json`
+  on that origin.
+- `http-send`: `--http <URL>`, `--id <ID>`, optional `--session-id <ID>`,
+  optional `--text <TEXT>` (reads stdin when omitted), and optional
+  `--history-length <N>`.
+- `http-get`: `--http <URL>`, `--id <ID>`, and optional `--history-length <N>`.
+- `http-cancel`: `--http <URL>` and `--id <ID>`.
+- `serve`: `--bind <ADDR>` (`127.0.0.1:<port>` or `[::1]:<port>`; port `0` is
+  ephemeral), `--bearer-env <ENV_NAME>` (raw `--bearer` discarded and rejected),
+  optional `--name <NAME>` (default `"vyane"`), `--description <TEXT>` (default
+  `"Vyane loopback A2A task endpoint"`), and `--agent-version <VERSION>`
+  (default `"0.1.0"`).
+
+Bounded `tasks/sendSubscribe` SSE streaming is implemented in
+`vyane-protocol::a2a_http` for Rust callers, while CLI subscribe wiring is not
+yet exposed (and push delivery remains unimplemented).
 
 ## Local presence table
 
