@@ -4,6 +4,7 @@
 //! command must not create or modify anything there.
 
 mod common;
+use common::CommandEnvExt as _;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -74,6 +75,7 @@ impl Isolated {
         let mut command = Command::cargo_bin("vyane").expect("vyane binary");
         command
             .env_clear()
+            .preserve_llvm_profile_file()
             .env("HOME", self.root.path())
             .env("XDG_CONFIG_HOME", self.root.path().join("xdg-config"))
             .env("XDG_DATA_HOME", self.root.path().join("xdg-data"))
@@ -84,9 +86,6 @@ impl Isolated {
             .env("LC_ALL", "C")
             .current_dir(self.root.path())
             .timeout(Duration::from_secs(30));
-        if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
-            command.env("LLVM_PROFILE_FILE", profile_file);
-        }
         // With a cleared environment, Windows resolves the temp directory to
         // the Windows directory, which a normal user cannot write. Give the
         // child its own temp directory and keep the system root it needs.

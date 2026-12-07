@@ -13,6 +13,10 @@ mod usage;
 #[path = "parity_c0/workflow.rs"]
 mod workflow;
 
+// This corpus uses the profile helper only. The tempdir re-export stays unused.
+#[allow(unused_imports)]
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};

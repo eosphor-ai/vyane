@@ -56,9 +56,7 @@ impl Agent {
         for (key, value) in env {
             command.env(key, value);
         }
-        if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
-            command.env("LLVM_PROFILE_FILE", profile_file);
-        }
+        command.preserve_llvm_profile_file();
         // Winsock startup in the child looks up this directory. Clearing it
         // makes a loopback dial fail before the socket exists.
         #[cfg(windows)]

@@ -2,6 +2,7 @@
 //! These fixtures describe Rust behavior, not cross-implementation parity.
 
 mod common;
+use common::CommandEnvExt as _;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -95,6 +96,7 @@ fn cli_help_and_exit_contract() {
         let mut command = Command::cargo_bin("vyane").expect("vyane binary");
         command
             .env_clear()
+            .preserve_llvm_profile_file()
             .env("HOME", root.path())
             .env("XDG_CONFIG_HOME", root.path().join("config"))
             .env("XDG_DATA_HOME", root.path().join("data"))
@@ -107,11 +109,6 @@ fn cli_help_and_exit_contract() {
             .timeout(Duration::from_secs(10))
             .args(["--config", "invalid-config.toml"])
             .args(&snapshot.args);
-        // Coverage belongs in the collector's directory, outside the sentinel
-        // fixture used to detect application-created storage.
-        if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
-            command.env("LLVM_PROFILE_FILE", profile_file);
-        }
         let output = command.output().expect("run CLI contract case");
         assert_eq!(
             output.status.code(),

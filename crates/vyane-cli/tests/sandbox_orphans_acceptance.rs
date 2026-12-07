@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 mod common;
+use common::CommandEnvExt as _;
 
 use std::fs;
 use std::path::Path;
@@ -19,6 +20,7 @@ fn run(home: &Path, args: &[&str]) -> Output {
     let mut command = vyane();
     command
         .env_clear()
+        .preserve_llvm_profile_file()
         .env("HOME", home)
         .env("USERPROFILE", home.join("userprofile"))
         .env("XDG_CONFIG_HOME", home.join("config"))
@@ -30,9 +32,6 @@ fn run(home: &Path, args: &[&str]) -> Output {
         .env("LC_ALL", "C")
         .current_dir(home)
         .args(args);
-    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
-        command.env("LLVM_PROFILE_FILE", profile);
-    }
     command.output().unwrap()
 }
 

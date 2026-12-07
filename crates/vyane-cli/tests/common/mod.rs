@@ -28,3 +28,12 @@ impl CommandEnvExt for assert_cmd::Command {
         self
     }
 }
+
+impl CommandEnvExt for tokio::process::Command {
+    fn preserve_llvm_profile_file(&mut self) -> &mut Self {
+        if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
+            self.env("LLVM_PROFILE_FILE", profile_file);
+        }
+        self
+    }
+}

@@ -9,6 +9,7 @@
 #![allow(clippy::unwrap_used)]
 
 mod common;
+use common::CommandEnvExt as _;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -61,9 +62,7 @@ impl Agent {
         for (key, value) in env {
             command.env(key, value);
         }
-        if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
-            command.env("LLVM_PROFILE_FILE", profile_file);
-        }
+        command.preserve_llvm_profile_file();
         let mut child = command.spawn()?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));

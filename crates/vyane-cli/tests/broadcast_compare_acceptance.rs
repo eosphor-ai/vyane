@@ -2,6 +2,7 @@
 //! Broadcast comparison exercises real CLI dispatch against local HTTP fixtures.
 
 mod common;
+use common::CommandEnvExt as _;
 
 use std::fs;
 use std::path::Path;
@@ -111,6 +112,7 @@ impl Fixture {
 fn isolate(command: &mut Command, root: &Path) {
     command
         .env_clear()
+        .preserve_llvm_profile_file()
         .env("HOME", root)
         .env("USERPROFILE", root)
         .env("VYANE_DATA_DIR", root)
@@ -121,9 +123,6 @@ fn isolate(command: &mut Command, root: &Path) {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
         }
-    }
-    if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
-        command.env("LLVM_PROFILE_FILE", profile_file);
     }
 }
 

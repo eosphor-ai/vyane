@@ -1,4 +1,5 @@
 mod common;
+use common::CommandEnvExt as _;
 
 use std::{collections::BTreeMap, fs, path::Path, process::Stdio, time::Duration};
 
@@ -45,6 +46,7 @@ impl Session {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_vyane"));
         command
             .env_clear()
+            .preserve_llvm_profile_file()
             .env("HOME", root.path())
             .env("XDG_CONFIG_HOME", root.path().join("absent-config"))
             .env("VYANE_DATA_DIR", root.path().join("data"))
@@ -56,9 +58,6 @@ impl Session {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if let Some(path) = std::env::var_os("LLVM_PROFILE_FILE") {
-            command.env("LLVM_PROFILE_FILE", path);
-        }
         let mut child = command.spawn()?;
         let stdout = child.stdout.take().expect("piped stdout");
         let stdin = child.stdin.take().expect("piped stdin");
