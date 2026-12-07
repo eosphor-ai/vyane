@@ -108,6 +108,12 @@ pub enum Command {
     Acp(AcpArgs),
     /// List read-only items that are waiting for a human.
     Waiting(WaitingArgs),
+    /// Inspect a persisted wake dead-letter snapshot (read-only).
+    #[command(
+        name = "wake-dlq",
+        long_about = "Inspect a persisted wake dead-letter snapshot without changing it. Records are listed newest first, at most --limit of them. Each record shows its event id, target, failure class, attempt count, error code, and the redacted error summary; envelope summaries and idempotency keys are not printed. A missing, symlinked, non-regular, non-private, oversized, wrong-schema, or malformed file exits 2 with a fixed error that names neither the path nor any stored value. --json prints {\"status\":\"success\",\"total\":N,\"returned\":N,\"evicted_count\":N,\"records\":[...]} on success and {\"status\":\"error\",\"error\":{\"code\":...,\"message\":...}} on failure. The command never writes, creates, or repairs the file."
+    )]
+    WakeDlq(WakeDlqArgs),
     /// Read-only process liveness views.
     #[command(
         long_about = "Read-only process liveness views. sandbox-orphans lists Codex Linux sandbox processes reparented to systemd --user, PID 1, or a subreaper. It only reads procfs and does not signal or stop any process."
@@ -2052,6 +2058,36 @@ pub struct QuotaSnapshotArgs {
     /// empty.
     #[arg(value_name = "PATH")]
     pub path: Option<PathBuf>,
+}
+
+/// Default number of records `vyane wake-dlq` prints.
+pub const WAKE_DLQ_DEFAULT_LIMIT: usize = 50;
+
+/// Arguments for `vyane wake-dlq`.
+#[derive(Debug, Args)]
+pub struct WakeDlqArgs {
+    /// Dead-letter snapshot file to inspect.
+    #[arg(long, value_name = "PATH")]
+    pub path: PathBuf,
+    /// Print at most N records, newest first (1 through 128).
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = WAKE_DLQ_DEFAULT_LIMIT,
+        value_parser = parse_wake_dlq_limit
+    )]
+    pub limit: usize,
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+fn parse_wake_dlq_limit(raw: &str) -> Result<usize, String> {
+    let max = vyane_broker::DEFAULT_DEAD_LETTER_CAPACITY;
+    match raw.parse::<usize>() {
+        Ok(limit) if (1..=max).contains(&limit) => Ok(limit),
+        _ => Err(format!("must be an integer from 1 through {max}")),
+    }
 }
 
 #[derive(Debug, Subcommand)]
