@@ -1455,19 +1455,27 @@ fn trim_windows_component(name: &std::ffi::OsStr) -> Result<std::ffi::OsString> 
     Ok(std::ffi::OsString::from_wide(&units))
 }
 
+/// Fold case for platforms whose default file systems are case-insensitive.
+///
+/// Uppercase and then lowercase merges aliases that either direction alone
+/// misses, including Greek final sigma and long s. Merging extra spellings
+/// only serializes more; merging too little lets two same-process connections
+/// overlap on one file.
 #[cfg(windows)]
 fn fold_lock_key_case(path: PathBuf) -> PathBuf {
     use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 
     if let Some(utf8) = path.to_str() {
-        return PathBuf::from(utf8.to_lowercase());
+        return PathBuf::from(utf8.to_uppercase().to_lowercase());
     }
     let mut folded = Vec::new();
     for unit in path.as_os_str().encode_wide() {
         if let Some(ch) = char::from_u32(u32::from(unit)) {
             let mut buf = [0_u16; 2];
-            for lower in ch.to_lowercase() {
-                folded.extend_from_slice(lower.encode_utf16(&mut buf));
+            for upper in ch.to_uppercase() {
+                for lower in upper.to_lowercase() {
+                    folded.extend_from_slice(lower.encode_utf16(&mut buf));
+                }
             }
         } else {
             folded.push(unit);
@@ -1476,14 +1484,22 @@ fn fold_lock_key_case(path: PathBuf) -> PathBuf {
     PathBuf::from(std::ffi::OsString::from_wide(&folded))
 }
 
+/// Fold case for platforms whose default file systems are case-insensitive.
+///
+/// Uppercase and then lowercase merges aliases that either direction alone
+/// misses, including Greek final sigma and long s. Merging extra spellings
+/// only serializes more; merging too little lets two same-process connections
+/// overlap on one file.
 #[cfg(target_os = "macos")]
 fn fold_lock_key_case(path: PathBuf) -> PathBuf {
     use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 
     if let Some(utf8) = path.to_str() {
-        return PathBuf::from(utf8.to_lowercase());
+        return PathBuf::from(utf8.to_uppercase().to_lowercase());
     }
-    let bytes = path.as_os_str().as_bytes().to_ascii_lowercase();
+    let mut bytes = path.as_os_str().as_bytes().to_vec();
+    bytes.make_ascii_uppercase();
+    bytes.make_ascii_lowercase();
     PathBuf::from(std::ffi::OsString::from_vec(bytes))
 }
 
@@ -3888,6 +3904,38 @@ mod tests {
             connection_lock_key(&trailing_sep),
             Err(TaskStoreError::InvalidInput(_))
         ));
+    }
+
+    // `ΤΑΣ-1.db` (U+03A3) and `τασ-1.db` (U+03C3) are one file on a
+    // case-insensitive volume. One-way lowercase maps the capital sigma to
+    // final sigma before `-`, so both spellings must share a lock key before
+    // either file exists.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn connection_lock_key_folds_unicode_case_aliases_before_file_creation() {
+        let directory = crate::test_support::private_tempdir();
+        let capital_sigma = directory.path().join("\u{03A4}\u{0391}\u{03A3}-1.db");
+        let small_sigma = directory.path().join("\u{03C4}\u{03B1}\u{03C3}-1.db");
+        assert!(
+            !capital_sigma.exists(),
+            "capital-sigma file must not exist before the lookup"
+        );
+        assert!(
+            !small_sigma.exists(),
+            "small-sigma file must not exist before the lookup"
+        );
+        assert_eq!(
+            connection_lock_key(&capital_sigma).expect("capital-sigma lock key"),
+            connection_lock_key(&small_sigma).expect("small-sigma lock key")
+        );
+        assert!(
+            !capital_sigma.exists(),
+            "lock key lookup must not create the capital-sigma file"
+        );
+        assert!(
+            !small_sigma.exists(),
+            "lock key lookup must not create the small-sigma file"
+        );
     }
 }
 
