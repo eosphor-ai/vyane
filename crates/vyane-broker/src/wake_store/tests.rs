@@ -657,12 +657,14 @@ fn write_failing_dir_sync(
 }
 
 #[test]
-fn write_private_snapshot_reports_synced_on_normal_path() {
+fn write_private_snapshot_reports_committed_on_normal_path() {
     let dir = tempfile::tempdir().unwrap();
     let path = store_path(&dir, "snapshot.json");
 
     let outcome = write_private_snapshot(&path, b"{}\n").unwrap();
-    assert_eq!(outcome, SnapshotCommitOutcome::Synced);
+    assert_eq!(outcome, SnapshotCommitOutcome::Committed);
+    assert!(outcome.is_dir_synced());
+    assert_eq!(outcome.dir_sync_error_kind(), None);
     assert_eq!(std::fs::read(&path).unwrap(), b"{}\n");
     assert_eq!(
         private_problem(SecureTarget::Path(&path), None, false).unwrap(),
@@ -802,16 +804,32 @@ fn post_rename_dir_sync_failure_keeps_dead_letter_memory_and_disk_in_sync() {
     let outcome = store
         .save_with(write_failing_dir_sync(io::ErrorKind::InvalidInput))
         .unwrap();
-    assert_eq!(outcome, SnapshotCommitOutcome::CommittedWithoutDirSync);
+    assert_eq!(
+        outcome,
+        SnapshotCommitOutcome::CommittedWithoutDirSync {
+            error_kind: io::ErrorKind::InvalidInput
+        }
+    );
+    assert!(!outcome.is_dir_synced());
+    assert_eq!(
+        outcome.dir_sync_error_kind(),
+        Some(io::ErrorKind::InvalidInput)
+    );
 
     // push_and_save: atomic rename committed evt-2 on disk, so dir-sync
     // failure must NOT roll back in-memory state.
-    let second = store
+    let (second, push_outcome) = store
         .push_and_save_with(
             dead_letter("evt-2"),
             write_failing_dir_sync(io::ErrorKind::InvalidInput),
         )
         .unwrap();
+    assert_eq!(
+        push_outcome,
+        SnapshotCommitOutcome::CommittedWithoutDirSync {
+            error_kind: io::ErrorKind::InvalidInput
+        }
+    );
     assert_eq!(second.envelope.event_id, "evt-2");
     assert_eq!(store.len(), 2);
     let reloaded = FileDeadLetterStore::load(&path, 4).unwrap();
@@ -832,9 +850,15 @@ fn post_rename_dir_sync_failure_keeps_dead_letter_memory_and_disk_in_sync() {
 
     // remove_by_event_id: atomic rename removed evt-1 on disk, so dir-sync
     // failure (e.g., EIO / Other) must NOT re-insert evt-1 in memory.
-    let removed = store
+    let (removed, remove_event_outcome) = store
         .remove_by_event_id_with("evt-1", write_failing_dir_sync(io::ErrorKind::Other))
         .unwrap();
+    assert_eq!(
+        remove_event_outcome,
+        Some(SnapshotCommitOutcome::CommittedWithoutDirSync {
+            error_kind: io::ErrorKind::Other
+        })
+    );
     assert_eq!(removed.len(), 1);
     assert_eq!(removed[0].id, first.id);
     assert_eq!(store.len(), 1);
@@ -844,13 +868,20 @@ fn post_rename_dir_sync_failure_keeps_dead_letter_memory_and_disk_in_sync() {
 
     // remove(id): atomic rename removed evt-2 on disk, so dir-sync failure
     // must keep memory empty to match disk.
-    let removed_second = store
+    let (removed_second, remove_id_outcome) = store
         .remove_with(
             second.id,
             write_failing_dir_sync(io::ErrorKind::PermissionDenied),
         )
+        .unwrap()
         .unwrap();
-    assert_eq!(removed_second.map(|r| r.id), Some(second.id));
+    assert_eq!(removed_second.id, second.id);
+    assert_eq!(
+        remove_id_outcome,
+        SnapshotCommitOutcome::CommittedWithoutDirSync {
+            error_kind: io::ErrorKind::PermissionDenied
+        }
+    );
     assert!(store.is_empty());
     let reloaded = FileDeadLetterStore::load(&path, 4).unwrap();
     assert!(reloaded.is_empty());
@@ -878,7 +909,12 @@ fn post_rename_dir_sync_failure_keeps_policy_store_memory_and_disk_in_sync() {
     let outcome = store
         .save_with(&live_policy, write_failing_dir_sync(io::ErrorKind::Other))
         .unwrap();
-    assert_eq!(outcome, SnapshotCommitOutcome::CommittedWithoutDirSync);
+    assert_eq!(
+        outcome,
+        SnapshotCommitOutcome::CommittedWithoutDirSync {
+            error_kind: io::ErrorKind::Other
+        }
+    );
 
     let mut reloaded = policy();
     assert!(store.load_into(&mut reloaded, at(20)).unwrap());
@@ -905,7 +941,9 @@ fn post_rename_dir_sync_failure_keeps_policy_store_memory_and_disk_in_sync() {
         .unwrap();
     assert_eq!(
         rollback_outcome,
-        SnapshotCommitOutcome::CommittedWithoutDirSync
+        SnapshotCommitOutcome::CommittedWithoutDirSync {
+            error_kind: io::ErrorKind::InvalidInput
+        }
     );
 
     let mut reloaded_after_rollback = policy();
@@ -939,4 +977,440 @@ fn symlink_refusal_runs_before_rename_even_when_dir_sync_would_fail() {
     let err = write_failing_dir_sync(io::ErrorKind::Other)(&link, b"{}\n").unwrap_err();
     assert!(matches!(err, WakeStoreError::Symlink));
     assert_eq!(std::fs::read(&real).unwrap(), before);
+}
+
+// ---------------------------------------------------------------------------
+// Observability metrics & SnapshotCommitOutcome
+// ---------------------------------------------------------------------------
+
+static_assertions::assert_impl_all!(FileDeadLetterStore: Send, Sync);
+static_assertions::assert_impl_all!(FileWakePolicyStore: Send, Sync, Clone);
+static_assertions::assert_impl_all!(crate::SnapshotCommitOutcome: Send, Sync, Copy, Clone, Eq);
+static_assertions::assert_impl_all!(crate::WakeStoreMetrics: Send, Sync, Copy, Clone, Default, Eq);
+
+#[test]
+fn dead_letter_store_metrics_track_clean_saves_and_noops() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store_path(&dir, "dead-letters.json");
+    let mut store = FileDeadLetterStore::load(&path, 8).unwrap();
+
+    assert_eq!(
+        store.metrics(),
+        WakeStoreMetrics {
+            commits_total: 0,
+            post_rename_dir_sync_failures: 0,
+            last_commit_outcome: None,
+        }
+    );
+
+    // Clean push_and_save_with_outcome increments commits_total and records Committed.
+    let (first, outcome) = store
+        .push_and_save_with_outcome(dead_letter("evt-1"))
+        .unwrap();
+    assert_eq!(outcome, SnapshotCommitOutcome::Committed);
+    assert_eq!(
+        store.metrics(),
+        WakeStoreMetrics {
+            commits_total: 1,
+            post_rename_dir_sync_failures: 0,
+            last_commit_outcome: Some(SnapshotCommitOutcome::Committed),
+        }
+    );
+
+    // Direct save_with_outcome also increments commits_total.
+    let save_outcome = store.save_with_outcome().unwrap();
+    assert_eq!(save_outcome, SnapshotCommitOutcome::Committed);
+    assert_eq!(
+        store.metrics(),
+        WakeStoreMetrics {
+            commits_total: 2,
+            post_rename_dir_sync_failures: 0,
+            last_commit_outcome: Some(SnapshotCommitOutcome::Committed),
+        }
+    );
+
+    // No-op removals must not write or increment commits_total.
+    let (missing_records, missing_outcome) = store
+        .remove_by_event_id_with_outcome("evt-missing")
+        .unwrap();
+    assert!(missing_records.is_empty());
+    assert_eq!(missing_outcome, None);
+    assert_eq!(store.remove_with_outcome(999).unwrap(), None);
+    assert_eq!(store.metrics().commits_total, 2);
+
+    // Matching remove_by_event_id_with_outcome writes and increments commits_total.
+    let (removed, remove_outcome) = store.remove_by_event_id_with_outcome("evt-1").unwrap();
+    assert_eq!(removed.len(), 1);
+    assert_eq!(removed[0].id, first.id);
+    assert_eq!(remove_outcome, Some(SnapshotCommitOutcome::Committed));
+    assert_eq!(
+        store.metrics(),
+        WakeStoreMetrics {
+            commits_total: 3,
+            post_rename_dir_sync_failures: 0,
+            last_commit_outcome: Some(SnapshotCommitOutcome::Committed),
+        }
+    );
+
+    // Matching remove_with_outcome writes and increments commits_total.
+    let (second, _) = store
+        .push_and_save_with_outcome(dead_letter("evt-2"))
+        .unwrap();
+    let (removed_second, remove_id_outcome) =
+        store.remove_with_outcome(second.id).unwrap().unwrap();
+    assert_eq!(removed_second.id, second.id);
+    assert_eq!(remove_id_outcome, SnapshotCommitOutcome::Committed);
+    assert_eq!(
+        store.metrics(),
+        WakeStoreMetrics {
+            commits_total: 5,
+            post_rename_dir_sync_failures: 0,
+            last_commit_outcome: Some(SnapshotCommitOutcome::Committed),
+        }
+    );
+}
+
+#[test]
+fn dead_letter_store_metrics_track_dir_sync_fallbacks_and_ignore_pre_rename_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store_path(&dir, "dead-letters.json");
+    let mut store = FileDeadLetterStore::load(&path, 8).unwrap();
+
+    let first = store.push_and_save(dead_letter("evt-1")).unwrap();
+    let disk_after_first = std::fs::read(&path).unwrap();
+    assert_eq!(
+        store.metrics(),
+        WakeStoreMetrics {
+            commits_total: 1,
+            post_rename_dir_sync_failures: 0,
+            last_commit_outcome: Some(SnapshotCommitOutcome::Committed),
+        }
+    );
+
+    // Pre-rename failure must NOT increment commits_total, must roll back memory,
+    // and must leave disk untouched.
+    let pre_rename_err = store
+        .push_and_save_with(dead_letter("evt-pre-fail"), |p, bytes| {
+            write_private_snapshot_with(
+                p,
+                bytes,
+                write_and_sync,
+                |_src, _dst| {
+                    Err(SecureFileError::from(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "injected pre-rename failure",
+                    )))
+                },
+                sync_parent_dir,
+            )
+        })
+        .unwrap_err();
+    assert!(matches!(
+        pre_rename_err,
+        WakeStoreError::Io {
+            operation: "rename",
+            ..
+        }
+    ));
+    assert_eq!(store.len(), 1);
+    assert_eq!(store.list()[0].id, first.id);
+    assert_eq!(std::fs::read(&path).unwrap(), disk_after_first);
+    assert_eq!(
+        store.metrics(),
+        WakeStoreMetrics {
+            commits_total: 1,
+            post_rename_dir_sync_failures: 0,
+            last_commit_outcome: Some(SnapshotCommitOutcome::Committed),
+        }
+    );
+
+    // Injected post-rename dir-sync failure increments BOTH commits_total and
+    // post_rename_dir_sync_failures, records CommittedWithoutDirSync, and keeps
+    // memory == disk.
+    let (second, fallback_outcome) = store
+        .push_and_save_with(
+            dead_letter("evt-2"),
+            write_failing_dir_sync(io::ErrorKind::InvalidInput),
+        )
+        .unwrap();
+    assert_eq!(
+        fallback_outcome,
+        SnapshotCommitOutcome::CommittedWithoutDirSync {
+            error_kind: io::ErrorKind::InvalidInput
+        }
+    );
+    assert_eq!(
+        store.metrics(),
+        WakeStoreMetrics {
+            commits_total: 2,
+            post_rename_dir_sync_failures: 1,
+            last_commit_outcome: Some(SnapshotCommitOutcome::CommittedWithoutDirSync {
+                error_kind: io::ErrorKind::InvalidInput
+            }),
+        }
+    );
+    let reloaded = FileDeadLetterStore::load(&path, 8).unwrap();
+    assert_eq!(reloaded.list(), store.list());
+    assert_eq!(store.len(), 2);
+    assert_eq!(store.list()[1].id, second.id);
+
+    // Pre-rename failure on removal also leaves metrics, memory, and disk unchanged.
+    let disk_after_second = std::fs::read(&path).unwrap();
+    let remove_err = store
+        .remove_by_event_id_with("evt-1", |p, bytes| {
+            write_private_snapshot_with(
+                p,
+                bytes,
+                |_file, _bytes| {
+                    Err(WakeStoreError::Io {
+                        operation: "sync",
+                        source: io::Error::other("injected sync failure"),
+                    })
+                },
+                replace_snapshot,
+                sync_parent_dir,
+            )
+        })
+        .unwrap_err();
+    assert!(matches!(
+        remove_err,
+        WakeStoreError::Io {
+            operation: "sync",
+            ..
+        }
+    ));
+    assert_eq!(store.len(), 2);
+    assert_eq!(std::fs::read(&path).unwrap(), disk_after_second);
+    assert_eq!(
+        store.metrics(),
+        WakeStoreMetrics {
+            commits_total: 2,
+            post_rename_dir_sync_failures: 1,
+            last_commit_outcome: Some(SnapshotCommitOutcome::CommittedWithoutDirSync {
+                error_kind: io::ErrorKind::InvalidInput
+            }),
+        }
+    );
+
+    // Subsequent clean save advances commits_total and clears last_commit_outcome
+    // back to Committed while retaining cumulative post_rename_dir_sync_failures.
+    let clean_outcome = store.save_with_outcome().unwrap();
+    assert_eq!(clean_outcome, SnapshotCommitOutcome::Committed);
+    assert_eq!(
+        store.metrics(),
+        WakeStoreMetrics {
+            commits_total: 3,
+            post_rename_dir_sync_failures: 1,
+            last_commit_outcome: Some(SnapshotCommitOutcome::Committed),
+        }
+    );
+}
+
+#[test]
+fn policy_store_metrics_track_clean_fallback_and_pre_rename_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store_path(&dir, "policy.json");
+    let store = FileWakePolicyStore::new(&path);
+
+    assert_eq!(store.metrics(), WakeStoreMetrics::default());
+
+    let mut live_policy = policy();
+    assert!(evaluate(&mut live_policy, "evt-1", at(0)).is_allow());
+    let first_outcome = store.save_with_outcome(&live_policy).unwrap();
+    assert_eq!(first_outcome, SnapshotCommitOutcome::Committed);
+    assert_eq!(
+        store.metrics(),
+        WakeStoreMetrics {
+            commits_total: 1,
+            post_rename_dir_sync_failures: 0,
+            last_commit_outcome: Some(SnapshotCommitOutcome::Committed),
+        }
+    );
+    let disk_after_first = std::fs::read(&path).unwrap();
+
+    // Pre-rename failure must NOT increment commits_total and leaves disk untouched.
+    let mut candidate = policy();
+    assert!(evaluate(&mut candidate, "evt-pre-fail", at(5)).is_allow());
+    let err = store
+        .save_with(&candidate, |p, bytes| {
+            write_private_snapshot_with(
+                p,
+                bytes,
+                write_and_sync,
+                |_src, _dst| Err(SecureFileError::from(io::Error::other("rename failed"))),
+                sync_parent_dir,
+            )
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        WakeStoreError::Io {
+            operation: "rename",
+            ..
+        }
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), disk_after_first);
+    assert_eq!(
+        store.metrics(),
+        WakeStoreMetrics {
+            commits_total: 1,
+            post_rename_dir_sync_failures: 0,
+            last_commit_outcome: Some(SnapshotCommitOutcome::Committed),
+        }
+    );
+
+    // Post-rename dir-sync failure increments BOTH counters and keeps memory == disk.
+    assert!(evaluate(&mut live_policy, "evt-2", at(10)).is_allow());
+    let fallback_outcome = store
+        .save_with(
+            &live_policy,
+            write_failing_dir_sync(io::ErrorKind::Unsupported),
+        )
+        .unwrap();
+    assert_eq!(
+        fallback_outcome,
+        SnapshotCommitOutcome::CommittedWithoutDirSync {
+            error_kind: io::ErrorKind::Unsupported
+        }
+    );
+    assert_eq!(
+        store.metrics(),
+        WakeStoreMetrics {
+            commits_total: 2,
+            post_rename_dir_sync_failures: 1,
+            last_commit_outcome: Some(SnapshotCommitOutcome::CommittedWithoutDirSync {
+                error_kind: io::ErrorKind::Unsupported
+            }),
+        }
+    );
+    assert_eq!(
+        store.load_state().unwrap(),
+        Some(live_policy.export_state())
+    );
+    let mut reloaded = policy();
+    assert!(store.load_into(&mut reloaded, at(10)).unwrap());
+    assert_eq!(reloaded.export_state(), live_policy.export_state());
+
+    // Non-IO SecureFileError without an io::ErrorKind falls back to ErrorKind::Other.
+    let non_io_outcome = store
+        .save_with(&live_policy, |p, bytes| {
+            write_private_snapshot_with(p, bytes, write_and_sync, replace_snapshot, |_parent| {
+                Err(SecureFileError::PinnedDirectoryClosed)
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        non_io_outcome,
+        SnapshotCommitOutcome::CommittedWithoutDirSync {
+            error_kind: io::ErrorKind::Other
+        }
+    );
+    assert_eq!(
+        store.metrics(),
+        WakeStoreMetrics {
+            commits_total: 3,
+            post_rename_dir_sync_failures: 2,
+            last_commit_outcome: Some(SnapshotCommitOutcome::CommittedWithoutDirSync {
+                error_kind: io::ErrorKind::Other
+            }),
+        }
+    );
+
+    // Cloned store preserves the metrics snapshot and tracks future commits independently.
+    let cloned = store.clone();
+    assert_eq!(cloned.metrics(), store.metrics());
+    assert_eq!(
+        cloned.save_with_outcome(&live_policy).unwrap(),
+        SnapshotCommitOutcome::Committed
+    );
+    assert_eq!(cloned.metrics().commits_total, 4);
+    assert_eq!(store.metrics().commits_total, 3);
+}
+
+#[test]
+fn outcome_and_metrics_debug_never_leak_paths_or_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret_dir = dir.path().join("tenant-secret-path-segment");
+    std::fs::create_dir(&secret_dir).unwrap();
+    let dlq_path = secret_dir.join("sensitive-dead-letters.json");
+    let policy_path = secret_dir.join("sensitive-policy.json");
+
+    let mut dlq_store = FileDeadLetterStore::load(&dlq_path, 4).unwrap();
+    let (_, clean_outcome) = dlq_store
+        .push_and_save_with_outcome(dead_letter("evt-secret-1"))
+        .unwrap();
+    let clean_metrics = dlq_store.metrics();
+
+    // Inject a post-rename dir-sync error whose message contains both the path
+    // and a raw secret to ensure neither can leak into SnapshotCommitOutcome or
+    // WakeStoreMetrics.
+    let leaked_path_str = dlq_path.display().to_string();
+    let (_, fallback_outcome) = dlq_store
+        .push_and_save_with(dead_letter("evt-secret-2"), |p, bytes| {
+            write_private_snapshot_with(p, bytes, write_and_sync, replace_snapshot, |parent| {
+                Err(SecureFileError::from(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "dir sync failed at {} bearer {RAW_SECRET}",
+                        parent.display()
+                    ),
+                )))
+            })
+        })
+        .unwrap();
+    let fallback_metrics = dlq_store.metrics();
+
+    let policy_store = FileWakePolicyStore::new(&policy_path);
+    let mut live_policy = policy();
+    assert!(evaluate(&mut live_policy, "evt-secret-policy", at(0)).is_allow());
+    let policy_outcome = policy_store
+        .save_with(&live_policy, |p, bytes| {
+            write_private_snapshot_with(p, bytes, write_and_sync, replace_snapshot, |parent| {
+                Err(SecureFileError::from(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "policy dir sync failed at {} token={RAW_SECRET}",
+                        parent.display()
+                    ),
+                )))
+            })
+        })
+        .unwrap();
+    let policy_metrics = policy_store.metrics();
+
+    let debug_outputs = [
+        format!("{clean_outcome:?}"),
+        format!("{clean_metrics:?}"),
+        format!("{fallback_outcome:?}"),
+        format!("{fallback_metrics:?}"),
+        format!("{policy_outcome:?}"),
+        format!("{policy_metrics:?}"),
+    ];
+
+    for output in &debug_outputs {
+        assert!(
+            !output.contains(&leaked_path_str),
+            "debug output leaked full path: {output}"
+        );
+        assert!(
+            !output.contains("tenant-secret-path-segment"),
+            "debug output leaked parent path segment: {output}"
+        );
+        assert!(
+            !output.contains("sensitive-dead-letters.json"),
+            "debug output leaked dead-letter filename: {output}"
+        );
+        assert!(
+            !output.contains("sensitive-policy.json"),
+            "debug output leaked policy filename: {output}"
+        );
+        assert!(
+            !output.contains(RAW_SECRET),
+            "debug output leaked secret: {output}"
+        );
+        assert!(
+            !output.contains("evt-secret"),
+            "debug output leaked event id: {output}"
+        );
+    }
 }
