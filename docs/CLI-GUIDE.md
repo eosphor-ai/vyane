@@ -15,15 +15,21 @@ exposes a different subset of operations; they are not interchangeable:
 | **REST API** | `vyane serve --addr 127.0.0.1:9721` | programmatic access from any HTTP client |
 | **MCP** | `vyane mcp` (or `vyane mcp --http 127.0.0.1:8765`) | let other agents (Claude, Codex, …) call vyane as a tool over stdio or loopback HTTP |
 
-The production CLI MCP surface contains fourteen tools: dispatch, broadcast,
-`vyane_roundtable`, history, sessions, session inspect, `vyane_route`, `vyane_check`,
+The production CLI MCP surface contains fifteen tools: dispatch, broadcast,
+`vyane_roundtable`, `vyane_decompose`, history, sessions, session inspect, `vyane_route`, `vyane_check`,
 `vyane_workflow_plan`, `vyane_feedback`, `vyane_outcomes`, and authenticated
-durable workflow submit/status/cancel. The library's base server contains eleven
+durable workflow submit/status/cancel. The library's base server contains twelve
 tools; only submit/status/cancel require an injected control port.
 `vyane_roundtable` runs `RoundtableRunner` over two to eight `id=provider/model[@role]`
 targets (`task`, `targets`, optional `max_rounds` 1–8, optional `converge_threshold`),
 accepts no workdir, host path, or custom stance prompt, and omits the topic from
-its response. Generic success payloads have a 1 MiB cap;
+its response. `vyane_decompose` runs `DecomposeRunner` over a supplied `plan` or a
+planner target (`task`, `target`, optional `planner`, `synthesizer`, `plan`,
+`dry_run`, `max_subtasks` 1–16, `max_layers` 1–8, `max_concurrency` 1–8), validates
+every argument and supplied plan before any step runs (`dry_run=true` returns the
+layer preview without calling a model), runs every step read-only with no workdir,
+host path, sandbox, or custom system prompt fields, and returns `vyane-decompose.v1`
+omitting the task and subtask instructions. Generic success payloads have a 1 MiB cap;
 the two new diagnostics use stricter, smaller bounds. `vyane_route` is a
 Rust-side deterministic preview extension, not a same-name parity claim
 against the fixed reference baseline. `vyane_check` performs static
@@ -160,6 +166,52 @@ Flags:
 
 Rejected inputs exit 2 before opening runtime storage.
 
+## Layered task decomposition
+
+`vyane decompose` runs an opt-in layered decomposition through
+`vyane-service::DecomposeRunner`:
+
+```sh
+vyane decompose "Audit and summarize the release checklist" \
+  --target worker --planner planner --synthesizer reviewer \
+  --max-subtasks 6 --max-layers 4 --max-concurrency 2 --json
+```
+
+Validate a caller-supplied plan and preview its dependency layers without reading
+configuration, opening runtime storage, or calling a model:
+
+```sh
+vyane decompose \
+  --plan-json '{"subtasks":[{"name":"a","task":"first","provider":"worker"},{"name":"b","task":"second","provider":"worker","depends_on":["a"]}]}' \
+  --dry-run --json
+```
+
+Flags:
+
+- `[TASK]`: positional task prompt; required unless `--plan-json` or `--plan-file`
+  is supplied. It is never printed in output.
+- `--target <TARGET>`: worker target for each subtask (a profile, `provider/model`,
+  or `auto`). Required unless `--dry-run` is set.
+- `--planner <TARGET>`: target that proposes the plan when no plan is supplied.
+  Defaults to `--target`.
+- `--synthesizer <TARGET>`: optional target for one merge step after every layer
+  succeeds. Omitted means no merge step.
+- `--plan-json <JSON>` / `--plan-file <PATH>`: supply a decomposition plan JSON
+  document (mutually exclusive, max 1 MiB) and skip the planner step.
+- `--dry-run`: validate a supplied plan and print its deterministic layer preview
+  without reading config, opening runtime storage, or calling a model; requires
+  `--plan-json` or `--plan-file`.
+- `--max-subtasks <N>`: subtask cap, from `1` through `16` (default `16`).
+- `--max-layers <N>`: execution layer cap, from `1` through `8` (default `8`).
+- `--max-concurrency <N>`: subtasks run concurrently within one layer, from `1`
+  through `8` (default `4`).
+- `--json`: emit one `vyane-decompose.v1` JSON document (omits the task and
+  subtask instructions).
+
+Arguments, plan JSON, plan structure, limits, and targets are checked before
+configuration is read or runtime storage is opened; rejected input exits 2. A run
+that finishes with a failed subtask or merge step exits 1.
+
 ## Local MCP stdio smoke
 
 `vyane mcp-smoke` starts this binary's `mcp` subcommand on stdio and checks it
@@ -174,7 +226,7 @@ vyane mcp-smoke --json --tool-limit 2 --timeout 10
 
 `--timeout` is the client read timeout in seconds. The default is 10.
 `--tool-limit` is how many tool names to keep after sorting them. The default
-is 14, matching all 14 tools advertised by `vyane mcp`. A limit of zero or less
+is 15, matching all 15 tools advertised by `vyane mcp`. A limit of zero or less
 keeps an empty `tools` list; `tool_count` is still the number of names the
 server advertised. `--json` prints one JSON object for scripts.
 
@@ -187,7 +239,7 @@ With `--tool-limit 2` the shape is:
 {
   "status": "success",
   "transport": "stdio",
-  "tool_count": 14,
+  "tool_count": 15,
   "tools": [
     "vyane_broadcast",
     "vyane_check"
@@ -199,7 +251,7 @@ With `--tool-limit 2` the shape is:
 `elapsed_ms` varies from run to run. Without `--json` the same result prints:
 
 ```text
-MCP stdio smoke OK: 14 tool(s), 40ms
+MCP stdio smoke OK: 15 tool(s), 40ms
   vyane_broadcast, vyane_check
 ```
 
