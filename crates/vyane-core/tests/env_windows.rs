@@ -6,7 +6,8 @@
 use std::collections::BTreeMap;
 
 use vyane_core::{
-    BASELINE_ENV, EnvPolicy, InheritMode, WINDOWS_BASELINE_ENV, remove_env_key_case_insensitive,
+    BASELINE_ENV, EnvPolicy, ErrorKind, InheritMode, WINDOWS_BASELINE_ENV,
+    remove_env_key_case_insensitive,
 };
 
 fn pairs(entries: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -65,7 +66,9 @@ fn posix_rules_stay_case_sensitive_and_skip_the_windows_baseline() {
         ("HOMEPATH", "\\Users\\dev"),
     ]);
 
-    let scrubbed = EnvPolicy::scrubbed().build_for_platform(parent.clone(), false);
+    let scrubbed = EnvPolicy::scrubbed()
+        .build_for_platform(parent.clone(), false)
+        .expect("posix scrub");
     assert_eq!(one(&scrubbed, "PATH"), Some("/usr/bin"));
     assert_eq!(one(&scrubbed, "HOME"), Some("/home/u"));
     assert!(!scrubbed.contains_key("Path"));
@@ -81,13 +84,17 @@ fn posix_rules_stay_case_sensitive_and_skip_the_windows_baseline() {
     let mut allowed = EnvPolicy::scrubbed();
     allowed.allow.push("EDITOR".to_string());
     allowed.allow.push("SystemRoot".to_string());
-    let allowed_env = allowed.build_for_platform(parent.clone(), false);
+    let allowed_env = allowed
+        .build_for_platform(parent.clone(), false)
+        .expect("posix allow");
     assert_eq!(one(&allowed_env, "EDITOR"), Some("vim"));
     assert!(!allowed_env.contains_key("editor"));
     assert_eq!(one(&allowed_env, "SystemRoot"), Some("C:\\Windows"));
     let mut missed = EnvPolicy::scrubbed();
     missed.allow.push("editor".to_string());
-    let missed_env = missed.build_for_platform(parent.clone(), false);
+    let missed_env = missed
+        .build_for_platform(parent.clone(), false)
+        .expect("posix missed allow");
     assert_eq!(one(&missed_env, "editor"), Some("nano"));
     assert!(!missed_env.contains_key("EDITOR"));
 
@@ -95,7 +102,9 @@ fn posix_rules_stay_case_sensitive_and_skip_the_windows_baseline() {
         mode: InheritMode::Full,
         ..EnvPolicy::default()
     };
-    let full_env = full.build_for_platform(parent.clone(), false);
+    let full_env = full
+        .build_for_platform(parent.clone(), false)
+        .expect("posix full");
     assert_eq!(one(&full_env, "foo"), Some("lower"));
     assert_eq!(one(&full_env, "FOO"), Some("upper"));
     assert_eq!(one(&full_env, "PATH"), Some("/usr/bin"));
@@ -105,7 +114,9 @@ fn posix_rules_stay_case_sensitive_and_skip_the_windows_baseline() {
         "OPENAI_API_KEY".to_string(),
         vyane_core::Secret::new("child"),
     );
-    let injected = full.build_for_platform(parent, false);
+    let injected = full
+        .build_for_platform(parent, false)
+        .expect("posix inject");
     assert_eq!(one(&injected, "OPENAI_API_KEY"), Some("child"));
     assert_eq!(one(&injected, "openai_api_key"), Some("parent-lower"));
     assert_eq!(one(&injected, "foo"), Some("lower"));
@@ -153,7 +164,9 @@ fn windows_scrub_emits_every_baseline_in_canonical_spelling() {
     parent_entries.insert(0, ("Path".to_string(), "base-PATH".to_string()));
 
     let parent = parent_entries;
-    let env = EnvPolicy::scrubbed().build_for_platform(parent, true);
+    let env = EnvPolicy::scrubbed()
+        .build_for_platform(parent, true)
+        .expect("windows scrub");
     assert_eq!(env.len(), BASELINE_ENV.len() + WINDOWS_BASELINE_ENV.len());
     for key in BASELINE_ENV {
         let expected = format!("base-{key}");
@@ -168,10 +181,12 @@ fn windows_scrub_emits_every_baseline_in_canonical_spelling() {
 
 #[test]
 fn windows_scrub_keeps_the_last_case_variant() {
-    let first_then_upper = EnvPolicy::scrubbed().build_for_platform(
-        pairs(&[("Path", "first"), ("PATH", "second"), ("HOME", "/home")]),
-        true,
-    );
+    let first_then_upper = EnvPolicy::scrubbed()
+        .build_for_platform(
+            pairs(&[("Path", "first"), ("PATH", "second"), ("HOME", "/home")]),
+            true,
+        )
+        .expect("windows scrub first_then_upper");
     assert_eq!(one(&first_then_upper, "PATH"), Some("second"));
     assert_eq!(
         case_variants(&first_then_upper, "PATH"),
@@ -181,7 +196,8 @@ fn windows_scrub_keeps_the_last_case_variant() {
     assert_eq!(first_then_upper.len(), 2);
 
     let upper_then_mixed = EnvPolicy::scrubbed()
-        .build_for_platform(pairs(&[("PATH", "first"), ("Path", "second")]), true);
+        .build_for_platform(pairs(&[("PATH", "first"), ("Path", "second")]), true)
+        .expect("windows scrub upper_then_mixed");
     assert_eq!(one(&upper_then_mixed, "PATH"), Some("second"));
     assert_eq!(
         case_variants(&upper_then_mixed, "PATH"),
@@ -210,7 +226,9 @@ fn windows_scrub_drops_credentials_in_any_ascii_case() {
     ];
     let mut entries = vec![("Path", "/usr/bin"), ("systemroot", "C:\\Windows")];
     entries.extend(leaked.iter().map(|key| (*key, "secret")));
-    let env = EnvPolicy::scrubbed().build_for_platform(pairs(&entries), true);
+    let env = EnvPolicy::scrubbed()
+        .build_for_platform(pairs(&entries), true)
+        .expect("windows scrub drops credentials");
     assert_eq!(one(&env, "PATH"), Some("/usr/bin"));
     assert_eq!(one(&env, "SystemRoot"), Some("C:\\Windows"));
     for key in leaked {
@@ -240,7 +258,9 @@ fn windows_allow_matches_case_and_preserves_baseline_spelling() {
         "EDITOR".to_string(),
         "my_custom".to_string(),
     ];
-    let env = policy.build_for_platform(parent, true);
+    let env = policy
+        .build_for_platform(parent, true)
+        .expect("windows allow");
     assert_eq!(one(&env, "PATH"), Some("/from-PATH"));
     assert_eq!(case_variants(&env, "PATH"), vec![("PATH", "/from-PATH")]);
     assert_eq!(one(&env, "SystemRoot"), Some("C:\\Windows"));
@@ -256,7 +276,9 @@ fn windows_allow_matches_case_and_preserves_baseline_spelling() {
 
     let mut reversed = EnvPolicy::scrubbed();
     reversed.allow = vec!["EDITOR".to_string(), "editor".to_string()];
-    let reversed_env = reversed.build_for_platform(pairs(&[("EDITOR", "nano")]), true);
+    let reversed_env = reversed
+        .build_for_platform(pairs(&[("EDITOR", "nano")]), true)
+        .expect("windows allow reversed");
     assert_eq!(one(&reversed_env, "editor"), Some("nano"));
     assert_eq!(reversed_env.len(), 1);
 }
@@ -276,7 +298,8 @@ fn windows_full_dedups_case_variants_and_keeps_the_last_spelling() {
             ("HOME", "/home"),
         ]),
         true,
-    );
+    )
+    .expect("windows full");
     assert_eq!(env.len(), 3);
     assert_eq!(case_variants(&env, "PATH"), vec![("PATH", "second")]);
     assert_eq!(
@@ -289,7 +312,8 @@ fn windows_full_dedups_case_variants_and_keeps_the_last_spelling() {
         mode: InheritMode::Full,
         ..EnvPolicy::default()
     }
-    .build_for_platform(pairs(&[("PATH", "first"), ("Path", "second")]), true);
+    .build_for_platform(pairs(&[("PATH", "first"), ("Path", "second")]), true)
+    .expect("windows full last_mixed");
     assert_eq!(case_variants(&last_mixed, "PATH"), vec![("Path", "second")]);
     assert_eq!(last_mixed.len(), 1);
 }
@@ -311,7 +335,9 @@ fn windows_inject_replaces_existing_case_variants() {
     for mode in [InheritMode::Scrub, InheritMode::Full] {
         let mut policy = policy.clone();
         policy.mode = mode;
-        let env = policy.build_for_platform(parent.clone(), true);
+        let env = policy
+            .build_for_platform(parent.clone(), true)
+            .expect("windows inject");
         assert_eq!(
             case_variants(&env, "OPENAI_API_KEY"),
             vec![("OPENAI_API_KEY", "child-openai")]
@@ -328,15 +354,18 @@ fn windows_inject_replaces_existing_case_variants() {
         assert!(!env.contains_key("Path"));
     }
 
-    // `inject` is a `BTreeMap`, so iteration order is the key order. The later
-    // key replaces the earlier ASCII case variant.
-    let collapsed = EnvPolicy::scrubbed()
+    // Case-colliding injected keys fail closed on Windows instead of silently
+    // overwriting in ASCII key order.
+    let err = EnvPolicy::scrubbed()
         .inject("OPENAI_API_KEY", "upper")
         .inject("openai_api_key", "lower")
-        .build_for_platform(pairs(&[]), true);
-    assert_eq!(collapsed.len(), 1);
-    assert_eq!(one(&collapsed, "openai_api_key"), Some("lower"));
-    assert!(!collapsed.contains_key("OPENAI_API_KEY"));
+        .build_for_platform(pairs(&[]), true)
+        .expect_err("colliding injected keys must fail closed on Windows");
+    assert_eq!(err.kind, ErrorKind::Config);
+    assert!(err.message.contains("OPENAI_API_KEY"), "{}", err.message);
+    assert!(err.message.contains("openai_api_key"), "{}", err.message);
+    assert!(!err.message.contains("upper"), "{}", err.message);
+    assert!(!err.message.contains("lower"), "{}", err.message);
 }
 
 #[test]
@@ -391,8 +420,10 @@ fn build_matches_host_platform_and_debug_redacts_injected_values() {
     ]);
     let policy = EnvPolicy::scrubbed().inject("ANTHROPIC_API_KEY", CANARY);
     assert_eq!(
-        policy.build(parent.clone()),
-        policy.build_for_platform(parent.clone(), cfg!(windows))
+        policy.build(parent.clone()).expect("host build"),
+        policy
+            .build_for_platform(parent.clone(), cfg!(windows))
+            .expect("platform build")
     );
 
     let debug = format!("{policy:?}");
@@ -400,7 +431,9 @@ fn build_matches_host_platform_and_debug_redacts_injected_values() {
     assert!(debug.contains("ANTHROPIC_API_KEY"), "{debug}");
 
     for windows in [false, true] {
-        let env = policy.build_for_platform(parent.clone(), windows);
+        let env = policy
+            .build_for_platform(parent.clone(), windows)
+            .expect("platform build");
         assert_eq!(one(&env, "ANTHROPIC_API_KEY"), Some(CANARY));
         let again = format!("{policy:?}");
         assert!(!again.contains(CANARY));
@@ -434,13 +467,21 @@ fn build_for_platform_is_deterministic() {
         let mut modes = policy.clone();
         modes.mode = InheritMode::Scrub;
         assert_eq!(
-            modes.build_for_platform(parent.clone(), windows),
-            modes.build_for_platform(parent.clone(), windows)
+            modes
+                .build_for_platform(parent.clone(), windows)
+                .expect("scrub build 1"),
+            modes
+                .build_for_platform(parent.clone(), windows)
+                .expect("scrub build 2")
         );
         modes.mode = InheritMode::Full;
         assert_eq!(
-            modes.build_for_platform(parent.clone(), windows),
-            modes.build_for_platform(parent.clone(), windows)
+            modes
+                .build_for_platform(parent.clone(), windows)
+                .expect("full build 1"),
+            modes
+                .build_for_platform(parent.clone(), windows)
+                .expect("full build 2")
         );
     }
 }

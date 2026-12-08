@@ -258,7 +258,7 @@ impl GrokBuildHarness {
         let declared_values = collect_git_work_tree_values(&parent, job);
         let mut env = job
             .env
-            .build_for_platform(parent, host == PromptHost::Windows);
+            .build_for_platform(parent, host == PromptHost::Windows)?;
         remove_env_ignore_ascii_case(&mut env, &[ENV_API_KEY]);
         let workdir = nonempty_workdir(job).map(Path::to_path_buf);
         if host != PromptHost::Windows {

@@ -1081,7 +1081,7 @@ impl Harness for CodebuddyHarness {
         let parent = self.parent_env.clone().unwrap_or_else(parent_env_snapshot);
         let path_env = parent_path(&parent);
         let launch = prepare_launch(&job, &self.bin, cfg!(windows), &path_env)?;
-        let env = materialize_env(&job.env, parent);
+        let env = materialize_env(&job.env, parent)?;
 
         tracing::debug!(
             harness = KIND,

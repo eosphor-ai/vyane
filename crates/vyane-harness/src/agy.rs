@@ -787,7 +787,7 @@ impl Harness for AgyHarness {
             })?;
             let args: Vec<String> = iter.collect();
 
-            let env = materialize_env(&job.env, parent);
+            let env = materialize_env(&job.env, parent)?;
             tracing::debug!(
                 harness = KIND,
                 env_keys = %env_key_list(&env),

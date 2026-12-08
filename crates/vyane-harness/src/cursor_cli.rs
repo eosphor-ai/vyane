@@ -141,11 +141,11 @@ impl CursorCliHarness {
         }
     }
 
-    fn build_env(&self, job: &HarnessJob) -> BTreeMap<String, String> {
+    fn build_env(&self, job: &HarnessJob) -> Result<BTreeMap<String, String>> {
         let parent_env = self.parent_env.clone().unwrap_or_else(parent_env_snapshot);
-        let mut env = materialize_env(&job.env, parent_env);
+        let mut env = materialize_env(&job.env, parent_env)?;
         strip_subscription_overrides(&mut env);
-        env
+        Ok(env)
     }
 
     fn classify_result(&self, result: RunResult) -> Result<HarnessOutcome> {
@@ -426,7 +426,7 @@ impl Harness for CursorCliHarness {
 
     async fn run(&self, job: HarnessJob, cancel: CancellationToken) -> Result<HarnessOutcome> {
         let argv = build_argv(&job)?;
-        let env = self.build_env(&job);
+        let env = self.build_env(&job)?;
 
         tracing::debug!(
             harness = KIND,
@@ -455,7 +455,7 @@ impl Harness for CursorCliHarness {
         on_event: Box<dyn FnMut(HarnessStreamEvent) + Send + Sync>,
     ) -> Result<HarnessOutcome> {
         let argv = build_stream_argv(&job)?;
-        let env = self.build_env(&job);
+        let env = self.build_env(&job)?;
 
         tracing::debug!(
             harness = KIND,
@@ -746,7 +746,7 @@ mod tests {
         let harness =
             CursorCliHarness::with_binary_and_parent_env_for_tests("cursor-agent", parent);
 
-        let scrubbed = harness.build_env(&full_job("hello"));
+        let scrubbed = harness.build_env(&full_job("hello")).unwrap();
         assert_eq!(scrubbed.get("PATH").map(String::as_str), Some("/usr/bin"));
         assert_eq!(scrubbed.get("HOME").map(String::as_str), Some("/tmp/home"));
         assert_subscription_names_absent(&scrubbed);
@@ -760,7 +760,7 @@ mod tests {
             "Cursor_Api_Endpoint".to_string(),
             "EDITOR".to_string(),
         ]);
-        let allowed_env = harness.build_env(&allowed);
+        let allowed_env = harness.build_env(&allowed).unwrap();
         assert_eq!(allowed_env.get("EDITOR").map(String::as_str), Some("vim"));
         assert_subscription_names_absent(&allowed_env);
 
@@ -772,9 +772,9 @@ mod tests {
         env.allow
             .extend([ENV_API_KEY.to_string(), ENV_API_ENDPOINT.to_string()]);
         sample.env = env
+            .clone()
             .inject(ENV_API_KEY, "injected-secret")
             .inject(ENV_API_ENDPOINT, "https://injected.example")
-            .inject("cursor_api_key", "injected-secret-lower")
             .inject("EXPLICIT_CHILD", "yes");
         sample.endpoint = Some(Endpoint {
             base_url: String::new(),
@@ -783,7 +783,7 @@ mod tests {
                 secret: Secret::new("endpoint-secret"),
             }),
         });
-        let child = harness.build_env(&sample);
+        let child = harness.build_env(&sample).unwrap();
         assert_eq!(child.get("EXPLICIT_CHILD").map(String::as_str), Some("yes"));
         assert_eq!(child.get("EDITOR").map(String::as_str), Some("vim"));
         assert_eq!(child.get("PATH").map(String::as_str), Some("/usr/bin"));
@@ -794,7 +794,6 @@ mod tests {
             "https://parent.example",
             "https://parent-mixed.example",
             "injected-secret",
-            "injected-secret-lower",
             "https://injected.example",
             "endpoint-secret",
         ] {
@@ -804,6 +803,24 @@ mod tests {
             );
         }
 
+        let mut lower_sample = full_job("hello");
+        lower_sample.env = env
+            .inject("cursor_api_key", "injected-secret-lower")
+            .inject("cursor_api_endpoint", "https://injected-lower.example")
+            .inject("EXPLICIT_CHILD", "yes");
+        let lower_child = harness.build_env(&lower_sample).unwrap();
+        assert_eq!(
+            lower_child.get("EXPLICIT_CHILD").map(String::as_str),
+            Some("yes")
+        );
+        assert_subscription_names_absent(&lower_child);
+        assert!(
+            !lower_child
+                .values()
+                .any(|value| value.contains("injected-secret-lower")
+                    || value.contains("https://injected-lower.example"))
+        );
+
         sample.endpoint = Some(Endpoint {
             base_url: "https://endpoint.example".into(),
             auth: Some(AuthMaterial {
@@ -811,7 +828,7 @@ mod tests {
                 secret: Secret::new("must-not-leak"),
             }),
         });
-        let blocked = harness.build_env(&sample);
+        let blocked = harness.build_env(&sample).unwrap();
         assert_subscription_names_absent(&blocked);
         assert!(
             !blocked

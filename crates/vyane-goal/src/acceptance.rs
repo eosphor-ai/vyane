@@ -753,7 +753,9 @@ pub(crate) fn run_contained_command(
         None => return Err(ContainedCommandError::SpawnFailed),
     };
     let parent_env: Vec<(String, String)> = std::env::vars().collect();
-    let scrubbed_env = vyane_core::EnvPolicy::default().build(parent_env);
+    let scrubbed_env = vyane_core::EnvPolicy::default()
+        .build(parent_env)
+        .map_err(|_| ContainedCommandError::SpawnFailed)?;
     if cancel.is_cancelled() {
         return Err(ContainedCommandError::Cancelled);
     }

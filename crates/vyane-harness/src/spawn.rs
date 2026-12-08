@@ -1110,7 +1110,7 @@ pub(crate) fn parent_env_snapshot() -> Vec<(String, String)> {
 pub(crate) fn materialize_env(
     policy: &EnvPolicy,
     parent: Vec<(String, String)>,
-) -> BTreeMap<String, String> {
+) -> Result<BTreeMap<String, String>> {
     policy.build(parent)
 }
 

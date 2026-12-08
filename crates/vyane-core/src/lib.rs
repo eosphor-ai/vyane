@@ -19,17 +19,14 @@
 //! as separate fields from configuration all the way into the run ledger.
 //!
 //! This crate contains types, traits and pure helpers, plus the [`securefile`],
-//! [`localipc`], [`proc`], [`adapter_clock`], [`attachments`], and [`binaries`]
-//! primitives. Those primitives are not used by the kernel, the ledger, the CLI,
-//! or the harness spawn path. [`adapter_clock`] is not called by the kernel, the
-//! ledger, the CLI, the harness spawn path, or conversation. [`attachments`]
-//! is not called by conversation, HTTP, or the CLI. [`binaries`] is used by
-//! the harness probe and spawn path and is not called by the CLI. Runtime
-//! orchestration lives in the sibling crates (`vyane-kernel`, `vyane-protocol`,
-//! `vyane-harness`, `vyane-ledger`, …).
+//! [`localipc`], [`proc`], [`attachments`], and [`binaries`] primitives. Those
+//! primitives are not used by the kernel, the ledger, the CLI, or the harness
+//! spawn path. [`attachments`] is not called by conversation, HTTP, or the CLI.
+//! [`binaries`] is used by the harness probe and spawn path and is not called
+//! by the CLI. Runtime orchestration lives in the sibling crates
+//! (`vyane-kernel`, `vyane-protocol`, `vyane-harness`, `vyane-ledger`, …).
 
 pub mod acp_update;
-pub mod adapter_clock;
 pub mod attachments;
 pub mod binaries;
 pub mod chat;
@@ -39,7 +36,6 @@ pub mod error;
 pub mod identifier;
 pub mod localipc;
 pub mod native_authority;
-pub mod path_map;
 pub mod pathsformats;
 pub mod proc;
 pub mod receipt;
@@ -61,7 +57,6 @@ pub use acp_update::{
     ToolCallKind, ToolCallLocation, classify_tool_kind, extract_tool_locations,
     project_session_update, structured_raw_input,
 };
-pub use adapter_clock::{expiry_proof_time, fence_expired_claim, monotonic_time, server_time};
 pub use attachments::{
     ATTACHMENT_TYPES, AttachmentError, AttachmentMetadata, AttachmentStore, DeliveryAttachment,
     MAX_ATTACHMENT_BYTES, delivery_body, validate_upload,
@@ -84,11 +79,6 @@ pub use localipc::{
     PORT_FILE_MAGIC, duplicate_socket, send_loopback_datagram, wait_readable,
 };
 pub use native_authority::{NativeExecutionAuthority, NativeSideEffect};
-pub use path_map::{
-    DisplayPathAliases, LocalhostMapping, PathIdentity, checkout_identity_key, default_wsl_distro,
-    display_path_aliases, identify_path, map_localhost_url, parse_gitdir_pointer,
-    paths_refer_to_same_location, probe_checkout_identity, worktree_common_git_dir,
-};
 pub use pathsformats::{
     local_locator_kind, read_text_exact, strip_extended_path_prefix, windows_filename_problem,
 };

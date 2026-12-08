@@ -43,14 +43,34 @@ pub const HOST_CONTROL_FILE_NAMES: [&str; 1] = [".mcp.json"];
 
 /// Whether `component` names a host control directory or file (see
 /// [`HOST_CONTROL_COMPONENTS`] and [`HOST_CONTROL_FILE_NAMES`]), ignoring
-/// ASCII case.
+/// ASCII case, Windows trailing dots/spaces, and NTFS alternate data stream
+/// (`:stream`) suffixes.
 #[must_use]
 pub fn is_host_control_component(component: &OsStr) -> bool {
     let bytes = component.as_encoded_bytes();
+    // Strip any NTFS alternate data stream suffix (`base:stream[:type]`).
+    let base = match bytes.iter().position(|&b| b == b':') {
+        Some(colon) => &bytes[..colon],
+        None => bytes,
+    };
+    // Strip trailing ASCII dots and spaces, which Win32 path normalization
+    // drops when resolving file and directory names.
+    let trimmed = trim_trailing_dots_and_spaces(base);
     HOST_CONTROL_COMPONENTS
         .iter()
         .chain(HOST_CONTROL_FILE_NAMES.iter())
-        .any(|control| bytes.eq_ignore_ascii_case(control.as_bytes()))
+        .any(|control| trimmed.eq_ignore_ascii_case(control.as_bytes()))
+}
+
+fn trim_trailing_dots_and_spaces(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&last, rest)) = bytes.split_last() {
+        if matches!(last, b'.' | b' ') {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
 }
 
 /// Serializable identity of an opened execution directory.
@@ -266,7 +286,9 @@ mod tests {
 mod control_component_tests {
     use std::ffi::OsStr;
 
-    use super::is_host_control_component;
+    use proptest::prelude::*;
+
+    use super::{HOST_CONTROL_COMPONENTS, HOST_CONTROL_FILE_NAMES, is_host_control_component};
 
     #[test]
     fn host_control_components_match_whole_names_ignoring_ascii_case() {
@@ -291,6 +313,121 @@ mod control_component_tests {
             ".mcp.jsonc",
         ] {
             assert!(!is_host_control_component(OsStr::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn host_control_components_reject_windows_trailing_dots_spaces_and_ntfs_ads() {
+        for name in [
+            ".git.",
+            ".git ",
+            ".git. . ",
+            ".GIT...",
+            ".vyane.",
+            ".codex ",
+            ".claude. ",
+            ".mcp.json ",
+            ".mcp.json.",
+            ".MCP.JSON . .",
+            ".git::$INDEX_ALLOCATION",
+            ".GIT::$INDEX_ALLOCATION",
+            ".git:$DATA",
+            ".git. ::$INDEX_ALLOCATION",
+            ".vyane:stream",
+            ".codex.:$DATA",
+            ".claude :alt:$DATA",
+            ".mcp.json:$DATA",
+            ".mcp.json :stream:$DATA",
+            ".mcp.json.::$DATA",
+        ] {
+            assert!(
+                is_host_control_component(OsStr::new(name)),
+                "expected host control component to be rejected: {name:?}"
+            );
+        }
+
+        for benign in [
+            "..",
+            "...",
+            "   ",
+            ":$DATA",
+            ". :$DATA",
+            ".gitignore.",
+            ".gitignore ",
+            ".gitignore:$DATA",
+            ".mcp.json.bak.",
+            ".mcp.json.bak ",
+            ".mcp.json.bak:$DATA",
+            " .git",
+            "prefix.git.",
+            "prefix.git::$INDEX_ALLOCATION",
+        ] {
+            assert!(
+                !is_host_control_component(OsStr::new(benign)),
+                "expected benign component not to match: {benign:?}"
+            );
+        }
+    }
+
+    fn all_control_names() -> Vec<&'static str> {
+        HOST_CONTROL_COMPONENTS
+            .iter()
+            .chain(HOST_CONTROL_FILE_NAMES.iter())
+            .copied()
+            .collect()
+    }
+
+    fn randomize_ascii_case(input: &str, mask: u64) -> String {
+        input
+            .chars()
+            .enumerate()
+            .map(|(idx, ch)| {
+                if ch.is_ascii_alphabetic() && ((mask >> (idx % 64)) & 1 == 1) {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch.to_ascii_lowercase()
+                }
+            })
+            .collect()
+    }
+
+    proptest! {
+        #[test]
+        fn prop_control_names_with_case_trailing_dots_spaces_and_ads_are_always_blocked(
+            name_idx in 0usize..5,
+            case_mask in any::<u64>(),
+            trailing in "[. ]{0,8}",
+            ads in proptest::option::of(":[A-Za-z0-9_$. :]{0,24}"),
+        ) {
+            let names = all_control_names();
+            let base = randomize_ascii_case(names[name_idx % names.len()], case_mask);
+            let mut candidate = format!("{base}{trailing}");
+            if let Some(stream) = ads {
+                candidate.push_str(&stream);
+            }
+            prop_assert!(
+                is_host_control_component(OsStr::new(&candidate)),
+                "variant was not blocked: {:?}",
+                candidate
+            );
+        }
+
+        #[test]
+        fn prop_non_control_components_with_distinct_base_stay_allowed(
+            base in "[A-Za-z0-9_-]{1,12}",
+            trailing in "[. ]{0,6}",
+            ads in proptest::option::of(":[A-Za-z0-9_$.]{0,16}"),
+        ) {
+            // None of the generated bases begin with '.', so none can equal a control name.
+            let mut candidate = format!("{base}{trailing}");
+            if let Some(stream) = ads {
+                candidate.push_str(&stream);
+            }
+            prop_assert!(
+                !is_host_control_component(OsStr::new(&candidate)),
+                "benign component was falsely blocked: {:?}",
+                candidate
+            );
         }
     }
 }

@@ -20,6 +20,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::{Result, VyaneError};
 use crate::target::Secret;
 
 /// Parent variables that survive scrubbing on every platform. Everything a
@@ -152,6 +153,30 @@ impl EnvPolicy {
         self
     }
 
+    /// Validate that this policy can be materialized without ambiguous key
+    /// collisions on the target platform.
+    ///
+    /// On Windows (`windows == true`), injected environment variable names are
+    /// matched ASCII-case-insensitively by the OS; two distinct keys in
+    /// [`Self::inject`] that differ only by ASCII case fail closed with
+    /// [`crate::ErrorKind::Config`] instead of silently overwriting in ASCII
+    /// key order. Secret values are never included in the error message.
+    pub fn validate_for_platform(&self, windows: bool) -> Result<()> {
+        if !windows {
+            return Ok(());
+        }
+        let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+        for key in self.inject.keys() {
+            let folded = key.to_ascii_lowercase();
+            if let Some(previous) = seen.insert(folded, key.as_str()) {
+                return Err(VyaneError::config(format!(
+                    "conflicting injected environment variable names differing only by ASCII case on Windows: `{previous}` and `{key}`"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Build the concrete child environment from a snapshot of the parent's.
     ///
     /// Same as [`Self::build_for_platform`] with `windows` set to
@@ -160,7 +185,7 @@ impl EnvPolicy {
     pub fn build(
         &self,
         parent: impl IntoIterator<Item = (String, String)>,
-    ) -> BTreeMap<String, String> {
+    ) -> Result<BTreeMap<String, String>> {
         self.build_for_platform(parent, cfg!(windows))
     }
 
@@ -176,7 +201,9 @@ impl EnvPolicy {
     /// `allow` entry that is a case variant of a baseline name does not add
     /// another key; any other allowed name is inserted with the allow-list
     /// spelling, and a later allow entry replaces an earlier case variant.
-    /// Injection removes every ASCII case variant of its name before inserting,
+    /// Injection fails closed with [`crate::ErrorKind::Config`] if two distinct
+    /// injected keys collide under ASCII case folding; otherwise injection
+    /// removes every inherited ASCII case variant of its name before inserting,
     /// so the injected spelling wins.
     ///
     /// Pure function of `(policy, parent, windows)`.
@@ -184,7 +211,8 @@ impl EnvPolicy {
         &self,
         parent: impl IntoIterator<Item = (String, String)>,
         windows: bool,
-    ) -> BTreeMap<String, String> {
+    ) -> Result<BTreeMap<String, String>> {
+        self.validate_for_platform(windows)?;
         let mut out = BTreeMap::new();
         if windows {
             self.inherit_windows(&mut out, parent);
@@ -197,7 +225,7 @@ impl EnvPolicy {
             }
             out.insert(key.clone(), value.expose().to_string());
         }
-        out
+        Ok(out)
     }
 
     /// POSIX rules. Case-sensitive, and identical to the historical `build`.
@@ -282,8 +310,12 @@ fn is_baseline_name(key: &str) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
+    use crate::ErrorKind;
 
     fn parent() -> Vec<(String, String)> {
         [
@@ -300,7 +332,7 @@ mod tests {
 
     #[test]
     fn scrub_drops_credential_lookalikes() {
-        let env = EnvPolicy::scrubbed().build(parent());
+        let env = EnvPolicy::scrubbed().build(parent()).unwrap();
         assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
         assert!(!env.contains_key("SOME_API_KEY"));
         assert!(!env.contains_key("SOME_BASE_URL"));
@@ -311,7 +343,7 @@ mod tests {
     fn allowlist_lets_named_vars_through() {
         let mut policy = EnvPolicy::scrubbed();
         policy.allow.push("EDITOR".to_string());
-        let env = policy.build(parent());
+        let env = policy.build(parent()).unwrap();
         assert_eq!(env.get("EDITOR").map(String::as_str), Some("vim"));
         assert!(!env.contains_key("SOME_API_KEY"));
     }
@@ -325,7 +357,7 @@ mod tests {
         policy
             .inject
             .insert("SOME_API_KEY".into(), Secret::new("child-secret"));
-        let env = policy.build(parent());
+        let env = policy.build(parent()).unwrap();
         assert_eq!(
             env.get("SOME_API_KEY").map(String::as_str),
             Some("child-secret")
@@ -336,7 +368,10 @@ mod tests {
     #[test]
     fn build_is_deterministic() {
         let policy = EnvPolicy::scrubbed().inject("A", "1");
-        assert_eq!(policy.build(parent()), policy.build(parent()));
+        assert_eq!(
+            policy.build(parent()).unwrap(),
+            policy.build(parent()).unwrap()
+        );
     }
 
     #[test]
@@ -361,12 +396,13 @@ mod tests {
         assert_eq!(
             policy
                 .build(parent())
+                .unwrap()
                 .get("ANTHROPIC_API_KEY")
                 .map(String::as_str),
             Some(CANARY)
         );
         for windows in [false, true] {
-            let built = policy.build_for_platform(parent(), windows);
+            let built = policy.build_for_platform(parent(), windows).unwrap();
             assert_eq!(
                 built.get("ANTHROPIC_API_KEY").map(String::as_str),
                 Some(CANARY)
@@ -383,8 +419,140 @@ mod tests {
     fn build_delegates_to_the_host_platform() {
         let policy = EnvPolicy::scrubbed().inject("A", "1");
         assert_eq!(
-            policy.build(parent()),
-            policy.build_for_platform(parent(), cfg!(windows))
+            policy.build(parent()).unwrap(),
+            policy.build_for_platform(parent(), cfg!(windows)).unwrap()
         );
+    }
+
+    #[test]
+    fn windows_build_fails_closed_on_case_colliding_injected_keys() {
+        const REAL_SECRET: &str = "sk-REAL-CANARY-VALUE";
+        const SHADOW_SECRET: &str = "sk-SHADOW-CANARY-VALUE";
+        let policy = EnvPolicy::scrubbed()
+            .inject("API_KEY", REAL_SECRET)
+            .inject("api_key", SHADOW_SECRET);
+
+        let err = policy
+            .build_for_platform(parent(), true)
+            .expect_err("Windows build must fail closed on case-colliding inject keys");
+        assert_eq!(err.kind, ErrorKind::Config);
+        assert!(err.message.contains("API_KEY"), "{}", err.message);
+        assert!(err.message.contains("api_key"), "{}", err.message);
+        assert!(
+            !err.message.contains(REAL_SECRET),
+            "error leaked secret: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains(SHADOW_SECRET),
+            "error leaked secret: {}",
+            err.message
+        );
+
+        // POSIX remains case-sensitive and keeps both keys distinct.
+        let posix = policy.build_for_platform(parent(), false).unwrap();
+        assert_eq!(posix.get("API_KEY").map(String::as_str), Some(REAL_SECRET));
+        assert_eq!(
+            posix.get("api_key").map(String::as_str),
+            Some(SHADOW_SECRET)
+        );
+    }
+
+    fn flip_ascii_case_at_least_one(key: &str, mask: u64) -> String {
+        let mut flipped = false;
+        let mut out = String::with_capacity(key.len());
+        for (idx, ch) in key.chars().enumerate() {
+            if ch.is_ascii_alphabetic() && ((mask >> (idx % 64)) & 1 == 1) {
+                flipped = true;
+                out.push(if ch.is_ascii_lowercase() {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch.to_ascii_lowercase()
+                });
+            } else {
+                out.push(ch);
+            }
+        }
+        if !flipped {
+            out.clear();
+            let mut toggled = false;
+            for ch in key.chars() {
+                if !toggled && ch.is_ascii_alphabetic() {
+                    toggled = true;
+                    out.push(if ch.is_ascii_lowercase() {
+                        ch.to_ascii_uppercase()
+                    } else {
+                        ch.to_ascii_lowercase()
+                    });
+                } else {
+                    out.push(ch);
+                }
+            }
+        }
+        out
+    }
+
+    proptest! {
+        #[test]
+        fn prop_windows_build_rejects_any_ascii_case_colliding_inject_pair(
+            base in "[A-Za-z][A-Za-z0-9_]{0,15}",
+            mask in any::<u64>(),
+            full_mode in any::<bool>(),
+            val_a in "[a-zA-Z0-9_-]{4,16}",
+            val_b in "[a-zA-Z0-9_-]{4,16}",
+        ) {
+            let variant = flip_ascii_case_at_least_one(&base, mask);
+            prop_assume!(variant != base);
+            let secret_a = format!("CANARY_A_{val_a}");
+            let secret_b = format!("CANARY_B_{val_b}");
+            let policy = EnvPolicy {
+                mode: if full_mode { InheritMode::Full } else { InheritMode::Scrub },
+                ..EnvPolicy::scrubbed()
+            }
+            .inject(base.clone(), secret_a.clone())
+            .inject(variant.clone(), secret_b.clone());
+
+            let err = policy.build_for_platform(parent(), true).unwrap_err();
+            prop_assert_eq!(err.kind, ErrorKind::Config);
+            prop_assert!(!err.message.contains(&secret_a));
+            prop_assert!(!err.message.contains(&secret_b));
+
+            let posix = policy.build_for_platform(parent(), false).unwrap();
+            prop_assert_eq!(posix.get(&base).map(String::as_str), Some(secret_a.as_str()));
+            prop_assert_eq!(posix.get(&variant).map(String::as_str), Some(secret_b.as_str()));
+        }
+
+        #[test]
+        fn prop_windows_build_keeps_all_distinct_folded_inject_keys_unique(
+            entries in prop::collection::vec(("[A-Za-z][A-Za-z0-9_]{0,10}", "[a-z0-9]{1,8}"), 0..8),
+            parent_entries in prop::collection::vec(("[A-Za-z][A-Za-z0-9_]{0,10}", "[a-z0-9]{1,8}"), 0..10),
+            full_mode in any::<bool>(),
+        ) {
+            let mut deduped: BTreeMap<String, (String, String)> = BTreeMap::new();
+            for (k, v) in entries {
+                deduped.entry(k.to_ascii_lowercase()).or_insert((k, v));
+            }
+            let mut policy = EnvPolicy {
+                mode: if full_mode { InheritMode::Full } else { InheritMode::Scrub },
+                ..EnvPolicy::scrubbed()
+            };
+            for (k, v) in deduped.values() {
+                policy = policy.inject(k.clone(), v.clone());
+            }
+
+            let built = policy.build_for_platform(parent_entries, true).unwrap();
+            for (k, v) in deduped.values() {
+                prop_assert_eq!(built.get(k).map(String::as_str), Some(v.as_str()));
+            }
+            // No two keys in the materialized Windows env may collide under ASCII case folding.
+            let mut folded_keys = std::collections::BTreeSet::new();
+            for key in built.keys() {
+                prop_assert!(
+                    folded_keys.insert(key.to_ascii_lowercase()),
+                    "duplicate folded key in Windows env: {:?}",
+                    built
+                );
+            }
+        }
     }
 }

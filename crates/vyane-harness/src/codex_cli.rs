@@ -665,7 +665,7 @@ impl CodexCliHarness {
         for (k, v) in endpoint_injections(job.endpoint.as_ref()) {
             policy.inject.insert(k, v);
         }
-        let env = materialize_env(&policy, parent_env_snapshot());
+        let env = materialize_env(&policy, parent_env_snapshot())?;
 
         tracing::debug!(
             harness = "codex-cli",
@@ -755,7 +755,7 @@ impl CodexCliHarness {
         for (k, v) in endpoint_injections(job.endpoint.as_ref()) {
             policy.inject.insert(k, v);
         }
-        let env = materialize_env(&policy, parent_env_snapshot());
+        let env = materialize_env(&policy, parent_env_snapshot())?;
 
         tracing::debug!(
             harness = "codex-cli",

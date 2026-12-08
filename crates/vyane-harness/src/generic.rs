@@ -183,7 +183,7 @@ impl GenericCliHarness {
         }
     }
 
-    fn build_env(&self, job: &HarnessJob) -> BTreeMap<String, String> {
+    fn build_env(&self, job: &HarnessJob) -> Result<BTreeMap<String, String>> {
         let parent = self.parent_env.clone().unwrap_or_else(parent_env_snapshot);
         materialize_env(&job.env, parent)
     }
@@ -329,7 +329,7 @@ impl Harness for GenericCliHarness {
 
     async fn run(&self, job: HarnessJob, cancel: CancellationToken) -> Result<HarnessOutcome> {
         let args = self.rendered_args(&job);
-        let env = self.build_env(&job);
+        let env = self.build_env(&job)?;
 
         tracing::debug!(
             harness = %self.name,

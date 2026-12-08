@@ -342,7 +342,7 @@ impl CodexAppServerHarness {
         for (key, value) in endpoint_injections(job.endpoint.as_ref()) {
             policy.inject.insert(key, value);
         }
-        let env = materialize_env(&policy, parent_env_snapshot());
+        let env = materialize_env(&policy, parent_env_snapshot())?;
         let cwd = job.workdir.clone();
         let sandbox = self.sandbox.clone();
         let key = launch_key(&self.bin, &args, cwd.as_deref(), &env, sandbox.as_ref());
