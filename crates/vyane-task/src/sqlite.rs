@@ -3637,5 +3637,240 @@ mod windows_securefile_tests {
             Some(PrivateProblem::Mode),
             "read-only strict validation must not silently rewrite offline non-private sidecars"
         );
+
+        // Also confirm a truly offline cold open fails closed without rewriting the sidecar.
+        drop(store);
+        assert!(matches!(
+            SqliteTaskStore::open(&path),
+            Err(TaskStoreError::InvalidInput(_))
+        ));
+        assert_eq!(
+            private_problem(SecureTarget::Path(&wal_path), None, false).unwrap(),
+            Some(PrivateProblem::Mode),
+            "cold open must fail closed before SQLite touches an offline non-private sidecar"
+        );
+    }
+
+    #[test]
+    fn reopened_task_store_in_non_private_parent_tightens_sidecars_and_stays_usable() {
+        let root = tempfile::tempdir().unwrap();
+        grant_everyone_read(root.path(), true);
+        assert_eq!(
+            private_problem(SecureTarget::Path(root.path()), None, false).unwrap(),
+            Some(PrivateProblem::Mode)
+        );
+
+        let path = root.path().join("reopen-tasks.sqlite");
+        let created_at = DateTime::<Utc>::from_timestamp_millis(1_781_640_000_000).unwrap();
+        let make_task = |id: &str| NewTask {
+            id: id.into(),
+            kind: crate::TaskKind::Dispatch,
+            origin: crate::TaskOrigin::CliDetached,
+            task_digest: "c".repeat(64),
+            target_key: "codex".into(),
+            created_at,
+        };
+
+        {
+            let initial = SqliteTaskStore::open(&path).unwrap();
+            initial
+                .create("local", make_task("task-before-close"))
+                .unwrap();
+        }
+        assert!(
+            !sqlite_sidecar(&path, "-wal").exists() && !sqlite_sidecar(&path, "-shm").exists(),
+            "closing the last handle should let SQLite remove WAL sidecars before reopen"
+        );
+
+        let reopened = SqliteTaskStore::open(&path).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = sqlite_sidecar(&path, suffix);
+            if sidecar.exists() {
+                assert_eq!(
+                    private_problem(SecureTarget::Path(&sidecar), None, false).unwrap(),
+                    None,
+                    "reopened {suffix} sidecar must be tightened immediately"
+                );
+            }
+        }
+
+        let loaded = reopened
+            .get("local", "task-before-close")
+            .unwrap()
+            .expect("existing task must survive reopen");
+        assert_eq!(loaded.id, "task-before-close");
+
+        // Same-process second open attaches via strict validation.
+        let second = SqliteTaskStore::open(&path).unwrap();
+        assert_eq!(
+            second
+                .get("local", "task-before-close")
+                .unwrap()
+                .unwrap()
+                .id,
+            "task-before-close"
+        );
+
+        // Wait past the SecurityMonitor cache window so steady-state operations
+        // re-run strict validation before the first write after reopen.
+        std::thread::sleep(
+            vyane_store::DEFAULT_SECURITY_RECHECK_INTERVAL + Duration::from_millis(15),
+        );
+
+        assert_eq!(
+            reopened
+                .get("local", "task-before-close")
+                .unwrap()
+                .unwrap()
+                .id,
+            "task-before-close"
+        );
+        let written = reopened
+            .create("local", make_task("task-after-reopen"))
+            .unwrap();
+        assert_eq!(written.id, "task-after-reopen");
+
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = sqlite_sidecar(&path, suffix);
+            if sidecar.exists() {
+                assert_eq!(
+                    private_problem(SecureTarget::Path(&sidecar), None, false).unwrap(),
+                    None,
+                    "post-write {suffix} sidecar must be private"
+                );
+            }
+        }
+
+        std::thread::sleep(
+            vyane_store::DEFAULT_SECURITY_RECHECK_INTERVAL + Duration::from_millis(15),
+        );
+        let third = SqliteTaskStore::open(&path).unwrap();
+        assert_eq!(
+            third.get("local", "task-after-reopen").unwrap().unwrap().id,
+            "task-after-reopen"
+        );
+        assert_eq!(
+            reopened
+                .create("local", make_task("task-after-reopen-2"))
+                .unwrap()
+                .id,
+            "task-after-reopen-2"
+        );
+    }
+
+    #[test]
+    fn reopened_dispatch_store_in_non_private_parent_tightens_sidecars_and_stays_usable() {
+        use crate::{ScheduleSpec, SqliteDispatchStore};
+
+        let root = tempfile::tempdir().unwrap();
+        grant_everyone_read(root.path(), true);
+        assert_eq!(
+            private_problem(SecureTarget::Path(root.path()), None, false).unwrap(),
+            Some(PrivateProblem::Mode)
+        );
+
+        let path = root.path().join("reopen-dispatch.sqlite");
+        let now = DateTime::<Utc>::from_timestamp_millis(1_781_640_000_000).unwrap();
+
+        {
+            let initial = SqliteDispatchStore::open(&path).unwrap();
+            initial
+                .create_schedule(
+                    "local",
+                    ScheduleSpec::new("sched-before-close", 60, now),
+                    now,
+                )
+                .unwrap();
+        }
+        assert!(
+            !sqlite_sidecar(&path, "-wal").exists() && !sqlite_sidecar(&path, "-shm").exists(),
+            "closing the last handle should let SQLite remove WAL sidecars before reopen"
+        );
+
+        let reopened = SqliteDispatchStore::open(&path).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = sqlite_sidecar(&path, suffix);
+            if sidecar.exists() {
+                assert_eq!(
+                    private_problem(SecureTarget::Path(&sidecar), None, false).unwrap(),
+                    None,
+                    "reopened {suffix} sidecar must be tightened immediately"
+                );
+            }
+        }
+
+        let loaded = reopened
+            .get_schedule("local", "sched-before-close")
+            .unwrap()
+            .expect("existing schedule must survive reopen");
+        assert_eq!(loaded.id, "sched-before-close");
+
+        // Same-process second open attaches via strict validation.
+        let second = SqliteDispatchStore::open(&path).unwrap();
+        assert_eq!(
+            second
+                .get_schedule("local", "sched-before-close")
+                .unwrap()
+                .unwrap()
+                .id,
+            "sched-before-close"
+        );
+
+        // Wait past the SecurityMonitor cache window before the first write after reopen.
+        std::thread::sleep(
+            vyane_store::DEFAULT_SECURITY_RECHECK_INTERVAL + Duration::from_millis(15),
+        );
+
+        assert_eq!(
+            reopened
+                .get_schedule("local", "sched-before-close")
+                .unwrap()
+                .unwrap()
+                .id,
+            "sched-before-close"
+        );
+        let created = reopened
+            .create_schedule(
+                "local",
+                ScheduleSpec::new("sched-after-reopen", 120, now),
+                now,
+            )
+            .unwrap();
+        assert_eq!(created.id, "sched-after-reopen");
+
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = sqlite_sidecar(&path, suffix);
+            if sidecar.exists() {
+                assert_eq!(
+                    private_problem(SecureTarget::Path(&sidecar), None, false).unwrap(),
+                    None,
+                    "post-write {suffix} sidecar must be private"
+                );
+            }
+        }
+
+        std::thread::sleep(
+            vyane_store::DEFAULT_SECURITY_RECHECK_INTERVAL + Duration::from_millis(15),
+        );
+        let third = SqliteDispatchStore::open(&path).unwrap();
+        assert_eq!(
+            third
+                .get_schedule("local", "sched-after-reopen")
+                .unwrap()
+                .unwrap()
+                .id,
+            "sched-after-reopen"
+        );
+        assert_eq!(
+            reopened
+                .create_schedule(
+                    "local",
+                    ScheduleSpec::new("sched-after-reopen-2", 180, now),
+                    now,
+                )
+                .unwrap()
+                .id,
+            "sched-after-reopen-2"
+        );
     }
 }

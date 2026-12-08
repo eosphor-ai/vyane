@@ -135,7 +135,6 @@ fn writer_loop(
     receiver: Receiver<WriteJob>,
 ) {
     let mut batch = Vec::with_capacity(max_batch);
-    let mut sidecars_checked = false;
 
     while let Ok(first) = receiver.recv() {
         batch.clear();
@@ -151,8 +150,7 @@ fn writer_loop(
             &mut connection,
             &path,
             schema_check,
-            tighten_sidecars && !sidecars_checked,
-            &mut sidecars_checked,
+            tighten_sidecars,
             &mut batch,
         );
     }
@@ -166,8 +164,7 @@ fn run_batch(
     connection: &mut Connection,
     path: &Path,
     schema_check: SchemaCheckFn,
-    should_tighten_sidecars: bool,
-    sidecars_checked: &mut bool,
+    tighten_sidecars: bool,
     batch: &mut Vec<WriteJob>,
 ) {
     let mut transaction = match connection.transaction_with_behavior(TransactionBehavior::Immediate)
@@ -204,18 +201,17 @@ fn run_batch(
             let _ = transaction.rollback();
             return;
         };
-        if should_tighten_sidecars {
-            if let Err(error) = crate::path::validate_database_files(path) {
-                let _ = transaction.rollback();
-                (reply.deliver)(Err(error));
-                return;
-            }
-            *sidecars_checked = true;
+        if tighten_sidecars && let Err(error) = crate::path::validate_database_files(path) {
+            let _ = transaction.rollback();
+            (reply.deliver)(Err(error));
+            return;
         }
-        match transaction.commit() {
-            Ok(()) => (reply.deliver)(Ok(())),
-            Err(error) => (reply.deliver)(Err(StoreError::from(error))),
-        }
+        let outcome = match transaction.commit() {
+            Ok(()) if tighten_sidecars => crate::path::validate_database_files(path),
+            Ok(()) => Ok(()),
+            Err(error) => Err(StoreError::from(error)),
+        };
+        (reply.deliver)(outcome);
         return;
     }
 
@@ -248,17 +244,18 @@ fn run_batch(
         return;
     }
 
-    if should_tighten_sidecars {
-        if let Err(error) = crate::path::validate_database_files(path) {
-            let _ = transaction.rollback();
-            fail_pending(pending, error);
-            return;
-        }
-        *sidecars_checked = true;
+    if tighten_sidecars && let Err(error) = crate::path::validate_database_files(path) {
+        let _ = transaction.rollback();
+        fail_pending(pending, error);
+        return;
     }
 
     match transaction.commit() {
         Ok(()) => {
+            if tighten_sidecars && let Err(error) = crate::path::validate_database_files(path) {
+                fail_pending(pending, error);
+                return;
+            }
             for reply in pending {
                 (reply.deliver)(Ok(()));
             }
@@ -321,5 +318,100 @@ fn fail_pending(pending: Vec<PendingReply>, error: StoreError) {
                 .unwrap_or_else(|| StoreError::Io(std::io::Error::other("commit failed")))
         };
         (reply.deliver)(Err(err));
+    }
+}
+
+#[cfg(all(test, windows))]
+#[allow(clippy::unwrap_used)]
+mod windows_tests {
+    use std::process::Command;
+
+    use vyane_core::securefile::{PrivateProblem, SecureTarget, private_problem};
+
+    use super::*;
+    use crate::path::{
+        open_database_unchecked, prepare_database_path, sqlite_sidecar, validate_database_files,
+    };
+    use crate::pragma::{EngineConfig, configure_writer_connection, enable_wal};
+
+    #[test]
+    fn writer_tightens_sidecars_on_first_commit_and_subsequent_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let grant = Command::new("icacls")
+            .arg(dir.path())
+            .arg("/grant")
+            .arg("*S-1-1-0:(OI)(CI)R")
+            .output()
+            .expect("run icacls /grant");
+        assert!(grant.status.success());
+        assert_eq!(
+            private_problem(SecureTarget::Path(dir.path()), None, false).unwrap(),
+            Some(PrivateProblem::Mode)
+        );
+
+        let path = dir.path().join("writer-sidecars.sqlite3");
+        {
+            prepare_database_path(&path).unwrap();
+            let conn = open_database_unchecked(&path).unwrap();
+            enable_wal(&conn).unwrap();
+            configure_writer_connection(&conn, &EngineConfig::default()).unwrap();
+            conn.execute_batch("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);")
+                .unwrap();
+            validate_database_files(&path).unwrap();
+        }
+        let wal = sqlite_sidecar(&path, "-wal");
+        let shm = sqlite_sidecar(&path, "-shm");
+        assert!(!wal.exists() && !shm.exists());
+
+        // Reopen with a raw writer connection (without post-open sidecar
+        // tightening) so the writer thread must tighten the inherited sidecars
+        // on its first commit and again on subsequent batches.
+        let conn = open_database_unchecked(&path).unwrap();
+        configure_writer_connection(&conn, &EngineConfig::default()).unwrap();
+
+        let writer = WriterThread::spawn(conn, path.clone(), |_| Ok(()), 8, true).unwrap();
+        writer
+            .execute::<_, StoreError, _>(|conn| {
+                conn.execute("INSERT INTO kv (k, v) VALUES ('k1', 'v1')", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(wal.exists() && shm.exists());
+        assert_eq!(
+            private_problem(SecureTarget::Path(&wal), None, false).unwrap(),
+            None,
+            "first commit must tighten newly created -wal sidecar"
+        );
+        assert_eq!(
+            private_problem(SecureTarget::Path(&shm), None, false).unwrap(),
+            None,
+            "first commit must tighten newly created -shm sidecar"
+        );
+
+        // Simulate a sidecar inheriting the non-private parent ACL after a
+        // subsequent recreation; later write batches must still tighten it
+        // instead of being suppressed by a one-shot flag.
+        let reset = Command::new("icacls")
+            .arg(&wal)
+            .arg("/reset")
+            .output()
+            .expect("run icacls /reset");
+        assert!(reset.status.success());
+        assert_eq!(
+            private_problem(SecureTarget::Path(&wal), None, false).unwrap(),
+            Some(PrivateProblem::Mode)
+        );
+
+        writer
+            .execute::<_, StoreError, _>(|conn| {
+                conn.execute("INSERT INTO kv (k, v) VALUES ('k2', 'v2')", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            private_problem(SecureTarget::Path(&wal), None, false).unwrap(),
+            None,
+            "subsequent write batch must tighten recreated non-private -wal sidecar"
+        );
     }
 }

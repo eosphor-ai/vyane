@@ -311,20 +311,28 @@ impl Drop for BorrowedConnection<'_> {
         let panicking = std::thread::panicking();
         match self {
             Self::IdleWriter { engine, conn } => {
-                let mut slot = acquire_mutex(&engine.writer_slot);
                 if panicking {
-                    drop(conn.take());
+                    let discarded = conn.take();
+                    {
+                        let _oc = acquire_mutex(&engine.open_close_lock);
+                        drop(discarded);
+                    }
+                    let mut slot = acquire_mutex(&engine.writer_slot);
                     // Re-open lazily if needed; mark slot closed only on drop.
                     *slot = WriterSlot::Idle(None);
+                    engine.writer_cv.notify_all();
                 } else {
+                    let mut slot = acquire_mutex(&engine.writer_slot);
                     *slot = WriterSlot::Idle(conn.take());
+                    engine.writer_cv.notify_all();
                 }
-                engine.writer_cv.notify_all();
             }
             Self::PooledReader { engine, conn } => {
                 if panicking {
-                    let _oc = acquire_mutex(&engine.open_close_lock);
-                    drop(conn.take());
+                    {
+                        let _oc = acquire_mutex(&engine.open_close_lock);
+                        drop(conn.take());
+                    }
                     engine.readers.discard();
                 } else if let Some(c) = conn.take() {
                     engine.readers.checkin(c);
@@ -336,10 +344,13 @@ impl Drop for BorrowedConnection<'_> {
 
 /// Exclusive connection guard holding the per-path lifecycle write lock.
 ///
-/// The SQLite connection is closed before the lifecycle lock is released.
+/// The SQLite connection is closed under the per-path `open_close_lock` before
+/// the lifecycle lock is released.
 pub struct ExclusiveConnectionGuard<'a> {
-    // Field order is load-bearing: `connection` drops before `_life`.
-    connection: Connection,
+    // Field order is load-bearing: `connection` is dropped in `Drop` under
+    // `open_close_lock` before `_life` is released.
+    connection: Option<Connection>,
+    open_close_lock: &'a Mutex<()>,
     _life: RwLockWriteGuard<'a, ()>,
 }
 
@@ -347,13 +358,26 @@ impl Deref for ExclusiveConnectionGuard<'_> {
     type Target = Connection;
 
     fn deref(&self) -> &Self::Target {
-        &self.connection
+        self.connection
+            .as_ref()
+            .expect("exclusive sqlite connection present until drop")
     }
 }
 
 impl DerefMut for ExclusiveConnectionGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.connection
+        self.connection
+            .as_mut()
+            .expect("exclusive sqlite connection present until drop")
+    }
+}
+
+impl Drop for ExclusiveConnectionGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(connection) = self.connection.take() {
+            let _oc = acquire_mutex(self.open_close_lock);
+            drop(connection);
+        }
     }
 }
 
@@ -436,9 +460,14 @@ impl SqliteEngine {
         configure_writer_connection(&connection, &config)?;
 
         let mutated = (spec.migrate_and_validate)(&mut connection)?;
-        if mutated {
-            // Newly created WAL/SHM sidecars in a non-private parent directory
-            // must be tightened immediately after migration/creation.
+        #[cfg(windows)]
+        let tighten_sidecars = mutated || crate::path::parent_has_non_private_mode(path);
+        #[cfg(not(windows))]
+        let tighten_sidecars = mutated;
+        if tighten_sidecars {
+            // Newly created or reopened WAL/SHM sidecars in a non-private
+            // parent directory must be tightened immediately after SQLite
+            // opens or migrates the database.
             validate_database_files(path)?;
         }
 
@@ -611,7 +640,8 @@ impl SqliteEngine {
         configure_writer_connection(&connection, &self.config)?;
         validate_database_files(&self.path)?;
         Ok(ExclusiveConnectionGuard {
-            connection,
+            connection: Some(connection),
+            open_close_lock: &self.open_close_lock,
             _life: life,
         })
     }
@@ -893,5 +923,172 @@ mod tests {
             .unwrap();
 
         assert_eq!(keys, vec!["existing", "ok-0", "ok-2", "ok-4", "ok-6"]);
+    }
+
+    #[test]
+    fn exclusive_connection_guard_drops_under_open_close_lock() {
+        let dir = private_tempdir();
+        let path = dir.path().join("exclusive-drop.sqlite3");
+        let engine = SqliteEngine::open(&path, test_spec(), EngineConfig::default()).unwrap();
+
+        let guard = engine.exclusive_connection().unwrap();
+        let locked = Arc::new(Barrier::new(2));
+        let released = Arc::new(AtomicBool::new(false));
+        let lock = Arc::clone(&engine.open_close_lock);
+        let locked_bg = Arc::clone(&locked);
+        let released_bg = Arc::clone(&released);
+
+        let holder = std::thread::spawn(move || {
+            let _oc = acquire_mutex(&lock);
+            locked_bg.wait();
+            std::thread::sleep(Duration::from_millis(40));
+            released_bg.store(true, Ordering::Release);
+        });
+
+        locked.wait();
+        drop(guard);
+        assert!(
+            released.load(Ordering::Acquire),
+            "ExclusiveConnectionGuard::drop must acquire open_close_lock before closing"
+        );
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn idle_writer_panic_closes_under_open_close_lock_and_recovers() {
+        let dir = private_tempdir();
+        let path = dir.path().join("idle-writer-panic.sqlite3");
+        let engine = SqliteEngine::open(&path, test_spec(), EngineConfig::default()).unwrap();
+
+        let locked = Arc::new(Barrier::new(2));
+        let released = Arc::new(AtomicBool::new(false));
+        let lock = Arc::clone(&engine.open_close_lock);
+        let locked_bg = Arc::clone(&locked);
+        let released_bg = Arc::clone(&released);
+
+        let holder = std::thread::spawn(move || {
+            let _oc = acquire_mutex(&lock);
+            locked_bg.wait();
+            std::thread::sleep(Duration::from_millis(40));
+            released_bg.store(true, Ordering::Release);
+        });
+
+        let panic_engine = Arc::clone(&engine);
+        let panic_result = std::thread::spawn(move || {
+            let _ = panic_engine.read::<(), StoreError, _>(|_conn| {
+                locked.wait();
+                panic!("intentional reader panic on borrowed idle writer");
+            });
+        })
+        .join();
+        assert!(panic_result.is_err(), "reader thread must panic");
+        assert!(
+            released.load(Ordering::Acquire),
+            "BorrowedConnection::IdleWriter panic drop must acquire open_close_lock"
+        );
+        holder.join().unwrap();
+
+        // Engine must recover cleanly and serve subsequent writes and reads.
+        engine
+            .write::<_, StoreError, _>(|conn| {
+                conn.execute("INSERT INTO kv (k, v) VALUES ('after-panic', 'ok')", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let value: String = engine
+            .read::<_, StoreError, _>(|conn| {
+                Ok(
+                    conn.query_row("SELECT v FROM kv WHERE k = 'after-panic'", [], |row| {
+                        row.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        assert_eq!(value, "ok");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reopen_and_write_in_non_private_parent_keeps_sidecars_private() {
+        use std::process::Command;
+        use vyane_core::securefile::{PrivateProblem, SecureTarget, private_problem};
+
+        let dir = tempfile::tempdir().unwrap();
+        let output = Command::new("icacls")
+            .arg(dir.path())
+            .arg("/grant")
+            .arg("*S-1-1-0:(OI)(CI)R")
+            .output()
+            .expect("run icacls");
+        assert!(output.status.success());
+        assert_eq!(
+            private_problem(SecureTarget::Path(dir.path()), None, false).unwrap(),
+            Some(PrivateProblem::Mode)
+        );
+
+        let path = dir.path().join("reopen-sidecar.sqlite3");
+        {
+            let initial = SqliteEngine::open(&path, test_spec(), EngineConfig::default()).unwrap();
+            initial
+                .write::<_, StoreError, _>(|conn| {
+                    conn.execute("INSERT INTO kv (k, v) VALUES ('init', '1')", [])?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert!(
+            !crate::path::sqlite_sidecar(&path, "-wal").exists()
+                && !crate::path::sqlite_sidecar(&path, "-shm").exists()
+        );
+
+        // Reopen with an already-migrated schema (`mutated == false`) and verify
+        // both reopened and post-commit WAL sidecars are tightened.
+        let reopened = SqliteEngine::open(&path, test_spec(), EngineConfig::default()).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = crate::path::sqlite_sidecar(&path, suffix);
+            if sidecar.exists() {
+                assert_eq!(
+                    private_problem(SecureTarget::Path(&sidecar), None, false).unwrap(),
+                    None,
+                    "reopened {suffix} sidecar must be private immediately"
+                );
+            }
+        }
+        reopened
+            .write::<_, StoreError, _>(|conn| {
+                conn.execute("INSERT INTO kv (k, v) VALUES ('after-reopen', '2')", [])?;
+                Ok(())
+            })
+            .unwrap();
+
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = crate::path::sqlite_sidecar(&path, suffix);
+            assert!(
+                sidecar.exists(),
+                "expected {suffix} sidecar to exist after commit"
+            );
+            assert_eq!(
+                private_problem(SecureTarget::Path(&sidecar), None, false).unwrap(),
+                None,
+                "writer must keep {suffix} sidecar private after commit"
+            );
+        }
+
+        // Wait past SecurityMonitor interval and verify steady-state read + write
+        // + second attach stay healthy.
+        std::thread::sleep(
+            crate::pragma::DEFAULT_SECURITY_RECHECK_INTERVAL + Duration::from_millis(15),
+        );
+        let attached = SqliteEngine::open(&path, test_spec(), EngineConfig::default()).unwrap();
+        let value: String = attached
+            .read::<_, StoreError, _>(|conn| {
+                Ok(
+                    conn.query_row("SELECT v FROM kv WHERE k = 'after-reopen'", [], |row| {
+                        row.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        assert_eq!(value, "2");
     }
 }
