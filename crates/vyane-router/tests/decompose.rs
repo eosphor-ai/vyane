@@ -9,7 +9,8 @@ use vyane_router::dag::{self, CycleMode, DagError, UnknownDependencyMode};
 use vyane_router::decompose::{self, DECOMPOSE_SYSTEM_PROMPT, DecompositionPlan, Subtask};
 use vyane_router::{
     DecompositionLimits, DecompositionValidationError, build_decomposition_prompt,
-    build_merge_prompt, parse_decomposition, topological_layers,
+    build_decomposition_prompt_with_limits, build_merge_prompt, parse_decomposition,
+    topological_layers,
 };
 
 fn deps(edges: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
@@ -624,4 +625,24 @@ fn public_validation_and_prompt_contract_from_external_crate() {
         DecompositionValidationError::TooManyLayers { count: 3, max: 2 } => {}
         other => panic!("unexpected error: {other:?}"),
     }
+
+    let partial_limits: DecompositionLimits =
+        serde_json::from_str(r#"{"max_subtasks": 5, "max_layers": 2}"#).unwrap();
+    assert_eq!(partial_limits.max_subtasks, 5);
+    assert_eq!(partial_limits.max_layers, 2);
+    assert_eq!(
+        partial_limits.max_name_bytes,
+        DecompositionLimits::DEFAULT_MAX_NAME_BYTES
+    );
+
+    let custom_prompt =
+        build_decomposition_prompt_with_limits("Ship feature end to end", &partial_limits);
+    assert!(custom_prompt.contains("Return between 1 and 5 subtasks (maximum 5)."));
+    assert!(custom_prompt.contains("within 2 execution layers."));
+
+    let bidi_plan = plan(vec![sub("safe\u{202e}spoof", "Run check", &[])]);
+    assert_eq!(
+        bidi_plan.validate(),
+        Err(DecompositionValidationError::SubtaskNameControlChar { index: 0 }),
+    );
 }

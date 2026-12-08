@@ -1,7 +1,8 @@
 //! Parse, validate, and order a decomposition plan.
 //!
-//! [`build_decomposition_prompt`] formats a deterministic planner prompt whose
-//! JSON output matches [`parse_decomposition`]. [`parse_decomposition`] reads
+//! [`build_decomposition_prompt`] and [`build_decomposition_prompt_with_limits`]
+//! format deterministic planner prompts whose JSON output matches
+//! [`parse_decomposition`]. [`parse_decomposition`] reads
 //! one JSON object from a bare document, a markdown fence, or prose that
 //! contains an object with `should_decompose`.
 //! [`DecompositionPlan::validate`] and [`DecompositionPlan::validate_with_limits`]
@@ -84,7 +85,11 @@ impl Subtask {
 }
 
 /// Bounds enforced when validating a [`DecompositionPlan`].
+///
+/// Omitted fields fall back to [`DecompositionLimits::default`] when
+/// deserializing from partial JSON or other serde inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 #[non_exhaustive]
 pub struct DecompositionLimits {
     /// Maximum number of subtasks allowed in a single plan.
@@ -205,7 +210,7 @@ pub enum DecompositionValidationError {
         /// Configured maximum byte length.
         max: usize,
     },
-    /// A subtask name contains an ASCII or Unicode control character.
+    /// A subtask name contains an ASCII/Unicode control or invisible/bidi format character.
     SubtaskNameControlChar {
         /// Zero-based index of the offending subtask.
         index: usize,
@@ -279,10 +284,29 @@ impl DecompositionValidationError {
     }
 }
 
+fn is_disallowed_name_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{00AD}' // Soft hyphen (Cf)
+                | '\u{061C}' // Arabic letter mark (bidi Cf)
+                | '\u{180E}' // Mongolian vowel separator (Cf)
+                | '\u{200B}'..='\u{200F}' // Zero-width and directional marks (Cf)
+                | '\u{2028}'..='\u{2029}' // Line and paragraph separators (Zl/Zp)
+                | '\u{202A}'..='\u{202E}' // Bidi embedding and override controls (Cf)
+                | '\u{2060}'..='\u{2064}' // Word joiner and invisible operators (Cf)
+                | '\u{2066}'..='\u{206F}' // Bidi isolates and deprecated format chars (Cf)
+                | '\u{FEFF}' // Byte order mark / zero-width no-break space (Cf)
+                | '\u{FFF9}'..='\u{FFFB}' // Interlinear annotation controls (Cf)
+                | '\u{E0001}' // Language tag (Cf)
+                | '\u{E0020}'..='\u{E007F}' // Unicode tag characters (Cf)
+        )
+}
+
 fn is_safe_display_name(name: &str) -> bool {
     !name.trim().is_empty()
         && name.len() <= DecompositionLimits::DEFAULT_MAX_NAME_BYTES
-        && !name.chars().any(char::is_control)
+        && !name.chars().any(is_disallowed_name_char)
 }
 
 impl fmt::Display for DecompositionValidationError {
@@ -306,7 +330,7 @@ impl fmt::Display for DecompositionValidationError {
             ),
             Self::SubtaskNameControlChar { index } => write!(
                 formatter,
-                "subtask at index {index} name contains a control character"
+                "subtask at index {index} name contains a disallowed control or format character"
             ),
             Self::DuplicateSubtaskName { name } => {
                 write!(formatter, "duplicate subtask name `{name}`")
@@ -439,7 +463,7 @@ impl DecompositionPlan {
                     max: limits.max_name_bytes,
                 });
             }
-            if subtask.name.chars().any(char::is_control) {
+            if subtask.name.chars().any(is_disallowed_name_char) {
                 return Err(DecompositionValidationError::SubtaskNameControlChar { index });
             }
             if subtask.name.trim().is_empty() {
@@ -625,7 +649,24 @@ pub fn parse_decomposition(response: &str) -> DecompositionPlan {
 /// structural rules enforced by [`DecompositionPlan::validate`].
 #[must_use]
 pub fn build_decomposition_prompt(task: &str, max_subtasks: usize) -> String {
-    let max_subtasks = max_subtasks.clamp(1, DecompositionLimits::DEFAULT_MAX_SUBTASKS);
+    let limits = DecompositionLimits::default()
+        .with_max_subtasks(max_subtasks.clamp(1, DecompositionLimits::DEFAULT_MAX_SUBTASKS));
+    build_decomposition_prompt_with_limits(task, &limits)
+}
+
+/// Build a deterministic prompt asking a planner model to decompose `task`
+/// under explicit [`DecompositionLimits`].
+///
+/// `limits.max_subtasks` and `limits.max_layers` are clamped to at least `1`
+/// so callers cannot request an empty plan or zero execution layers. Unlike
+/// [`build_decomposition_prompt`], custom ceilings above
+/// [`DecompositionLimits::DEFAULT_MAX_SUBTASKS`] are preserved. The requested
+/// JSON output matches [`parse_decomposition`] and the structural rules
+/// enforced by [`DecompositionPlan::validate_with_limits`].
+#[must_use]
+pub fn build_decomposition_prompt_with_limits(task: &str, limits: &DecompositionLimits) -> String {
+    let max_subtasks = limits.max_subtasks.max(1);
+    let max_layers = limits.max_layers.max(1);
     format!(
         "Analyze the task below and produce a structured decomposition plan.\n\
          \n\
@@ -654,10 +695,9 @@ pub fn build_decomposition_prompt(task: &str, max_subtasks: usize) -> String {
          \n\
          ## Task\n\
          {task}",
-        max_name_bytes = DecompositionLimits::DEFAULT_MAX_NAME_BYTES,
-        max_task_bytes = DecompositionLimits::DEFAULT_MAX_TASK_BYTES,
-        max_deps = DecompositionLimits::DEFAULT_MAX_DEPENDENCIES_PER_SUBTASK,
-        max_layers = DecompositionLimits::DEFAULT_MAX_LAYERS,
+        max_name_bytes = limits.max_name_bytes,
+        max_task_bytes = limits.max_task_bytes,
+        max_deps = limits.max_dependencies_per_subtask,
     )
 }
 
@@ -838,7 +878,8 @@ fn inline_object(text: &str) -> Option<Map<String, Value>> {
 mod tests {
     use super::{
         DECOMPOSE_SYSTEM_PROMPT, DecompositionLimits, DecompositionPlan,
-        DecompositionValidationError, Subtask, build_decomposition_prompt, build_merge_prompt,
+        DecompositionValidationError, Subtask, build_decomposition_prompt,
+        build_decomposition_prompt_with_limits, build_merge_prompt, is_disallowed_name_char,
         parse_decomposition,
     };
     use std::collections::BTreeMap;
@@ -1104,6 +1145,42 @@ mod tests {
     }
 
     #[test]
+    fn limits_partial_json_deserialization_falls_back_to_defaults() {
+        let empty: DecompositionLimits = serde_json::from_str("{}").expect("empty object");
+        assert_eq!(empty, DecompositionLimits::default());
+
+        let only_subtasks: DecompositionLimits =
+            serde_json::from_str(r#"{"max_subtasks": 4}"#).expect("partial max_subtasks");
+        assert_eq!(
+            only_subtasks,
+            DecompositionLimits::default().with_max_subtasks(4)
+        );
+
+        let subset: DecompositionLimits = serde_json::from_str(
+            r#"{"max_layers": 3, "max_name_bytes": 64, "max_dependencies_per_subtask": 2}"#,
+        )
+        .expect("partial subset");
+        assert_eq!(
+            subset,
+            DecompositionLimits::default()
+                .with_max_layers(3)
+                .with_max_name_bytes(64)
+                .with_max_dependencies_per_subtask(2),
+        );
+
+        let full = DecompositionLimits::new()
+            .with_max_subtasks(20)
+            .with_max_layers(5)
+            .with_max_name_bytes(96)
+            .with_max_task_bytes(4_096)
+            .with_max_dependencies_per_subtask(6);
+        let serialized = serde_json::to_string(&full).expect("serialize limits");
+        let round_trip: DecompositionLimits =
+            serde_json::from_str(&serialized).expect("deserialize full limits");
+        assert_eq!(round_trip, full);
+    }
+
+    #[test]
     fn validate_rejects_empty_plan_and_subtask_count_overflow() {
         let empty = plan_of(Vec::new());
         assert_eq!(
@@ -1148,14 +1225,47 @@ mod tests {
             "\u{001b}[31mred",
             "del\u{007f}char",
             "c1\u{0085}nel",
+            "soft\u{00ad}hyphen",
+            "alm\u{061c}bidi",
+            "mvs\u{180e}sep",
+            "zwsp\u{200b}id",
+            "zwnj\u{200c}id",
+            "zwj\u{200d}id",
+            "lrm\u{200e}id",
+            "rlm\u{200f}id",
+            "ls\u{2028}line",
+            "ps\u{2029}para",
+            "lre\u{202a}embed",
+            "rle\u{202b}embed",
+            "pdf\u{202c}pop",
+            "lro\u{202d}override",
+            "rlo\u{202e}spoof",
+            "wj\u{2060}joiner",
+            "lri\u{2066}isolate",
+            "rli\u{2067}isolate",
+            "fsi\u{2068}isolate",
+            "pdi\u{2069}isolate",
+            "deprecated\u{206a}fmt",
+            "\u{feff}bom_prefix",
+            "anno\u{fff9}anchor",
+            "tag\u{e0001}lang",
+            "tag\u{e0041}hidden",
         ] {
             let control_plan = plan_of(vec![sub(bad_name, "Task", &[])]);
             assert_eq!(
                 control_plan.validate(),
                 Err(DecompositionValidationError::SubtaskNameControlChar { index: 0 }),
-                "expected control-char error for {bad_name:?}",
+                "expected control/format-char error for {bad_name:?}",
             );
         }
+
+        // Ordinary ASCII and non-ASCII Unicode identifiers remain valid.
+        let unicode_plan = plan_of(vec![
+            sub("step_1", "Task 1", &[]),
+            sub("甲", "任务甲", &["step_1"]),
+            sub("analyse-données", "Task 3", &["甲"]),
+        ]);
+        assert!(unicode_plan.validate().is_ok());
 
         let name_limits = DecompositionLimits::new().with_max_name_bytes(8);
         let exact_name = plan_of(vec![sub("12345678", "Task", &[])]);
@@ -1322,6 +1432,7 @@ mod tests {
             plan_of(vec![sub("", secret, &[])]),
             plan_of(vec![sub(&format!("long_prefix_{secret}"), secret, &[])]),
             plan_of(vec![sub(&format!("c\n{secret}"), secret, &[])]),
+            plan_of(vec![sub(&format!("bidi\u{202e}{secret}"), secret, &[])]),
             plan_of(vec![sub("dup", secret, &[]), sub("dup", secret, &[])]),
             plan_of(vec![sub("empty_body", "   ", &[])]),
             plan_of(vec![sub("huge_body", &secret.repeat(2), &[])]),
@@ -1332,7 +1443,9 @@ mod tests {
             ]),
             plan_of(vec![sub("u1", secret, &["missing_step"])]),
             plan_of(vec![sub("u2", secret, &[&format!("bad\n{secret}")])]),
-            plan_of(vec![sub("u3", secret, &[&secret.repeat(5)])]),
+            plan_of(vec![sub("u3", secret, &[&format!("bad\u{202e}{secret}")])]),
+            plan_of(vec![sub("u4", secret, &[&format!("bad\u{200b}{secret}")])]),
+            plan_of(vec![sub("u5", secret, &[&secret.repeat(5)])]),
             plan_of(vec![sub("c1", secret, &["c2"]), sub("c2", secret, &["c1"])]),
         ];
 
@@ -1347,8 +1460,8 @@ mod tests {
                 "Display output leaked secret marker: {rendered}"
             );
             assert!(
-                !rendered.chars().any(char::is_control),
-                "Display output contained control character: {rendered:?}"
+                !rendered.chars().any(is_disallowed_name_char),
+                "Display output contained disallowed control/format character: {rendered:?}"
             );
             let dyn_err: &dyn Error = &err;
             assert_eq!(dyn_err.to_string(), rendered);
@@ -1478,5 +1591,43 @@ mod tests {
         assert_eq!(parsed_example.subtasks[0].provider, "auto");
         assert!(parsed_example.subtasks[0].depends_on.is_empty());
         assert!(parsed_example.validate().is_ok());
+    }
+
+    #[test]
+    fn build_decomposition_prompt_with_limits_reflects_custom_limits_and_clamps_minimums() {
+        let task = "Split migration into independent service updates";
+
+        // Default limits match build_decomposition_prompt at DEFAULT_MAX_SUBTASKS.
+        assert_eq!(
+            build_decomposition_prompt_with_limits(task, &DecompositionLimits::default()),
+            build_decomposition_prompt(task, DecompositionLimits::DEFAULT_MAX_SUBTASKS),
+        );
+
+        let custom = DecompositionLimits::new()
+            .with_max_subtasks(24)
+            .with_max_layers(4)
+            .with_max_name_bytes(64)
+            .with_max_task_bytes(4_096)
+            .with_max_dependencies_per_subtask(3);
+        let prompt_a = build_decomposition_prompt_with_limits(task, &custom);
+        let prompt_b = build_decomposition_prompt_with_limits(task, &custom);
+        assert_eq!(prompt_a, prompt_b);
+        assert!(prompt_a.contains("Return between 1 and 24 subtasks (maximum 24)."));
+        assert!(prompt_a.contains("at most 64 bytes, and free of control characters."));
+        assert!(prompt_a.contains("self-contained, and at most 4096 bytes."));
+        assert!(prompt_a.contains("at most 3 dependencies per subtask"));
+        assert!(prompt_a.contains("within 4 execution layers."));
+        assert!(prompt_a.ends_with(&format!("## Task\n{task}")));
+
+        // Zero subtasks and zero layers clamp up to 1.
+        let zeroed = DecompositionLimits::new()
+            .with_max_subtasks(0)
+            .with_max_layers(0);
+        let clamped = build_decomposition_prompt_with_limits(task, &zeroed);
+        assert!(clamped.contains("Return between 1 and 1 subtasks (maximum 1)."));
+        assert!(clamped.contains("within 1 execution layers."));
+
+        let parsed_example = parse_decomposition(&prompt_a);
+        assert!(parsed_example.validate_with_limits(&custom).is_ok());
     }
 }
