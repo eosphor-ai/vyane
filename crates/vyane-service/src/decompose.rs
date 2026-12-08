@@ -801,17 +801,23 @@ impl<E: DecomposeStepExecutor> DecomposeRunner<E> {
                     prompt: subtask_prompt(subtask, &outputs, request.dependency_context),
                 })
                 .collect();
-            let results: Vec<Option<Result<String, DecomposeStepFault>>> = stream::iter(&steps)
-                .map(|step| async move {
-                    if cancel.is_cancelled() {
-                        None
-                    } else {
-                        Some(self.run_step(step).await)
-                    }
-                })
-                .buffered(request.max_concurrency)
-                .collect()
-                .await;
+            let results: Vec<Option<Result<String, DecomposeStepFault>>> = stream::iter(
+                // Build the futures first: a closure-returned future in the
+                // stream type keeps `run` from being provably `Send`.
+                steps
+                    .iter()
+                    .map(|step| async move {
+                        if cancel.is_cancelled() {
+                            None
+                        } else {
+                            Some(self.run_step(step).await)
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .buffered(request.max_concurrency)
+            .collect()
+            .await;
 
             let mut layer_ok = true;
             for (step, result) in steps.into_iter().zip(results) {
@@ -1121,10 +1127,10 @@ mod tests {
     use vyane_router::{DecompositionPlan, Subtask};
 
     use super::{
-        DecomposeError, DecomposeRequest, DecomposeRequestError, DecomposeRunner, DecomposeStatus,
-        DecomposeStep, DecomposeStepExecutor, DecomposeStepFault, DecomposeStepKind,
-        DecomposeTarget, MAX_DECOMPOSE_STEP_TIMEOUT_SECS, ServiceDecomposeExecutor, SubtaskStatus,
-        subtask_prompt,
+        DecomposeError, DecomposeReport, DecomposeRequest, DecomposeRequestError, DecomposeRunner,
+        DecomposeStatus, DecomposeStep, DecomposeStepExecutor, DecomposeStepFault,
+        DecomposeStepKind, DecomposeTarget, MAX_DECOMPOSE_STEP_TIMEOUT_SECS,
+        ServiceDecomposeExecutor, SubtaskStatus, subtask_prompt,
     };
     use crate::{LoadedConfig, StoragePaths, VyaneService};
 
@@ -1132,6 +1138,22 @@ mod tests {
 
     fn target(selector: &str) -> DecomposeTarget {
         DecomposeTarget::new(selector).expect("target")
+    }
+
+    /// Compile-time check: hosts that need `Send` futures, such as an MCP
+    /// tool handler, can await the service-backed runner.
+    fn service_run_future<'a>(
+        runner: &'a DecomposeRunner<ServiceDecomposeExecutor<'a>>,
+        request: DecomposeRequest,
+        cancel: CancellationToken,
+    ) -> impl std::future::Future<Output = Result<DecomposeReport, DecomposeError>> + Send + 'a
+    {
+        runner.run(request, cancel)
+    }
+
+    #[test]
+    fn service_runner_future_is_send() {
+        let _ = service_run_future;
     }
 
     #[test]

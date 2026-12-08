@@ -16,6 +16,7 @@ use serde::Deserialize;
 const TOOLS: &[&str] = &[
     "vyane_broadcast",
     "vyane_check",
+    "vyane_decompose",
     "vyane_dispatch",
     "vyane_feedback",
     "vyane_history",
@@ -30,9 +31,9 @@ const TOOLS: &[&str] = &[
     "vyane_workflow_submit",
 ];
 
-/// `vyane mcp-smoke` prints at most its default of 14 names. `tool_count` stays
+/// `vyane mcp-smoke` prints at most its default of 15 names. `tool_count` stays
 /// the full sorted set.
-const SMOKE_DEFAULT_NAME_LIMIT: usize = 14;
+const SMOKE_DEFAULT_NAME_LIMIT: usize = 15;
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

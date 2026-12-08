@@ -468,7 +468,7 @@ async fn stdio_session_inspect_is_scoped_redacted_strict_and_read_only() -> anyh
     )
     .await??;
     let tools = client.list_all_tools().await?;
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 15);
     let tool = tools
         .iter()
         .find(|t| t.name == "vyane_session_inspect")
