@@ -33,22 +33,22 @@
 //! prompt, model output or credential.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension as _, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use vyane_store::{
+    DatabaseHeader, EngineConfig, SchemaSpec, SqliteEngine, application_id, user_version,
+};
 
 use crate::model::validate_text;
-use crate::sqlite::{
-    BUSY_TIMEOUT, DatabaseHeader, LockedConnection, acquire_op_lock, configure_connection,
-    enable_wal, normalize_timestamp, open_database, open_readonly_database, prepare_database_path,
-    process_connection_lock, regular_database_file_exists, user_version, validate_database_files,
-};
+use crate::sqlite::{normalize_timestamp, to_store_error};
 use crate::{Result, TaskStoreError};
 
 /// Schema version of the dispatch database, stored in `PRAGMA user_version`.
 pub const DISPATCH_SCHEMA_VERSION: u32 = 1;
+const DISPATCH_SCHEMA_TAG: &str = "vyane-dispatch";
 /// `PRAGMA application_id` that marks a dispatch database ("VYDL").
 const DISPATCH_APPLICATION_ID: i64 = 0x5659_444C;
 const MIGRATION_DISPATCH_0001: &str =
@@ -205,17 +205,14 @@ impl ScheduleRecord {
 
 /// SQLite-backed work leases and interval schedules.
 ///
-/// Like [`crate::SqliteTaskStore`], the store keeps only a path and opens a
-/// short-lived connection per operation. Same-process callers share a per-file
-/// mutex across the full connection lifetime so `SQLITE_OPEN_NO_MUTEX` handles
-/// never overlap inside SQLite's Unix VFS lock tables; every write runs in an
-/// IMMEDIATE transaction so SQLite serializes writers across processes.
+/// Backed by a resident [`SqliteEngine`] shared across same-process handles via
+/// a canonical-path `Weak` registry. Writes run inside `BEGIN IMMEDIATE`
+/// transactions with `PRAGMA synchronous = FULL` and `SAVEPOINT` group commit;
+/// reads reuse pooled WAL connections with `prepare_cached`.
 #[derive(Clone)]
 pub struct SqliteDispatchStore {
     path: PathBuf,
-    /// Serializes every same-process use of this database file; see
-    /// [`crate::SqliteTaskStore`].
-    op_lock: Arc<Mutex<()>>,
+    engine: Arc<SqliteEngine>,
 }
 
 impl std::fmt::Debug for SqliteDispatchStore {
@@ -227,6 +224,58 @@ impl std::fmt::Debug for SqliteDispatchStore {
     }
 }
 
+fn dispatch_schema_spec() -> SchemaSpec {
+    SchemaSpec {
+        schema_tag: DISPATCH_SCHEMA_TAG,
+        schema_mismatch_message: "database is not a dispatch database",
+        pre_wal_check: |connection| {
+            check_version(connection)
+                .map(|_| ())
+                .map_err(to_store_error)
+        },
+        migrate_and_validate: |connection| {
+            migrate_and_validate_dispatch_schema(connection).map_err(to_store_error)
+        },
+        require_current_schema: |connection| {
+            require_current_schema(connection).map_err(to_store_error)
+        },
+    }
+}
+
+fn migrate_and_validate_dispatch_schema(connection: &mut Connection) -> Result<bool> {
+    let found = check_version(connection)?;
+    if found == DISPATCH_SCHEMA_VERSION {
+        validate_schema(connection)?;
+        return Ok(false);
+    }
+
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let found = check_version(&transaction)?;
+    if found == DISPATCH_SCHEMA_VERSION {
+        validate_schema(&transaction)?;
+        transaction.commit()?;
+        return Ok(false);
+    }
+    if found == 0 {
+        let objects: i64 = transaction.query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
+            [],
+            |row| row.get(0),
+        )?;
+        if objects != 0 || application_id(&transaction)? != 0 {
+            return Err(TaskStoreError::CorruptData(
+                "database is not an empty or existing dispatch database".into(),
+            ));
+        }
+        transaction.execute_batch(MIGRATION_DISPATCH_0001)?;
+        transaction.pragma_update(None, "application_id", DISPATCH_APPLICATION_ID)?;
+        transaction.pragma_update(None, "user_version", DISPATCH_SCHEMA_VERSION)?;
+    }
+    validate_schema(&transaction)?;
+    transaction.commit()?;
+    Ok(true)
+}
+
 impl SqliteDispatchStore {
     /// Open or create a dispatch database.
     ///
@@ -234,12 +283,8 @@ impl SqliteDispatchStore {
     /// is not a dispatch database is rejected without modification.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
-        let store = Self {
-            op_lock: process_connection_lock(&path)?,
-            path,
-        };
-        store.initialize()?;
-        Ok(store)
+        let engine = SqliteEngine::open(&path, dispatch_schema_spec(), EngineConfig::default())?;
+        Ok(Self { path, engine })
     }
 
     #[must_use]
@@ -247,59 +292,19 @@ impl SqliteDispatchStore {
         &self.path
     }
 
-    fn initialize(&self) -> Result<()> {
-        let _op = acquire_op_lock(&self.op_lock);
-        prepare_database_path(&self.path)?;
-        let mut connection = open_database(&self.path)?;
-        connection.busy_timeout(BUSY_TIMEOUT)?;
-        check_version(&connection)?;
-        enable_wal(&connection)?;
-        configure_connection(&connection)?;
-        validate_database_files(&self.path)?;
-
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let found = check_version(&transaction)?;
-        if found == 0 {
-            let objects: i64 = transaction.query_row(
-                "SELECT COUNT(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",
-                [],
-                |row| row.get(0),
-            )?;
-            if objects != 0 || application_id(&transaction)? != 0 {
-                return Err(TaskStoreError::CorruptData(
-                    "database is not an empty or existing dispatch database".into(),
-                ));
-            }
-            transaction.execute_batch(MIGRATION_DISPATCH_0001)?;
-            transaction.pragma_update(None, "application_id", DISPATCH_APPLICATION_ID)?;
-            transaction.pragma_update(None, "user_version", DISPATCH_SCHEMA_VERSION)?;
-        }
-        validate_schema(&transaction)?;
-        validate_database_files(&self.path)?;
-        transaction.commit()?;
-        validate_database_files(&self.path)
+    #[cfg(test)]
+    fn connection(&self) -> Result<vyane_store::ExclusiveConnectionGuard<'_>> {
+        Ok(self.engine.exclusive_connection()?)
     }
 
-    fn connection(&self) -> Result<LockedConnection<'_>> {
-        let op = acquire_op_lock(&self.op_lock);
-        let connection = open_database(&self.path)?;
-        connection.busy_timeout(BUSY_TIMEOUT)?;
-        require_current_schema(&connection)?;
-        configure_connection(&connection)?;
-        validate_database_files(&self.path)?;
-        Ok(LockedConnection::new(connection, op))
-    }
-
-    fn write<T>(&self, operation: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // Re-check under the writer lock: another process may have migrated
-        // the file between connect and BEGIN IMMEDIATE.
-        require_current_schema(&transaction)?;
-        let value = operation(&transaction)?;
-        validate_database_files(&self.path)?;
-        transaction.commit()?;
-        Ok(value)
+    fn write<T>(
+        &self,
+        operation: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+    {
+        self.engine.write(operation)
     }
 
     // ----- leases -------------------------------------------------------
@@ -307,8 +312,8 @@ impl SqliteDispatchStore {
     /// Read one lease. A work id that was never claimed returns `None`.
     pub fn get_lease(&self, owner: &str, work_id: &str) -> Result<Option<WorkLease>> {
         validate_scope(owner, "work id", work_id)?;
-        let connection = self.connection()?;
-        lease_row(&connection, owner, work_id)
+        self.engine
+            .read(|connection| lease_row(connection, owner, work_id))
     }
 
     /// Claim a lease for `holder` until `now + ttl`.
@@ -330,12 +335,15 @@ impl SqliteDispatchStore {
         validate_text("lease holder", holder, MAX_ID_BYTES)?;
         let now = normalize_timestamp(now)?;
         let expires_at = lease_expiry(now, ttl)?;
-        self.write(|transaction| {
-            let Some(before) = lease_row(transaction, owner, work_id)? else {
+        let owner = owner.to_string();
+        let work_id = work_id.to_string();
+        let holder = holder.to_string();
+        self.write(move |connection| {
+            let Some(before) = lease_row(connection, &owner, &work_id)? else {
                 let lease = WorkLease {
-                    owner: owner.to_string(),
-                    work_id: work_id.to_string(),
-                    holder: Some(holder.to_string()),
+                    owner,
+                    work_id,
+                    holder: Some(holder),
                     lease_epoch: 1,
                     acquired_at: Some(now),
                     heartbeat_at: Some(now),
@@ -343,7 +351,7 @@ impl SqliteDispatchStore {
                     last_handoff: None,
                     updated_at: now,
                 };
-                insert_lease(transaction, &lease)?;
+                insert_lease(connection, &lease)?;
                 return Ok(lease);
             };
             let mut after = before.clone();
@@ -351,22 +359,22 @@ impl SqliteDispatchStore {
                 let current = before.holder.as_deref().unwrap_or_default();
                 if current != holder {
                     return Err(TaskStoreError::LeaseOwnerMismatch {
-                        id: work_id.to_string(),
-                        expected: holder.to_string(),
+                        id: work_id,
+                        expected: holder,
                         actual: current.to_string(),
                     });
                 }
                 after.heartbeat_at = Some(now);
                 after.expires_at = before.expires_at.map(|old| old.max(expires_at));
             } else {
-                after.holder = Some(holder.to_string());
+                after.holder = Some(holder);
                 after.lease_epoch = next_counter(before.lease_epoch, "lease epoch")?;
                 after.acquired_at = Some(now);
                 after.heartbeat_at = Some(now);
                 after.expires_at = Some(expires_at);
             }
             after.updated_at = before.updated_at.max(now);
-            update_lease(transaction, &after)?;
+            update_lease(connection, &after)?;
             Ok(after)
         })
     }
@@ -388,14 +396,17 @@ impl SqliteDispatchStore {
         validate_text("lease holder", holder, MAX_ID_BYTES)?;
         let now = normalize_timestamp(now)?;
         let expires_at = lease_expiry(now, ttl)?;
-        self.write(|transaction| {
+        let owner = owner.to_string();
+        let work_id = work_id.to_string();
+        let holder = holder.to_string();
+        self.write(move |connection| {
             let before =
-                require_live_holder(transaction, owner, work_id, holder, lease_epoch, now)?;
+                require_live_holder(connection, &owner, &work_id, &holder, lease_epoch, now)?;
             let mut after = before.clone();
             after.heartbeat_at = Some(now);
             after.expires_at = before.expires_at.map(|old| old.max(expires_at));
             after.updated_at = before.updated_at.max(now);
-            update_lease(transaction, &after)?;
+            update_lease(connection, &after)?;
             Ok(after)
         })
     }
@@ -415,17 +426,20 @@ impl SqliteDispatchStore {
         validate_scope(owner, "work id", work_id)?;
         validate_text("lease holder", holder, MAX_ID_BYTES)?;
         let now = normalize_timestamp(now)?;
-        self.write(|transaction| {
-            let before = lease_row(transaction, owner, work_id)?.ok_or_else(|| {
+        let owner = owner.to_string();
+        let work_id = work_id.to_string();
+        let holder = holder.to_string();
+        self.write(move |connection| {
+            let before = lease_row(connection, &owner, &work_id)?.ok_or_else(|| {
                 TaskStoreError::NotFound {
-                    id: work_id.to_string(),
+                    id: work_id.clone(),
                 }
             })?;
-            require_holder(&before, holder, lease_epoch)?;
+            require_holder(&before, &holder, lease_epoch)?;
             let mut after = before.clone();
             clear_holder(&mut after);
             after.updated_at = before.updated_at.max(now);
-            update_lease(transaction, &after)?;
+            update_lease(connection, &after)?;
             Ok(after)
         })
     }
@@ -458,22 +472,27 @@ impl SqliteDispatchStore {
         let summary = sanitize_handoff_summary(summary)?;
         let now = normalize_timestamp(now)?;
         let expires_at = lease_expiry(now, ttl)?;
-        self.write(|transaction| {
-            let before = require_live_holder(transaction, owner, work_id, from, lease_epoch, now)?;
+        let owner = owner.to_string();
+        let work_id = work_id.to_string();
+        let from = from.to_string();
+        let to = to.to_string();
+        self.write(move |connection| {
+            let before =
+                require_live_holder(connection, &owner, &work_id, &from, lease_epoch, now)?;
             let mut after = before.clone();
-            after.holder = Some(to.to_string());
+            after.holder = Some(to.clone());
             after.lease_epoch = next_counter(before.lease_epoch, "lease epoch")?;
             after.acquired_at = Some(now);
             after.heartbeat_at = Some(now);
             after.expires_at = Some(expires_at);
             after.last_handoff = Some(LeaseHandoff {
-                from: from.to_string(),
-                to: to.to_string(),
+                from,
+                to,
                 summary,
                 at: now,
             });
             after.updated_at = before.updated_at.max(now);
-            update_lease(transaction, &after)?;
+            update_lease(connection, &after)?;
             Ok(after)
         })
     }
@@ -486,9 +505,10 @@ impl SqliteDispatchStore {
         validate_text("owner", owner, MAX_ID_BYTES)?;
         let now = normalize_timestamp(now)?;
         let now_ms = now.timestamp_millis();
-        self.write(|transaction| {
+        let owner = owner.to_string();
+        self.write(move |connection| {
             let ids = {
-                let mut statement = transaction.prepare(
+                let mut statement = connection.prepare_cached(
                     "SELECT work_id FROM work_leases \
                      WHERE owner = ?1 AND holder IS NOT NULL AND expires_at_ms <= ?2 \
                      ORDER BY work_id ASC",
@@ -497,13 +517,13 @@ impl SqliteDispatchStore {
                     .query_map(params![owner, now_ms], |row| row.get::<_, String>(0))?
                     .collect::<std::result::Result<Vec<_>, _>>()?
             };
-            transaction.execute(
+            let mut update = connection.prepare_cached(
                 "UPDATE work_leases SET holder = NULL, acquired_at_ms = NULL, \
                      heartbeat_at_ms = NULL, expires_at_ms = NULL, \
                      updated_at_ms = MAX(updated_at_ms, ?2) \
                  WHERE owner = ?1 AND holder IS NOT NULL AND expires_at_ms <= ?2",
-                params![owner, now_ms],
             )?;
+            update.execute(params![owner, now_ms])?;
             Ok(ids)
         })
     }
@@ -533,35 +553,36 @@ impl SqliteDispatchStore {
             updated_at: now,
             id: spec.id,
         };
-        self.write(|transaction| {
-            if schedule_row(transaction, owner, &record.id)?.is_some() {
+        let owner = owner.to_string();
+        self.write(move |connection| {
+            if schedule_row(connection, &owner, &record.id)?.is_some() {
                 return Err(TaskStoreError::AlreadyExists {
                     id: record.id.clone(),
                 });
             }
-            transaction.execute(
+            let mut statement = connection.prepare_cached(
                 "INSERT INTO work_schedules (owner, id, interval_secs, next_due_at_ms, enabled, \
                      max_concurrency, in_flight, trigger_count, last_triggered_at_ms, revision, \
                      updated_at_ms) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, NULL, 0, ?7)",
-                params![
-                    owner,
-                    record.id,
-                    u64_to_i64(record.interval_secs, "interval")?,
-                    record.next_due_at.timestamp_millis(),
-                    record.enabled,
-                    record.max_concurrency,
-                    now.timestamp_millis(),
-                ],
             )?;
-            Ok(record.clone())
+            statement.execute(params![
+                owner,
+                record.id,
+                u64_to_i64(record.interval_secs, "interval")?,
+                record.next_due_at.timestamp_millis(),
+                record.enabled,
+                record.max_concurrency,
+                now.timestamp_millis(),
+            ])?;
+            Ok(record)
         })
     }
 
     pub fn get_schedule(&self, owner: &str, id: &str) -> Result<Option<ScheduleRecord>> {
         validate_scope(owner, "schedule id", id)?;
-        let connection = self.connection()?;
-        schedule_row(&connection, owner, id)
+        self.engine
+            .read(|connection| schedule_row(connection, owner, id))
     }
 
     /// Every schedule for `owner`, including disabled and busy rows, ordered by id.
@@ -577,30 +598,22 @@ impl SqliteDispatchStore {
     ) -> Result<Vec<ScheduleRecord>> {
         validate_text("owner", owner, MAX_ID_BYTES)?;
         let path = path.as_ref();
-        // A missing file is an empty list, before any lock. Lock-key
-        // normalization does not create parents, so a file that disappears
-        // after this check still cannot recreate its directory.
-        if !regular_database_file_exists(path)? {
-            return Ok(Vec::new());
-        }
-        let lock = process_connection_lock(path)?;
-        let op = acquire_op_lock(&lock);
-        if !regular_database_file_exists(path)? {
-            return Ok(Vec::new());
-        }
-        let connection = open_readonly_database(path, check_header)?;
-        connection.busy_timeout(BUSY_TIMEOUT)?;
-        connection.pragma_update(None, "query_only", true)?;
-        require_current_schema(&connection)?;
-        let connection = LockedConnection::new(connection, op);
-        let schedules = {
-            let mut statement = connection.prepare(&format!(
-                "{SELECT_SCHEDULES} WHERE owner = ?1 ORDER BY id ASC"
-            ))?;
-            let rows = statement.query_map(params![owner], row_to_schedule)?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()?
-        };
-        Ok(schedules)
+        let listed =
+            SqliteEngine::read_readonly_without_create::<Vec<ScheduleRecord>, TaskStoreError>(
+                path,
+                DISPATCH_SCHEMA_TAG,
+                "database is not a dispatch database",
+                |header| check_header(header).map_err(to_store_error),
+                |connection| require_current_schema(connection).map_err(to_store_error),
+                |connection| {
+                    let mut statement = connection.prepare_cached(&format!(
+                        "{SELECT_SCHEDULES} WHERE owner = ?1 ORDER BY id ASC"
+                    ))?;
+                    let rows = statement.query_map(params![owner], row_to_schedule)?;
+                    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+                },
+            )?;
+        Ok(listed.unwrap_or_default())
     }
 
     /// Turn a schedule on or off. Guarded by the expected revision.
@@ -614,7 +627,7 @@ impl SqliteDispatchStore {
     ) -> Result<ScheduleRecord> {
         validate_scope(owner, "schedule id", id)?;
         let now = normalize_timestamp(now)?;
-        self.mutate_schedule(owner, id, Some(expected_revision), now, |record| {
+        self.mutate_schedule(owner, id, Some(expected_revision), now, move |record| {
             record.enabled = enabled;
             Ok(())
         })
@@ -635,18 +648,20 @@ impl SqliteDispatchStore {
             ));
         }
         let now = normalize_timestamp(now)?;
-        let connection = self.connection()?;
-        let mut statement = connection.prepare(&format!(
-            "{SELECT_SCHEDULES} \
-             WHERE owner = ?1 AND enabled = 1 AND next_due_at_ms <= ?2 \
-                   AND in_flight < max_concurrency \
-             ORDER BY next_due_at_ms ASC, id ASC LIMIT ?3"
-        ))?;
-        let rows = statement.query_map(
-            params![owner, now.timestamp_millis(), usize_to_i64(limit)?],
-            row_to_schedule,
-        )?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        let limit_i64 = usize_to_i64(limit)?;
+        self.engine.read(|connection| {
+            let mut statement = connection.prepare_cached(&format!(
+                "{SELECT_SCHEDULES} \
+                 WHERE owner = ?1 AND enabled = 1 AND next_due_at_ms <= ?2 \
+                       AND in_flight < max_concurrency \
+                 ORDER BY next_due_at_ms ASC, id ASC LIMIT ?3"
+            ))?;
+            let rows = statement.query_map(
+                params![owner, now.timestamp_millis(), limit_i64],
+                row_to_schedule,
+            )?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
     }
 
     /// Record one run of a due schedule and advance its next due time.
@@ -669,7 +684,7 @@ impl SqliteDispatchStore {
     ) -> Result<ScheduleRecord> {
         validate_scope(owner, "schedule id", id)?;
         let now = normalize_timestamp(now)?;
-        self.mutate_schedule(owner, id, Some(expected_revision), now, |record| {
+        self.mutate_schedule(owner, id, Some(expected_revision), now, move |record| {
             if !record.enabled {
                 return Err(TaskStoreError::InvalidInput("schedule is disabled".into()));
             }
@@ -695,7 +710,7 @@ impl SqliteDispatchStore {
     pub fn finish_run(&self, owner: &str, id: &str, now: DateTime<Utc>) -> Result<ScheduleRecord> {
         validate_scope(owner, "schedule id", id)?;
         let now = normalize_timestamp(now)?;
-        self.mutate_schedule(owner, id, None, now, |record| {
+        self.mutate_schedule(owner, id, None, now, move |record| {
             record.in_flight = record.in_flight.checked_sub(1).ok_or_else(|| {
                 TaskStoreError::InvalidInput("schedule has no run in flight".into())
             })?;
@@ -709,16 +724,18 @@ impl SqliteDispatchStore {
         id: &str,
         expected_revision: Option<u64>,
         now: DateTime<Utc>,
-        mutation: impl FnOnce(&mut ScheduleRecord) -> Result<()>,
+        mutation: impl FnOnce(&mut ScheduleRecord) -> Result<()> + Send + 'static,
     ) -> Result<ScheduleRecord> {
-        self.write(|transaction| {
-            let before = schedule_row(transaction, owner, id)?
-                .ok_or_else(|| TaskStoreError::NotFound { id: id.to_string() })?;
+        let owner = owner.to_string();
+        let id = id.to_string();
+        self.write(move |connection| {
+            let before = schedule_row(connection, &owner, &id)?
+                .ok_or_else(|| TaskStoreError::NotFound { id: id.clone() })?;
             if let Some(expected) = expected_revision
                 && expected != before.revision
             {
                 return Err(TaskStoreError::Conflict {
-                    id: id.to_string(),
+                    id,
                     expected_revision: expected,
                     actual_revision: before.revision,
                     expected_executor_epoch: 0,
@@ -729,26 +746,26 @@ impl SqliteDispatchStore {
             mutation(&mut after)?;
             after.revision = next_counter(before.revision, "schedule revision")?;
             after.updated_at = before.updated_at.max(now);
-            let changed = transaction.execute(
+            let mut statement = connection.prepare_cached(
                 "UPDATE work_schedules SET next_due_at_ms = ?3, enabled = ?4, in_flight = ?5, \
                      trigger_count = ?6, last_triggered_at_ms = ?7, revision = ?8, \
                      updated_at_ms = ?9 \
                  WHERE owner = ?1 AND id = ?2 AND revision = ?10",
-                params![
-                    owner,
-                    id,
-                    after.next_due_at.timestamp_millis(),
-                    after.enabled,
-                    after.in_flight,
-                    u64_to_i64(after.trigger_count, "trigger count")?,
-                    after
-                        .last_triggered_at
-                        .map(|value| value.timestamp_millis()),
-                    u64_to_i64(after.revision, "schedule revision")?,
-                    after.updated_at.timestamp_millis(),
-                    u64_to_i64(before.revision, "schedule revision")?,
-                ],
             )?;
+            let changed = statement.execute(params![
+                owner,
+                id,
+                after.next_due_at.timestamp_millis(),
+                after.enabled,
+                after.in_flight,
+                u64_to_i64(after.trigger_count, "trigger count")?,
+                after
+                    .last_triggered_at
+                    .map(|value| value.timestamp_millis()),
+                u64_to_i64(after.revision, "schedule revision")?,
+                after.updated_at.timestamp_millis(),
+                u64_to_i64(before.revision, "schedule revision")?,
+            ])?;
             if changed != 1 {
                 return Err(TaskStoreError::CorruptData(
                     "schedule row changed inside its write transaction".into(),
@@ -1048,10 +1065,6 @@ fn check_header(header: &DatabaseHeader) -> Result<()> {
     Ok(())
 }
 
-fn application_id(connection: &Connection) -> Result<i64> {
-    Ok(connection.pragma_query_value(None, "application_id", |row| row.get(0))?)
-}
-
 fn require_current_schema(connection: &Connection) -> Result<()> {
     if check_version(connection)? != DISPATCH_SCHEMA_VERSION {
         return Err(TaskStoreError::CorruptData(format!(
@@ -1106,70 +1119,67 @@ fn validate_schema(connection: &Connection) -> Result<()> {
 }
 
 fn lease_row(connection: &Connection, owner: &str, work_id: &str) -> Result<Option<WorkLease>> {
-    Ok(connection
-        .query_row(
-            "SELECT owner, work_id, holder, lease_epoch, acquired_at_ms, heartbeat_at_ms, \
-                    expires_at_ms, handoff_from, handoff_to, handoff_summary, handoff_at_ms, \
-                    updated_at_ms \
-             FROM work_leases WHERE owner = ?1 AND work_id = ?2",
-            params![owner, work_id],
-            row_to_lease,
-        )
+    let mut statement = connection.prepare_cached(
+        "SELECT owner, work_id, holder, lease_epoch, acquired_at_ms, heartbeat_at_ms, \
+                expires_at_ms, handoff_from, handoff_to, handoff_summary, handoff_at_ms, \
+                updated_at_ms \
+         FROM work_leases WHERE owner = ?1 AND work_id = ?2",
+    )?;
+    Ok(statement
+        .query_row(params![owner, work_id], row_to_lease)
         .optional()?)
 }
 
 fn schedule_row(connection: &Connection, owner: &str, id: &str) -> Result<Option<ScheduleRecord>> {
-    Ok(connection
-        .query_row(
-            &format!("{SELECT_SCHEDULES} WHERE owner = ?1 AND id = ?2"),
-            params![owner, id],
-            row_to_schedule,
-        )
+    let mut statement =
+        connection.prepare_cached(&format!("{SELECT_SCHEDULES} WHERE owner = ?1 AND id = ?2"))?;
+    Ok(statement
+        .query_row(params![owner, id], row_to_schedule)
         .optional()?)
 }
 
-fn insert_lease(transaction: &Transaction<'_>, lease: &WorkLease) -> Result<()> {
-    transaction.execute(
+fn insert_lease(connection: &Connection, lease: &WorkLease) -> Result<()> {
+    let mut statement = connection.prepare_cached(
         "INSERT INTO work_leases (owner, work_id, holder, lease_epoch, acquired_at_ms, \
              heartbeat_at_ms, expires_at_ms, handoff_from, handoff_to, handoff_summary, \
              handoff_at_ms, updated_at_ms) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, NULL, NULL, ?8)",
-        params![
-            lease.owner,
-            lease.work_id,
-            lease.holder,
-            u64_to_i64(lease.lease_epoch, "lease epoch")?,
-            lease.acquired_at.map(|value| value.timestamp_millis()),
-            lease.heartbeat_at.map(|value| value.timestamp_millis()),
-            lease.expires_at.map(|value| value.timestamp_millis()),
-            lease.updated_at.timestamp_millis(),
-        ],
     )?;
+    statement.execute(params![
+        lease.owner,
+        lease.work_id,
+        lease.holder,
+        u64_to_i64(lease.lease_epoch, "lease epoch")?,
+        lease.acquired_at.map(|value| value.timestamp_millis()),
+        lease.heartbeat_at.map(|value| value.timestamp_millis()),
+        lease.expires_at.map(|value| value.timestamp_millis()),
+        lease.updated_at.timestamp_millis(),
+    ])?;
     Ok(())
 }
 
-fn update_lease(transaction: &Transaction<'_>, lease: &WorkLease) -> Result<()> {
+fn update_lease(connection: &Connection, lease: &WorkLease) -> Result<()> {
     let handoff = lease.last_handoff.as_ref();
-    transaction.execute(
+    let mut statement = connection.prepare_cached(
         "UPDATE work_leases SET holder = ?3, lease_epoch = ?4, acquired_at_ms = ?5, \
              heartbeat_at_ms = ?6, expires_at_ms = ?7, handoff_from = ?8, handoff_to = ?9, \
              handoff_summary = ?10, handoff_at_ms = ?11, updated_at_ms = ?12 \
          WHERE owner = ?1 AND work_id = ?2",
-        params![
-            lease.owner,
-            lease.work_id,
-            lease.holder,
-            u64_to_i64(lease.lease_epoch, "lease epoch")?,
-            lease.acquired_at.map(|value| value.timestamp_millis()),
-            lease.heartbeat_at.map(|value| value.timestamp_millis()),
-            lease.expires_at.map(|value| value.timestamp_millis()),
-            handoff.map(|value| value.from.as_str()),
-            handoff.map(|value| value.to.as_str()),
-            handoff.map(|value| value.summary.as_str()),
-            handoff.map(|value| value.at.timestamp_millis()),
-            lease.updated_at.timestamp_millis(),
-        ],
     )?;
+    statement.execute(params![
+        lease.owner,
+        lease.work_id,
+        lease.holder,
+        u64_to_i64(lease.lease_epoch, "lease epoch")?,
+        lease.acquired_at.map(|value| value.timestamp_millis()),
+        lease.heartbeat_at.map(|value| value.timestamp_millis()),
+        lease.expires_at.map(|value| value.timestamp_millis()),
+        handoff.map(|value| value.from.as_str()),
+        handoff.map(|value| value.to.as_str()),
+        handoff.map(|value| value.summary.as_str()),
+        handoff.map(|value| value.at.timestamp_millis()),
+        lease.updated_at.timestamp_millis(),
+    ])?;
     Ok(())
 }
 
@@ -1457,7 +1467,7 @@ mod tests {
 
         // The race after the file was observed: the parent is already gone
         // when the process lock is taken. That lookup must not recreate it.
-        let _lock = process_connection_lock(&nested).unwrap();
+        let _lock = vyane_store::process_lifecycle_lock(&nested).unwrap();
         assert!(
             !directory.path().join("missing-a").exists(),
             "lock lookup must not recreate a deleted parent"

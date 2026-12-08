@@ -414,7 +414,13 @@ pub fn verify_controller_identity(
     match process_birth_fingerprint(pid) {
         Some(actual) if actual == expected => IdentityCheck::Match,
         Some(_) => IdentityCheck::Mismatch("process birth fingerprint mismatch"),
-        None => IdentityCheck::Mismatch("could not read process birth fingerprint"),
+        None => {
+            if !pid_alive(pid) {
+                IdentityCheck::Dead
+            } else {
+                IdentityCheck::Mismatch("could not read process birth fingerprint")
+            }
+        }
     }
 }
 

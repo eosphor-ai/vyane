@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/vyane-core",
+    "crates/vyane-store",
     "crates/vyane-agent",
     "crates/vyane-message",
     "crates/vyane-goal",
@@ -31,6 +32,7 @@ rust-version = "1.88"
 [workspace.dependencies]
 # intra-workspace — version required for crates.io publish (path stripped on publish)
 vyane-core = { path = "crates/vyane-core", version = "0.1.0" }
+vyane-store = { path = "crates/vyane-store", version = "0.1.0" }
 vyane-agent = { path = "crates/vyane-agent", version = "0.1.0" }
 vyane-message = { path = "crates/vyane-message", version = "0.1.0" }
 vyane-goal = { path = "crates/vyane-goal", version = "0.1.0" }
@@ -91,7 +93,7 @@ libc = "0.2"
 rustix = { version = "1.1.4", features = ["fs", "process"] }
 command-fds = { version = "0.3.3", features = ["tokio"] }
 winapi-util = "0.1.11"
-rusqlite = { version = "0.38.0", default-features = false, features = ["bundled", "limits"] }
+rusqlite = { version = "0.38.0", default-features = false, features = ["bundled", "cache", "limits"] }
 
 # cli
 clap = { version = "4", features = ["derive", "env"] }
@@ -103,6 +105,12 @@ static_assertions = "1"
 assert_cmd = "2"
 predicates = "3"
 proptest = { version = "1", default-features = false, features = ["std"] }
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

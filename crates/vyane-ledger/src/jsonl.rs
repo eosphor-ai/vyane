@@ -32,7 +32,7 @@
 //! the tail cannot hide the value or any earlier line. Reading takes no lock;
 //! a race with an in-flight append uses that same path.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,6 +41,9 @@ use async_trait::async_trait;
 use fs4::fs_std::FileExt;
 use vyane_core::error::{ErrorKind, Result, VyaneError};
 use vyane_core::{Ledger, RunQuery, RunRecord};
+
+/// Chunk size for reverse-scanning JSONL ledgers from EOF (64 KiB).
+const REVERSE_READ_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Append-only JSONL [`Ledger`] backed by a single file.
 pub struct JsonlLedger {
@@ -76,11 +79,19 @@ impl JsonlLedger {
         self.skipped_lines.load(Ordering::Relaxed)
     }
 
-    /// Synchronous core of [`Ledger::query`]: reverse-scan the file, apply
-    /// `query`'s filters, and return the matching records plus the count of
-    /// corrupt lines that were skipped. A missing file is an empty ledger, not
-    /// an error.
+    /// Synchronous core of [`Ledger::query`]: reverse-scan the file in fixed
+    /// chunks from EOF, apply `query`'s filters, and return the matching
+    /// records plus the count of corrupt lines that were skipped. A missing
+    /// file is an empty ledger, not an error.
     fn query_blocking(path: &Path, query: RunQuery) -> Result<(Vec<RunRecord>, u64)> {
+        Self::query_blocking_with_chunk_size(path, query, REVERSE_READ_CHUNK_BYTES)
+    }
+
+    fn query_blocking_with_chunk_size(
+        path: &Path,
+        query: RunQuery,
+        chunk_size: usize,
+    ) -> Result<(Vec<RunRecord>, u64)> {
         if query
             .since
             .zip(query.until)
@@ -94,44 +105,100 @@ impl JsonlLedger {
         if query.limit == Some(0) {
             return Ok((Vec::new(), 0));
         }
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
+        let mut file = match File::open(path) {
+            Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok((Vec::new(), 0));
             }
             Err(e) => return Err(e.into()),
         };
 
-        // Most-recent records are appended last, so walk the file backwards.
-        // `limit` caps how many *matching* records we collect, not how many we
-        // scan; `None` means return every match.
-        let limit = query.limit.unwrap_or(usize::MAX);
-        let mut out: Vec<RunRecord> = Vec::new();
-        let mut skipped = 0u64;
+        // Snapshot EOF once so concurrent appends do not shift our backward
+        // cursor. Empty files carry no records.
+        let mut cursor = file.seek(SeekFrom::End(0))?;
+        if cursor == 0 {
+            return Ok((Vec::new(), 0));
+        }
 
-        for line in bytes.rsplit(|&byte| byte == b'\n') {
-            let Some(line) = query_line(line) else {
+        // Most-recent records are appended last, so walk the file backwards in
+        // chunks from EOF. `limit` caps how many *matching* records we collect,
+        // not how many we scan; `None` means return every match.
+        let limit = query.limit.unwrap_or(usize::MAX);
+        let chunk_size = chunk_size.max(1);
+        let mut out: Vec<RunRecord> = Vec::with_capacity(query.limit.unwrap_or(0).min(1024));
+        let mut skipped = 0u64;
+        let mut buf = vec![0u8; chunk_size];
+        // Partial line suffix carried from the start of the previous
+        // (higher-offset) chunk, stored in reverse byte order so multi-chunk
+        // lines reassemble in O(line_len) without quadratic prepends. Because
+        // UTF-8 multi-byte code units are all >= 0x80, splitting raw bytes on
+        // ASCII `\n` (0x0A) never breaks a UTF-8 character across lines.
+        let mut carry_rev: Vec<u8> = Vec::new();
+
+        while cursor > 0 {
+            let to_read = usize::try_from(cursor.min(chunk_size as u64)).unwrap_or(chunk_size);
+            let start = cursor - to_read as u64;
+            file.seek(SeekFrom::Start(start))?;
+            file.read_exact(&mut buf[..to_read])?;
+            cursor = start;
+
+            let data = &buf[..to_read];
+            let mut parts = data.rsplit(|&byte| byte == b'\n');
+            let Some(tail) = parts.next() else {
                 continue;
             };
-            let (records, corrupt) = records_on_line(line);
-            if corrupt {
-                // Unparseable bytes: count them so a caller can detect
-                // corruption. Never panic, and never discard a value already
-                // parsed ahead of the tail.
-                skipped += 1;
-            }
-            let mut stop = false;
-            for record in records.into_iter().rev() {
-                if matches_query(&record, &query) {
-                    out.push(record);
-                    if out.len() >= limit {
-                        stop = true;
+
+            let Some(next_part) = parts.next() else {
+                // This chunk contains no `\n`: accumulate into `carry_rev`.
+                carry_rev.extend(tail.iter().rev().copied());
+                if cursor == 0 {
+                    carry_rev.reverse();
+                    let stop =
+                        process_physical_line(&carry_rev, &query, limit, &mut out, &mut skipped);
+                    carry_rev.clear();
+                    if stop {
                         break;
                     }
                 }
-            }
+                continue;
+            };
+
+            // At least one `\n` exists in `data`.
+            // 1) `tail` (bytes after the last `\n` in this chunk) joins with
+            //    `carry_rev` to form a complete line.
+            let stop = if carry_rev.is_empty() {
+                process_physical_line(tail, &query, limit, &mut out, &mut skipped)
+            } else {
+                carry_rev.extend(tail.iter().rev().copied());
+                carry_rev.reverse();
+                let stop = process_physical_line(&carry_rev, &query, limit, &mut out, &mut skipped);
+                carry_rev.clear();
+                stop
+            };
             if stop {
                 break;
+            }
+
+            // 2) Walk all remaining segments in this chunk. Every segment
+            //    except the final one (bytes before the first `\n`) is a
+            //    complete line fully contained inside `data`.
+            let mut pending = next_part;
+            for part in parts {
+                if process_physical_line(pending, &query, limit, &mut out, &mut skipped) {
+                    return Ok((out, skipped));
+                }
+                pending = part;
+            }
+
+            // 3) `pending` is the prefix before the first `\n` in this chunk.
+            //    At offset 0 it is the first line of the file; otherwise save
+            //    it in `carry_rev` to join with the preceding chunk.
+            if cursor == 0 {
+                if process_physical_line(pending, &query, limit, &mut out, &mut skipped) {
+                    break;
+                }
+            } else {
+                carry_rev.extend(pending.iter().rev().copied());
             }
         }
 
@@ -213,13 +280,64 @@ impl Ledger for JsonlLedger {
     }
 }
 
+/// Process one physical line slice in reverse-scan order.
+///
+/// Returns `true` when `out.len() >= limit` and the caller may stop scanning.
+fn process_physical_line(
+    raw_line: &[u8],
+    query: &RunQuery,
+    limit: usize,
+    out: &mut Vec<RunRecord>,
+    skipped: &mut u64,
+) -> bool {
+    let Some(line) = query_line(raw_line) else {
+        return false;
+    };
+    // Fast path: clean single-record lines avoid allocating an intermediate Vec.
+    // `from_slice` fails if any trailing bytes exist, so concatenated records
+    // or corrupt tails fall through to `records_on_line` with identical semantics.
+    if let Ok(record) = serde_json::from_slice::<RunRecord>(line) {
+        if matches_query(&record, query) {
+            out.push(record);
+            return out.len() >= limit;
+        }
+        return false;
+    }
+
+    let (records, corrupt) = records_on_line(line);
+    if corrupt {
+        // Unparseable bytes: count them so a caller can detect corruption.
+        // Never panic, and never discard a value already parsed ahead of the tail.
+        *skipped += 1;
+    }
+    for record in records.into_iter().rev() {
+        if matches_query(&record, query) {
+            out.push(record);
+            if out.len() >= limit {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Bytes to parse for one physical line.
 ///
 /// Blank separators are not corruption. Invalid UTF-8 stays intact so a bad
 /// byte inside a value cannot be lossily repaired into a different record;
 /// a complete value before that tail is recovered by [`records_on_line`].
 fn query_line(line: &[u8]) -> Option<&[u8]> {
-    match std::str::from_utf8(line) {
+    let ascii_trimmed = line.trim_ascii_end();
+    if ascii_trimmed.is_empty() {
+        return None;
+    }
+    // Fast path: if the last byte is ASCII (e.g. `}` of a JSON object), there
+    // is no trailing non-ASCII Unicode whitespace to strip, so skip a full
+    // pre-pass UTF-8 validation and let `serde_json` validate UTF-8 once.
+    if ascii_trimmed.last().is_some_and(|&byte| byte.is_ascii()) {
+        return Some(ascii_trimmed);
+    }
+    match std::str::from_utf8(ascii_trimmed) {
         Ok(text) => {
             let trimmed = text.trim_end();
             if trimmed.is_empty() {
@@ -352,6 +470,115 @@ mod tests {
                 ..Default::default()
             }
         ));
+    }
+
+    #[test]
+    fn chunked_reverse_scan_matches_across_chunk_sizes_utf8_and_corrupt_tails() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("chunked-edges.jsonl");
+
+        let mut r0 = sample_record("local", "openai");
+        r0.run_id = "r0-中文-🚀-utf8".into();
+        r0.task_preview = Some("多字节字符边界测试🎉🔥".repeat(12));
+
+        let mut r1 = sample_record("local", "anthropic");
+        r1.run_id = "r1-crlf".into();
+
+        let mut r2 = sample_record("local", "openai");
+        r2.run_id = "r2-glued-first".into();
+
+        let mut r3 = sample_record("local", "openai");
+        r3.run_id = "r3-glued-second".into();
+
+        let mut r4 = sample_record("local", "openai");
+        r4.run_id = "r4-before-corrupt-tail".into();
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&serde_json::to_vec(&r0).unwrap());
+        raw.extend_from_slice(b"\n   \n");
+        raw.extend_from_slice(&serde_json::to_vec(&r1).unwrap());
+        raw.extend_from_slice(b"\r\nnot-valid-json\n");
+        raw.extend_from_slice(&serde_json::to_vec(&r2).unwrap());
+        raw.extend_from_slice(&serde_json::to_vec(&r3).unwrap());
+        raw.push(b'\n');
+        raw.extend_from_slice(&serde_json::to_vec(&r4).unwrap());
+        raw.extend_from_slice(b"\xff\xfetorn-tail");
+        std::fs::write(&path, &raw).unwrap();
+
+        let expected_ids = vec![
+            "r4-before-corrupt-tail",
+            "r3-glued-second",
+            "r2-glued-first",
+            "r1-crlf",
+            "r0-中文-🚀-utf8",
+        ];
+
+        // Exercise tiny prime chunk sizes that split inside multi-byte UTF-8
+        // code points, inside CRLF, and across multiple chunks per line.
+        for chunk_size in [1, 2, 3, 7, 13, 64, 512, REVERSE_READ_CHUNK_BYTES] {
+            let (all, skipped) =
+                JsonlLedger::query_blocking_with_chunk_size(&path, RunQuery::default(), chunk_size)
+                    .unwrap();
+            let got_ids: Vec<&str> = all.iter().map(|r| r.run_id.as_str()).collect();
+            assert_eq!(got_ids, expected_ids, "mismatch at chunk_size={chunk_size}");
+            assert_eq!(
+                skipped, 2,
+                "skipped count mismatch at chunk_size={chunk_size}"
+            );
+            assert_eq!(all[4].task_preview, r0.task_preview);
+
+            let (top2, skipped_top2) = JsonlLedger::query_blocking_with_chunk_size(
+                &path,
+                RunQuery {
+                    limit: Some(2),
+                    ..Default::default()
+                },
+                chunk_size,
+            )
+            .unwrap();
+            let got_top2: Vec<&str> = top2.iter().map(|r| r.run_id.as_str()).collect();
+            assert_eq!(
+                got_top2,
+                vec!["r4-before-corrupt-tail", "r3-glued-second"],
+                "limit=2 mismatch at chunk_size={chunk_size}"
+            );
+            assert_eq!(
+                skipped_top2, 1,
+                "limit=2 must stop before scanning earlier corrupt line at chunk_size={chunk_size}"
+            );
+        }
+    }
+
+    #[test]
+    fn chunked_reverse_scan_stops_before_reading_early_corrupt_prefix() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("early-stop.jsonl");
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"corrupt-header-line\n");
+        for i in 0..400 {
+            let mut rec = sample_record("local", "openai");
+            rec.run_id = format!("run-{i:04}");
+            raw.extend_from_slice(&serde_json::to_vec(&rec).unwrap());
+            raw.push(b'\n');
+        }
+        assert!(raw.len() > REVERSE_READ_CHUNK_BYTES);
+        std::fs::write(&path, &raw).unwrap();
+
+        let (recent, skipped) = JsonlLedger::query_blocking(
+            &path,
+            RunQuery {
+                limit: Some(5),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(recent.len(), 5);
+        assert_eq!(recent[0].run_id, "run-0399");
+        assert_eq!(recent[4].run_id, "run-0395");
+        assert_eq!(
+            skipped, 0,
+            "reading last 5 lines must not scan past the trailing chunk to the corrupt header"
+        );
     }
 
     /// Build a minimal record for filter unit tests.
