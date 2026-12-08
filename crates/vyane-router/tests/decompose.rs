@@ -646,3 +646,265 @@ fn public_validation_and_prompt_contract_from_external_crate() {
         Err(DecompositionValidationError::SubtaskNameControlChar { index: 0 }),
     );
 }
+
+mod property_tests {
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+    use proptest::prelude::*;
+    use vyane_router::dag::{CycleMode, DagError, UnknownDependencyMode, topological_layers};
+    use vyane_router::decompose::{
+        DecompositionLimits, DecompositionPlan, DecompositionValidationError, Subtask,
+    };
+
+    /// Generate a random DAG over `n` nodes by only allowing edges from a later
+    /// topological index to an earlier one, then shuffling input order.
+    fn arb_acyclic_graph(
+        max_nodes: usize,
+    ) -> impl Strategy<Value = (Vec<String>, BTreeMap<String, Vec<String>>)> {
+        (0..=max_nodes).prop_flat_map(|n| {
+            let names: Vec<String> = (0..n).map(|i| format!("n{i:02}")).collect();
+            let edge_count = n.saturating_mul(n.saturating_sub(1)) / 2;
+            (
+                Just(names.clone()),
+                proptest::collection::vec(any::<bool>(), edge_count),
+                Just(names).prop_shuffle(),
+            )
+                .prop_map(|(canonical, bits, shuffled)| {
+                    let mut deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                    let mut cursor = 0usize;
+                    for i in 0..canonical.len() {
+                        let mut node_deps = Vec::new();
+                        for dep in canonical.iter().take(i) {
+                            if bits[cursor] {
+                                node_deps.push(dep.clone());
+                            }
+                            cursor += 1;
+                        }
+                        deps.insert(canonical[i].clone(), node_deps);
+                    }
+                    (shuffled, deps)
+                })
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn prop_dag_layers_partition_respect_dependencies_and_have_minimal_depth(
+            (ids, deps) in arb_acyclic_graph(12),
+            sort_layers in any::<bool>(),
+        ) {
+            let layers = topological_layers(
+                &ids,
+                &deps,
+                UnknownDependencyMode::Error,
+                CycleMode::Error,
+                sort_layers,
+            )
+            .expect("acyclic graph must produce layers");
+
+            // Every layer is non-empty and covers each input node exactly once.
+            let mut layer_of: HashMap<&str, usize> = HashMap::new();
+            for (layer_idx, layer) in layers.iter().enumerate() {
+                prop_assert!(!layer.is_empty());
+                if sort_layers {
+                    let mut sorted = layer.clone();
+                    sorted.sort();
+                    prop_assert_eq!(layer, &sorted);
+                }
+                for node in layer {
+                    prop_assert!(
+                        layer_of.insert(node.as_str(), layer_idx).is_none(),
+                        "node appeared twice: {node}"
+                    );
+                }
+            }
+            prop_assert_eq!(layer_of.len(), ids.len());
+            for id in &ids {
+                prop_assert!(layer_of.contains_key(id.as_str()));
+            }
+
+            // Every dependency lies strictly before its dependent, and every node
+            // in layer k > 0 has at least one dependency in layer k - 1.
+            for (node, node_deps) in &deps {
+                let node_layer = layer_of[node.as_str()];
+                let mut max_dep_layer: Option<usize> = None;
+                for dep in node_deps {
+                    let dep_layer = layer_of[dep.as_str()];
+                    prop_assert!(dep_layer < node_layer);
+                    max_dep_layer = Some(max_dep_layer.map_or(dep_layer, |cur| cur.max(dep_layer)));
+                }
+                if node_layer == 0 {
+                    prop_assert!(node_deps.is_empty());
+                } else {
+                    prop_assert_eq!(max_dep_layer, Some(node_layer - 1));
+                }
+            }
+        }
+
+        #[test]
+        fn prop_dag_cycle_always_errors_with_sorted_remaining_or_falls_back(
+            cycle_len in 1usize..=8,
+            tail_len in 0usize..=4,
+            sort_layers in any::<bool>(),
+        ) {
+            let mut ids: Vec<String> = (0..tail_len).map(|i| format!("pre{i}")).collect();
+            let cycle_nodes: Vec<String> = (0..cycle_len).map(|i| format!("cyc{i}")).collect();
+            ids.extend(cycle_nodes.iter().cloned());
+
+            let mut deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for i in 0..cycle_len {
+                let prev = &cycle_nodes[(i + cycle_len - 1) % cycle_len];
+                deps.insert(cycle_nodes[i].clone(), vec![prev.clone()]);
+            }
+
+            let err = topological_layers(
+                &ids,
+                &deps,
+                UnknownDependencyMode::Error,
+                CycleMode::Error,
+                sort_layers,
+            )
+            .expect_err("graph with cycle must fail under CycleMode::Error");
+            match err {
+                DagError::Cycle { remaining } => {
+                    let mut expected = cycle_nodes.clone();
+                    expected.sort();
+                    prop_assert_eq!(remaining, expected);
+                }
+                other => prop_assert!(false, "expected Cycle, got {other:?}"),
+            }
+
+            let fallback = topological_layers(
+                &ids,
+                &deps,
+                UnknownDependencyMode::Error,
+                CycleMode::Remaining,
+                sort_layers,
+            )
+            .expect("CycleMode::Remaining must always succeed");
+            let seen: BTreeSet<String> = fallback.into_iter().flatten().collect();
+            let expected_all: BTreeSet<String> = ids.into_iter().collect();
+            prop_assert_eq!(seen, expected_all);
+        }
+
+        #[test]
+        fn prop_decomposition_limits_enforce_subtask_and_layer_ceilings(
+            n in 1usize..=10,
+            max_subtasks in 1usize..=10,
+            max_layers in 1usize..=10,
+        ) {
+            // Build a linear chain of length `n`, which has exactly `n` layers.
+            let subtasks: Vec<Subtask> = (0..n)
+                .map(|i| {
+                    let mut st = Subtask::new(format!("step_{i}"), format!("Execute step {i}"));
+                    if i > 0 {
+                        st.depends_on.push(format!("step_{}", i - 1));
+                    }
+                    st
+                })
+                .collect();
+            let plan = DecompositionPlan {
+                should_decompose: n > 1,
+                subtasks,
+                raw_response: String::new(),
+            };
+            let limits = DecompositionLimits::new()
+                .with_max_subtasks(max_subtasks)
+                .with_max_layers(max_layers);
+
+            let result = plan.validate_with_limits(&limits);
+            if n > max_subtasks {
+                prop_assert_eq!(
+                    result,
+                    Err(DecompositionValidationError::TooManySubtasks {
+                        count: n,
+                        max: max_subtasks,
+                    })
+                );
+            } else if n > max_layers {
+                prop_assert_eq!(
+                    result,
+                    Err(DecompositionValidationError::TooManyLayers {
+                        count: n,
+                        max: max_layers,
+                    })
+                );
+            } else {
+                let layers = result.expect("chain within subtask and layer ceilings must validate");
+                prop_assert_eq!(layers.len(), n);
+            }
+        }
+
+        #[test]
+        fn prop_decomposition_limits_enforce_byte_and_dependency_bounds_without_echoing_task(
+            max_name_bytes in 4usize..=24,
+            max_task_bytes in 8usize..=48,
+            extra_bytes in 1usize..=16,
+            max_deps in 0usize..=6,
+        ) {
+            let limits = DecompositionLimits::new()
+                .with_max_name_bytes(max_name_bytes)
+                .with_max_task_bytes(max_task_bytes)
+                .with_max_dependencies_per_subtask(max_deps);
+
+            // Oversized name is rejected with SubtaskNameTooLong.
+            let long_name = "a".repeat(max_name_bytes + extra_bytes);
+            let name_plan = DecompositionPlan {
+                should_decompose: false,
+                subtasks: vec![Subtask::new(long_name.clone(), "ok")],
+                raw_response: String::new(),
+            };
+            let name_err = name_plan.validate_with_limits(&limits).unwrap_err();
+            prop_assert_eq!(
+                name_err,
+                DecompositionValidationError::SubtaskNameTooLong {
+                    index: 0,
+                    bytes: long_name.len(),
+                    max: max_name_bytes,
+                }
+            );
+
+            // Oversized task is rejected and its Display message never echoes the raw task body.
+            let canary = format!("SECRET_BODY_{}", "x".repeat(max_task_bytes + extra_bytes));
+            let task_plan = DecompositionPlan {
+                should_decompose: false,
+                subtasks: vec![Subtask::new("ok", canary.clone())],
+                raw_response: String::new(),
+            };
+            let task_err = task_plan.validate_with_limits(&limits).unwrap_err();
+            let rendered = task_err.to_string();
+            prop_assert!(!rendered.contains(&canary));
+            prop_assert_eq!(
+                task_err,
+                DecompositionValidationError::SubtaskTaskTooLong {
+                    subtask: "ok".to_string(),
+                    bytes: canary.len(),
+                    max: max_task_bytes,
+                }
+            );
+
+            // Exceeding max_dependencies_per_subtask is rejected.
+            let dep_count = max_deps + 1;
+            let mut subtasks: Vec<Subtask> = (0..dep_count)
+                .map(|i| Subtask::new(format!("d{i}"), "leaf"))
+                .collect();
+            let mut sink = Subtask::new("sink", "join");
+            sink.depends_on = (0..dep_count).map(|i| format!("d{i}")).collect();
+            subtasks.push(sink);
+            let dep_plan = DecompositionPlan {
+                should_decompose: true,
+                subtasks,
+                raw_response: String::new(),
+            };
+            let dep_err = dep_plan.validate_with_limits(&limits).unwrap_err();
+            prop_assert_eq!(
+                dep_err,
+                DecompositionValidationError::TooManyDependencies {
+                    subtask: "sink".to_string(),
+                    count: dep_count,
+                    max: max_deps,
+                }
+            );
+        }
+    }
+}

@@ -727,7 +727,9 @@ impl WorktreeProvisioner for GitWorktreeProvisioner {
 fn git_environment() -> BTreeMap<String, String> {
     let parent = std::env::vars_os()
         .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)));
-    let mut environment = EnvPolicy::scrubbed().build(parent);
+    let mut environment = EnvPolicy::scrubbed()
+        .build(parent)
+        .expect("scrubbed EnvPolicy has no conflicting injected variables");
     environment.retain(|key, _| !key.to_ascii_uppercase().starts_with("GIT_"));
     environment
 }

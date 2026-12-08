@@ -127,7 +127,7 @@ impl OpencodeHarness {
         }
     }
 
-    fn build_env(&self, job: &HarnessJob) -> BTreeMap<String, String> {
+    fn build_env(&self, job: &HarnessJob) -> Result<BTreeMap<String, String>> {
         let parent_env = self.parent_env.clone().unwrap_or_else(parent_env_snapshot);
         materialize_env(&job.env, parent_env)
     }
@@ -599,7 +599,7 @@ impl Harness for OpencodeHarness {
 
     async fn run(&self, job: HarnessJob, cancel: CancellationToken) -> Result<HarnessOutcome> {
         let args = build_args(&job)?;
-        let env = self.build_env(&job);
+        let env = self.build_env(&job)?;
         let cwd = job
             .workdir
             .as_deref()
@@ -962,7 +962,7 @@ mod tests {
             OpencodeHarness::with_binary_and_parent_env_for_tests("opencode", parent.clone());
         let mut scrubbed = job("hi");
         scrubbed.env = EnvPolicy::scrubbed().inject("OPENCODE_API_KEY", "kept-on-purpose");
-        let env = harness.build_env(&scrubbed);
+        let env = harness.build_env(&scrubbed).unwrap();
         assert_eq!(
             env.get("OPENCODE_API_KEY").map(String::as_str),
             Some("kept-on-purpose")
@@ -978,7 +978,7 @@ mod tests {
             mode: InheritMode::Full,
             ..EnvPolicy::default()
         };
-        let env = harness.build_env(&full);
+        let env = harness.build_env(&full).unwrap();
         assert_eq!(
             env.get("SOME_API_KEY").map(String::as_str),
             Some("parent-secret")

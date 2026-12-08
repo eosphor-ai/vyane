@@ -96,7 +96,7 @@ impl ClaudeCodeHarness {
     }
 
     /// Build the materialized child environment for a job (shared by run + run_stream).
-    fn build_env(&self, job: &HarnessJob) -> BTreeMap<String, String> {
+    fn build_env(&self, job: &HarnessJob) -> Result<BTreeMap<String, String>> {
         let mut policy = job.env.clone();
         for (k, v) in endpoint_injections(job.endpoint.as_ref()) {
             policy.inject.insert(k, v);
@@ -536,7 +536,7 @@ impl ClaudeCodeHarness {
     ) -> Result<HarnessOutcome> {
         reject_pinned_resume(&job, pinned_workdir)?;
         let argv = build_argv_scoped(&job, pinned_workdir);
-        let env = self.build_env(&job);
+        let env = self.build_env(&job)?;
 
         tracing::debug!(
             harness = "claude-code",
@@ -569,7 +569,7 @@ impl ClaudeCodeHarness {
     ) -> Result<HarnessOutcome> {
         reject_pinned_resume(&job, pinned_workdir)?;
         let argv = build_stream_argv_scoped(&job, pinned_workdir);
-        let env = self.build_env(&job);
+        let env = self.build_env(&job)?;
 
         tracing::debug!(
             harness = "claude-code",

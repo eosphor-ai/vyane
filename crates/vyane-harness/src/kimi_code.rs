@@ -142,11 +142,11 @@ impl KimiCodeHarness {
         }
     }
 
-    fn build_env(&self, job: &HarnessJob) -> BTreeMap<String, String> {
+    fn build_env(&self, job: &HarnessJob) -> Result<BTreeMap<String, String>> {
         let parent_env = self.parent_env.clone().unwrap_or_else(parent_env_snapshot);
-        let mut env = materialize_env(&job.env, parent_env);
+        let mut env = materialize_env(&job.env, parent_env)?;
         strip_metered_keys(&mut env);
-        env
+        Ok(env)
     }
 
     fn classify_result(&self, result: RunResult) -> Result<HarnessOutcome> {
@@ -659,7 +659,7 @@ impl Harness for KimiCodeHarness {
 
     async fn run(&self, job: HarnessJob, cancel: CancellationToken) -> Result<HarnessOutcome> {
         let launch = build_launch(&job, &self.bin)?;
-        let env = self.build_env(&job);
+        let env = self.build_env(&job)?;
 
         tracing::debug!(
             harness = KIND,
@@ -688,7 +688,7 @@ impl Harness for KimiCodeHarness {
         on_event: Box<dyn FnMut(HarnessStreamEvent) + Send + Sync>,
     ) -> Result<HarnessOutcome> {
         let launch = build_stream_launch(&job, &self.bin)?;
-        let env = self.build_env(&job);
+        let env = self.build_env(&job)?;
 
         tracing::debug!(
             harness = KIND,
@@ -1036,7 +1036,6 @@ mod tests {
         }
         .inject("KIMI_API_KEY", "injected-metered-key")
         .inject("KIMI_MODEL_API_KEY", "injected-model-key")
-        .inject("kimi_model_api_key", "injected-model-lower")
         .inject("KIMI_MODEL_NAME", "kimi-k2")
         .inject("EXPLICIT_CHILD", "yes");
         sample.endpoint = Some(Endpoint {
@@ -1046,7 +1045,7 @@ mod tests {
                 secret: Secret::new("endpoint-canary-secret"),
             }),
         });
-        let env = harness.build_env(&sample);
+        let env = harness.build_env(&sample).unwrap();
         assert_eq!(env.get("HOME").map(String::as_str), Some("/tmp/kimi-home"));
         assert_eq!(env.get("EXPLICIT_CHILD").map(String::as_str), Some("yes"));
         assert_eq!(
@@ -1068,12 +1067,36 @@ mod tests {
             "parent-model-mixed",
             "injected-metered-key",
             "injected-model-key",
-            "injected-model-lower",
             "endpoint-canary-secret",
             "https://kimi.example/v1",
         ] {
             assert!(
                 !env.values().any(|value| value.contains(forbidden)),
+                "{forbidden} reached the child"
+            );
+        }
+
+        let mut lower_sample = job("hi");
+        lower_sample.env = EnvPolicy {
+            mode: InheritMode::Full,
+            ..EnvPolicy::scrubbed()
+        }
+        .inject("kimi_api_key", "injected-metered-lower")
+        .inject("kimi_model_api_key", "injected-model-lower")
+        .inject("KIMI_MODEL_NAME", "kimi-k2")
+        .inject("EXPLICIT_CHILD", "yes");
+        let lower_env = harness.build_env(&lower_sample).unwrap();
+        assert_eq!(
+            lower_env.get("KIMI_MODEL_NAME").map(String::as_str),
+            Some("kimi-k2")
+        );
+        assert!(lower_env.keys().all(|key| {
+            !key.eq_ignore_ascii_case("KIMI_API_KEY")
+                && !key.eq_ignore_ascii_case("KIMI_MODEL_API_KEY")
+        }));
+        for forbidden in ["injected-metered-lower", "injected-model-lower"] {
+            assert!(
+                !lower_env.values().any(|value| value.contains(forbidden)),
                 "{forbidden} reached the child"
             );
         }
@@ -1084,7 +1107,7 @@ mod tests {
             "kimi_api_key".to_string(),
             "KIMI_MODEL_API_KEY".to_string(),
         ]);
-        let scrubbed = harness.build_env(&allowed);
+        let scrubbed = harness.build_env(&allowed).unwrap();
         assert!(scrubbed.keys().all(|key| {
             !key.eq_ignore_ascii_case("KIMI_API_KEY")
                 && !key.eq_ignore_ascii_case("KIMI_MODEL_API_KEY")
