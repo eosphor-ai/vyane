@@ -8,11 +8,15 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::sync::Barrier;
 use vyane_core::CancellationToken;
-use vyane_router::{DecompositionLimits, DecompositionPlan, Subtask, build_merge_prompt};
+use vyane_router::{
+    DecompositionLimits, DecompositionPlan, Subtask, build_decomposition_prompt_with_limits,
+    build_merge_prompt,
+};
 use vyane_service::{
     DecomposeError, DecomposePlanSource, DecomposeReport, DecomposeRequest, DecomposeRunner,
     DecomposeStatus, DecomposeStep, DecomposeStepExecutor, DecomposeStepFault, DecomposeStepKind,
-    DecomposeTarget, SubtaskStatus,
+    DecomposeTarget, MAX_DECOMPOSE_DEPENDENCY_CONTEXT_BYTES, MAX_DECOMPOSE_DEPENDENCY_OUTPUT_BYTES,
+    SubtaskStatus,
 };
 
 const SECRET: &str = "sk-decompose-integration-secret-0123456789";
@@ -184,7 +188,8 @@ async fn diamond_runs_layer_by_layer_and_merges_deterministically() {
     let report = run(
         &executor,
         DecomposeRequest::with_plan("build the widget", diamond(), target("stub/worker"))
-            .with_synthesizer(target("stub/synth")),
+            .with_synthesizer(target("stub/synth"))
+            .with_dependency_context(true),
     )
     .await
     .unwrap();
@@ -218,7 +223,8 @@ async fn diamond_runs_layer_by_layer_and_merges_deterministically() {
     );
     assert_diamond_order(&executor);
 
-    // The dependent subtask sees its dependencies' results in name order.
+    // With dependency context enabled, the dependent subtask sees its
+    // dependencies' results in name order.
     let steps = executor.steps();
     let merge_subtask = steps
         .iter()
@@ -254,7 +260,8 @@ async fn diamond_runs_layer_by_layer_and_merges_deterministically() {
     let again = run(
         &diamond_with_rendezvous(),
         DecomposeRequest::with_plan("build the widget", diamond(), target("stub/worker"))
-            .with_synthesizer(target("stub/synth")),
+            .with_synthesizer(target("stub/synth"))
+            .with_dependency_context(true),
     )
     .await
     .unwrap();
@@ -715,4 +722,508 @@ async fn errors_and_debug_output_do_not_leak_task_text() {
     let encoded = serde_json::to_string(&report).unwrap();
     assert!(!encoded.contains(SECRET), "{encoded}");
     assert!(!format!("{report:?}").contains(SECRET));
+}
+
+fn prompt_of<'a>(steps: &'a [DecomposeStep], name: &str) -> &'a str {
+    steps
+        .iter()
+        .find(|step| step.subtask.as_deref() == Some(name))
+        .unwrap()
+        .prompt
+        .as_str()
+}
+
+#[tokio::test]
+async fn planner_prompt_includes_custom_subtask_and_layer_limits() {
+    let task = "build the widget";
+    let limits = DecompositionLimits::default()
+        .with_max_subtasks(24)
+        .with_max_layers(3);
+    let executor = Scripted {
+        planner_reply: Some(
+            r#"{"should_decompose": true, "subtasks": [
+                {"name": "root", "task": "survey the problem", "depends_on": []},
+                {"name": "next", "task": "finish the work", "depends_on": ["root"]}
+            ]}"#
+            .to_owned(),
+        ),
+        ..Scripted::default()
+    };
+    let report = run(
+        &executor,
+        DecomposeRequest::with_planner(task, target("stub/planner"), target("stub/worker"))
+            .with_limits(limits),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.status, DecomposeStatus::Completed);
+    let planner = &executor.steps()[0];
+    assert_eq!(planner.kind, DecomposeStepKind::Plan);
+    assert_eq!(
+        planner.prompt,
+        build_decomposition_prompt_with_limits(task, &limits)
+    );
+    assert!(planner.prompt.contains("maximum 24"));
+    assert!(planner.prompt.contains("within 3 execution layers."));
+
+    // An explicit planner cap replaces only max_subtasks. Custom max_layers
+    // from the request limits still reach the prompt, and validation is
+    // unchanged by this override.
+    let mixed = DecompositionLimits::default()
+        .with_max_subtasks(24)
+        .with_max_layers(5);
+    let mut prompted = mixed;
+    prompted.max_subtasks = 6;
+    let executor = Scripted {
+        planner_reply: Some(
+            r#"{"should_decompose": true, "subtasks": [
+                {"name": "root", "task": "survey the problem", "depends_on": []},
+                {"name": "next", "task": "finish the work", "depends_on": ["root"]}
+            ]}"#
+            .to_owned(),
+        ),
+        ..Scripted::default()
+    };
+    run(
+        &executor,
+        DecomposeRequest::with_planner(task, target("stub/planner"), target("stub/worker"))
+            .with_limits(mixed)
+            .with_planner_max_subtasks(6),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        executor.steps()[0].prompt,
+        build_decomposition_prompt_with_limits(task, &prompted)
+    );
+    assert!(executor.steps()[0].prompt.contains("maximum 6"));
+    assert!(
+        executor.steps()[0]
+            .prompt
+            .contains("within 5 execution layers.")
+    );
+}
+
+/// `root -> left, right, side -> merge`, with `merge` depending only on the
+/// two halves. `side` is an unrelated branch that also consumes `root`.
+fn diamond_with_side() -> DecompositionPlan {
+    plan(vec![
+        subtask("merge", "combine both halves", &["right", "left", "left"]),
+        subtask("right", "write the right half", &["root"]),
+        subtask("root", "survey the problem", &[]),
+        subtask("left", "write the left half", &["root"]),
+        subtask("side", "unrelated notes", &["root"]),
+    ])
+}
+
+#[tokio::test]
+async fn dependency_context_feeds_direct_upstream_outputs_in_name_order() {
+    let executor = Scripted::default();
+    let report = run(
+        &executor,
+        DecomposeRequest::with_plan(
+            "build the widget",
+            diamond_with_side(),
+            target("stub/worker"),
+        )
+        .with_dependency_context(true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.status, DecomposeStatus::Completed);
+    assert_eq!(
+        report.layers,
+        vec![
+            vec!["root".to_owned()],
+            vec!["left".to_owned(), "right".to_owned(), "side".to_owned()],
+            vec!["merge".to_owned()],
+        ]
+    );
+
+    let steps = executor.steps();
+    assert_eq!(prompt_of(&steps, "root"), "survey the problem");
+
+    let left = prompt_of(&steps, "left");
+    assert_eq!(
+        left,
+        "write the left half\n\n## Results from earlier subtasks\n\n### root\nresult of root\n"
+    );
+    assert!(!left.contains("result of right"));
+    assert!(!left.contains("result of side"));
+
+    let right = prompt_of(&steps, "right");
+    assert!(right.starts_with("write the right half"));
+    assert!(right.contains("result of root"));
+    assert!(!right.contains("result of left"));
+    assert!(!right.contains("result of side"));
+
+    let merge = prompt_of(&steps, "merge");
+    assert_eq!(
+        merge,
+        "combine both halves\n\n## Results from earlier subtasks\n\n### left\nresult of left\n\n### right\nresult of right\n"
+    );
+    let left_at = merge.find("result of left").unwrap();
+    let right_at = merge.find("result of right").unwrap();
+    assert!(left_at < right_at);
+    assert_eq!(merge.matches("### left").count(), 1);
+    assert!(!merge.contains("result of side"));
+    assert!(!merge.contains("result of root"));
+    assert!(!merge.contains("unrelated notes"));
+}
+
+#[tokio::test]
+async fn dependency_context_defaults_to_forwarding_upstream_outputs() {
+    let executor = Scripted::default();
+    let report = run(
+        &executor,
+        DecomposeRequest::with_plan(
+            "build the widget",
+            diamond_with_side(),
+            target("stub/worker"),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.status, DecomposeStatus::Completed);
+    let steps = executor.steps();
+    assert_eq!(prompt_of(&steps, "root"), "survey the problem");
+    assert_eq!(
+        prompt_of(&steps, "left"),
+        "write the left half\n\n## Results from earlier subtasks\n\n### root\nresult of root\n"
+    );
+    assert_eq!(
+        prompt_of(&steps, "side"),
+        "unrelated notes\n\n## Results from earlier subtasks\n\n### root\nresult of root\n"
+    );
+    let merge = prompt_of(&steps, "merge");
+    assert_eq!(
+        merge,
+        "combine both halves\n\n## Results from earlier subtasks\n\n### left\nresult of left\n\n### right\nresult of right\n"
+    );
+    assert!(!merge.contains("result of side"));
+    assert!(!merge.contains("result of root"));
+}
+
+#[tokio::test]
+async fn dependency_context_off_keeps_each_subtask_to_its_own_text() {
+    let executor = Scripted::default();
+    let report = run(
+        &executor,
+        DecomposeRequest::with_plan(
+            "build the widget",
+            diamond_with_side(),
+            target("stub/worker"),
+        )
+        .with_dependency_context(false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.status, DecomposeStatus::Completed);
+    let steps = executor.steps();
+    let expected = [
+        ("root", "survey the problem"),
+        ("left", "write the left half"),
+        ("right", "write the right half"),
+        ("side", "unrelated notes"),
+        ("merge", "combine both halves"),
+    ];
+    for (name, task) in expected {
+        assert_eq!(prompt_of(&steps, name), task, "{name}");
+    }
+    assert!(
+        steps
+            .iter()
+            .all(|step| !step.prompt.contains("Results from earlier subtasks"))
+    );
+}
+
+#[tokio::test]
+async fn dependency_context_truncates_upstream_output_on_char_boundaries() {
+    let upstream = "你".repeat(4_000);
+    assert!(upstream.len() > MAX_DECOMPOSE_DEPENDENCY_OUTPUT_BYTES);
+    assert!(!upstream.is_char_boundary(MAX_DECOMPOSE_DEPENDENCY_OUTPUT_BYTES));
+
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&steps);
+    let body = upstream.clone();
+
+    struct LongUpstream {
+        body: String,
+        steps: Arc<Mutex<Vec<DecomposeStep>>>,
+    }
+
+    #[async_trait]
+    impl DecomposeStepExecutor for LongUpstream {
+        async fn execute_step(&self, step: &DecomposeStep) -> Result<String, DecomposeStepFault> {
+            self.steps.lock().unwrap().push(step.clone());
+            if step.subtask.as_deref() == Some("root") {
+                Ok(self.body.clone())
+            } else {
+                Ok("done".to_owned())
+            }
+        }
+    }
+
+    let report = DecomposeRunner::new(LongUpstream {
+        body,
+        steps: recorded,
+    })
+    .run(
+        DecomposeRequest::with_plan(
+            "build the widget",
+            plan(vec![
+                subtask("root", "survey the problem", &[]),
+                subtask("child", "use the survey", &["root"]),
+            ]),
+            target("stub/worker"),
+        )
+        .with_dependency_context(true),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.status, DecomposeStatus::Completed);
+
+    let steps = steps.lock().unwrap();
+    let child = prompt_of(&steps, "child");
+    assert!(child.starts_with("use the survey"));
+    assert!(child.len() - "use the survey".len() <= MAX_DECOMPOSE_DEPENDENCY_CONTEXT_BYTES);
+    assert!(child.contains("[truncated]"));
+    assert!(!child.contains(&upstream));
+    assert!(!child.contains('\u{FFFD}'));
+
+    let header = "\n### root\n";
+    let start = child.find(header).unwrap() + header.len();
+    let end = child[start..].find("\n[truncated]").unwrap() + start;
+    let copied = &child[start..end];
+    assert!(copied.len() <= MAX_DECOMPOSE_DEPENDENCY_OUTPUT_BYTES);
+    assert_eq!(copied, &upstream[..copied.len()]);
+    assert!(upstream.is_char_boundary(copied.len()));
+    assert!(copied.len() + "你".len() > MAX_DECOMPOSE_DEPENDENCY_OUTPUT_BYTES);
+}
+
+#[tokio::test]
+async fn dependency_context_stops_at_the_total_context_budget() {
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&steps);
+    let names = ["a", "b", "c", "d", "e", "f"];
+
+    struct WideUpstream {
+        steps: Arc<Mutex<Vec<DecomposeStep>>>,
+    }
+
+    #[async_trait]
+    impl DecomposeStepExecutor for WideUpstream {
+        async fn execute_step(&self, step: &DecomposeStep) -> Result<String, DecomposeStepFault> {
+            self.steps.lock().unwrap().push(step.clone());
+            match step.subtask.as_deref() {
+                Some("join") => Ok("joined".to_owned()),
+                Some(name) => Ok(format!("{name}:{}", "Z".repeat(7_000))),
+                None => Ok("unused".to_owned()),
+            }
+        }
+    }
+
+    let report = DecomposeRunner::new(WideUpstream { steps: recorded })
+        .run(
+            DecomposeRequest::with_plan(
+                "build the widget",
+                plan(
+                    names
+                        .into_iter()
+                        .map(|name| subtask(name, "produce a part", &[]))
+                        .chain(std::iter::once(subtask(
+                            "join",
+                            "combine the parts",
+                            &names,
+                        )))
+                        .collect(),
+                ),
+                target("stub/worker"),
+            )
+            .with_dependency_context(true),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.status, DecomposeStatus::Completed);
+
+    let steps = steps.lock().unwrap();
+    let join = prompt_of(&steps, "join");
+    assert!(join.starts_with("combine the parts"));
+    assert!(join.len() - "combine the parts".len() <= MAX_DECOMPOSE_DEPENDENCY_CONTEXT_BYTES);
+    assert!(join.contains("\n### a\n"));
+    assert!(join.contains("a:"));
+    assert!(!join.contains("\n### f\n"));
+    assert!(!join.contains("f:"));
+    assert!(join.contains("[truncated]"));
+    for name in names {
+        let own = prompt_of(&steps, name);
+        assert_eq!(own, "produce a part", "{name}");
+    }
+}
+
+#[tokio::test]
+async fn dependency_context_omits_a_marker_only_entry_at_the_total_budget() {
+    const SECTION_HEADER: &str = "\n\n## Results from earlier subtasks\n";
+    const FULL_TRAILER: &str = "\n";
+    const TRUNCATED_TRAILER: &str = "\n[truncated]\n";
+    let task = "combine the parts";
+    let header = |name: &str| format!("\n### {name}\n");
+    let max_out = MAX_DECOMPOSE_DEPENDENCY_OUTPUT_BYTES;
+    let mut used = SECTION_HEADER.len();
+    for name in ["a", "b"] {
+        used += header(name).len() + max_out + FULL_TRAILER.len();
+    }
+    let reserve = header("d").len() + TRUNCATED_TRAILER.len();
+    let c_body = MAX_DECOMPOSE_DEPENDENCY_CONTEXT_BYTES
+        - used
+        - reserve
+        - header("c").len()
+        - FULL_TRAILER.len();
+    assert!(c_body >= 1 && c_body <= max_out);
+
+    let outputs = BTreeMap::from([
+        ("a".to_owned(), "A".repeat(max_out)),
+        ("b".to_owned(), "B".repeat(max_out)),
+        ("c".to_owned(), "C".repeat(c_body)),
+        ("d".to_owned(), "D-should-not-appear".to_owned()),
+    ]);
+
+    struct SizedUpstream {
+        outputs: BTreeMap<String, String>,
+        steps: Arc<Mutex<Vec<DecomposeStep>>>,
+    }
+
+    #[async_trait]
+    impl DecomposeStepExecutor for SizedUpstream {
+        async fn execute_step(&self, step: &DecomposeStep) -> Result<String, DecomposeStepFault> {
+            self.steps.lock().unwrap().push(step.clone());
+            match step.subtask.as_deref() {
+                Some("join") => Ok("joined".to_owned()),
+                Some(name) => Ok(self.outputs.get(name).cloned().unwrap_or_default()),
+                None => Ok("unused".to_owned()),
+            }
+        }
+    }
+
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let report = DecomposeRunner::new(SizedUpstream {
+        outputs,
+        steps: Arc::clone(&steps),
+    })
+    .run(
+        DecomposeRequest::with_plan(
+            "build the widget",
+            plan(
+                ["a", "b", "c", "d"]
+                    .into_iter()
+                    .map(|name| subtask(name, "produce a part", &[]))
+                    .chain(std::iter::once(subtask(
+                        "join",
+                        task,
+                        &["a", "b", "c", "d"],
+                    )))
+                    .collect(),
+            ),
+            target("stub/worker"),
+        ),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.status, DecomposeStatus::Completed);
+
+    let steps = steps.lock().unwrap();
+    let join = prompt_of(&steps, "join");
+    assert!(join.starts_with(task));
+    assert!(join.contains("\n### a\n") && join.contains(&"A".repeat(max_out)));
+    assert!(join.contains("\n### b\n") && join.contains(&"B".repeat(max_out)));
+    assert!(join.contains("\n### c\n") && join.contains(&"C".repeat(c_body)));
+    assert!(!join.contains("\n### d\n"));
+    assert!(!join.contains("D-should-not-appear"));
+    assert!(!join.contains("[truncated]"));
+    assert_eq!(
+        join.len() - task.len() + reserve,
+        MAX_DECOMPOSE_DEPENDENCY_CONTEXT_BYTES
+    );
+}
+
+#[tokio::test]
+async fn dependency_context_errors_and_debug_hide_upstream_output() {
+    const UPSTREAM: &str = "upstream-output-secret-9f3c2a";
+
+    let request = DecomposeRequest::with_plan(
+        format!("deploy using token {UPSTREAM}"),
+        plan(vec![
+            subtask("root", "survey the problem", &[]),
+            subtask("child", "use the survey", &["root"]),
+        ]),
+        target("stub/worker"),
+    )
+    .with_dependency_context(true)
+    .with_max_concurrency(0);
+    let request_debug = format!("{request:?}");
+    assert!(!request_debug.contains(UPSTREAM), "{request_debug}");
+    let error = run(&Scripted::default(), request).await.unwrap_err();
+    for rendered in [error.to_string(), format!("{error:?}")] {
+        assert!(!rendered.contains(UPSTREAM), "{rendered}");
+    }
+
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&steps);
+
+    struct SensitiveUpstream {
+        steps: Arc<Mutex<Vec<DecomposeStep>>>,
+    }
+
+    #[async_trait]
+    impl DecomposeStepExecutor for SensitiveUpstream {
+        async fn execute_step(&self, step: &DecomposeStep) -> Result<String, DecomposeStepFault> {
+            self.steps.lock().unwrap().push(step.clone());
+            match step.subtask.as_deref() {
+                Some("root") => Ok(UPSTREAM.to_owned()),
+                Some("child") => Err(DecomposeStepFault::Unavailable),
+                _ => Ok("other".to_owned()),
+            }
+        }
+    }
+
+    let report = DecomposeRunner::new(SensitiveUpstream { steps: recorded })
+        .run(
+            DecomposeRequest::with_plan(
+                "build the widget",
+                plan(vec![
+                    subtask("root", "survey the problem", &[]),
+                    subtask("child", "use the survey", &["root"]),
+                ]),
+                target("stub/worker"),
+            )
+            .with_dependency_context(true),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.status, DecomposeStatus::SubtaskFailed);
+    assert_eq!(
+        report.subtasks[1].status,
+        SubtaskStatus::Failed(DecomposeStepFault::Unavailable)
+    );
+    let fault = DecomposeStepFault::Unavailable;
+    assert!(!fault.to_string().contains(UPSTREAM));
+    assert!(!format!("{fault:?}").contains(UPSTREAM));
+
+    let steps = steps.lock().unwrap();
+    let child = prompt_of(&steps, "child");
+    assert!(child.contains(UPSTREAM), "context was not attached");
+    for step in steps.iter() {
+        let rendered = format!("{step:?}");
+        assert!(!rendered.contains(UPSTREAM), "{rendered}");
+    }
+    let report_debug = format!("{report:?}");
+    assert!(!report_debug.contains(UPSTREAM), "{report_debug}");
+    for outcome in &report.subtasks {
+        assert!(!format!("{outcome:?}").contains(UPSTREAM));
+    }
+    assert_eq!(report.subtasks[0].output.as_deref(), Some(UPSTREAM));
 }

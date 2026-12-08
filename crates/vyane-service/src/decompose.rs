@@ -2,17 +2,20 @@
 //!
 //! [`DecomposeRunner`] takes one task and either a caller-supplied
 //! [`DecompositionPlan`] or a planner target. In planner mode it sends one
-//! [`build_decomposition_prompt`] step and reads the reply with
+//! [`build_decomposition_prompt_with_limits`] step and reads the reply with
 //! [`parse_decomposition`]. Either way the plan is checked with
 //! [`DecompositionPlan::validate_with_limits`] before any subtask runs, so an
 //! empty, oversized, cyclic, or otherwise invalid plan fails closed with zero
 //! subtask steps.
 //!
 //! Subtasks run layer by layer. Subtasks in one layer run concurrently up to a
-//! bounded limit and are reported in subtask-name order. When any subtask in a
-//! layer fails, later layers do not start and their subtasks are reported as
-//! skipped. When every layer succeeds and a synthesizer target is set, one
-//! more step sends [`build_merge_prompt`] and its reply becomes
+//! bounded limit and are reported in subtask-name order. A subtask prompt
+//! includes bounded output from each direct dependency. Call
+//! [`DecomposeRequest::with_dependency_context`] with `false` to keep every
+//! subtask on its own instructions. When any subtask in a layer fails,
+//! later layers do not start and their subtasks are reported as skipped. When
+//! every layer succeeds and a synthesizer target is set, one more step sends
+//! [`build_merge_prompt`] and its reply becomes
 //! [`DecomposeReport::merged_output`].
 //!
 //! Every step goes through a [`DecomposeStepExecutor`].
@@ -28,7 +31,7 @@ use futures::stream::{self, StreamExt};
 use serde::Serialize;
 use vyane_core::{CancellationToken, RunStatus, Sandbox};
 use vyane_router::{
-    DecompositionLimits, DecompositionPlan, Subtask, build_decomposition_prompt,
+    DecompositionLimits, DecompositionPlan, Subtask, build_decomposition_prompt_with_limits,
     build_merge_prompt, parse_decomposition,
 };
 
@@ -55,11 +58,27 @@ pub const DEFAULT_DECOMPOSE_STEP_TIMEOUT_SECS: u64 = 300;
 /// Largest per-step dispatch timeout [`ServiceDecomposeExecutor`] accepts.
 pub const MAX_DECOMPOSE_STEP_TIMEOUT_SECS: u64 = 1_800;
 
+/// Maximum UTF-8 bytes of one upstream output copied into a dependent prompt.
+pub const MAX_DECOMPOSE_DEPENDENCY_OUTPUT_BYTES: usize = 8 * 1024;
+
+/// Maximum UTF-8 bytes of the dependency-context section appended to a
+/// subtask prompt. The subtask's own instructions are not counted.
+pub const MAX_DECOMPOSE_DEPENDENCY_CONTEXT_BYTES: usize = 24 * 1024;
+
+const DEPENDENCY_SECTION_HEADER: &str = "\n\n## Results from earlier subtasks\n";
+const DEPENDENCY_FULL_TRAILER: &str = "\n";
+const DEPENDENCY_TRUNCATED_TRAILER: &str = "\n[truncated]\n";
+
 const _: () = {
     assert!(DEFAULT_DECOMPOSE_CONCURRENCY >= 1);
     assert!(DEFAULT_DECOMPOSE_CONCURRENCY <= MAX_DECOMPOSE_CONCURRENCY);
     assert!(DEFAULT_DECOMPOSE_STEP_TIMEOUT_SECS >= 1);
     assert!(DEFAULT_DECOMPOSE_STEP_TIMEOUT_SECS <= MAX_DECOMPOSE_STEP_TIMEOUT_SECS);
+    assert!(MAX_DECOMPOSE_DEPENDENCY_OUTPUT_BYTES >= 1);
+    assert!(
+        MAX_DECOMPOSE_DEPENDENCY_CONTEXT_BYTES
+            >= MAX_DECOMPOSE_DEPENDENCY_OUTPUT_BYTES + DEPENDENCY_SECTION_HEADER.len() + 64
+    );
 };
 
 /// Why a decomposition request was rejected before any step ran.
@@ -239,7 +258,9 @@ enum PlanMode {
     Provided(DecompositionPlan),
     Planner {
         target: DecomposeTarget,
-        max_subtasks: usize,
+        /// `Some` replaces `limits.max_subtasks` in the planner prompt only.
+        /// `None` keeps the subtask ceiling from [`DecomposeRequest`] limits.
+        max_subtasks: Option<usize>,
     },
 }
 
@@ -257,6 +278,7 @@ pub struct DecomposeRequest {
     synthesizer: Option<DecomposeTarget>,
     limits: DecompositionLimits,
     max_concurrency: usize,
+    dependency_context: bool,
 }
 
 impl DecomposeRequest {
@@ -274,7 +296,13 @@ impl DecomposeRequest {
         Self::new(task.into(), PlanMode::Provided(plan), worker)
     }
 
-    /// Ask `planner` for a plan with one [`build_decomposition_prompt`] step.
+    /// Ask `planner` for a plan with one
+    /// [`build_decomposition_prompt_with_limits`] step.
+    ///
+    /// The prompt receives the request limits, so a custom `max_subtasks` and
+    /// `max_layers` are the ceilings the planner is asked to respect.
+    /// [`Self::with_planner_max_subtasks`] replaces only `max_subtasks` in
+    /// that prompt.
     #[must_use]
     pub fn with_planner(
         task: impl Into<String>,
@@ -285,7 +313,7 @@ impl DecomposeRequest {
             task.into(),
             PlanMode::Planner {
                 target: planner,
-                max_subtasks: DecompositionLimits::DEFAULT_MAX_SUBTASKS,
+                max_subtasks: None,
             },
             worker,
         )
@@ -300,6 +328,7 @@ impl DecomposeRequest {
             synthesizer: None,
             limits: DecompositionLimits::default(),
             max_concurrency: DEFAULT_DECOMPOSE_CONCURRENCY,
+            dependency_context: true,
         }
     }
 
@@ -325,9 +354,36 @@ impl DecomposeRequest {
     }
 
     /// Replace the validation limits.
+    ///
+    /// In planner mode the same limits are copied into the planner prompt.
+    /// [`Self::with_planner_max_subtasks`] still replaces `max_subtasks` in
+    /// that prompt only; validation keeps the value stored here.
     #[must_use]
     pub fn with_limits(mut self, limits: DecompositionLimits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// Append direct dependency outputs to each subtask prompt when `enabled`.
+    ///
+    /// The default is `true`. Pass `false` to give every subtask exactly its
+    /// own instructions. A root subtask and a subtask with no `depends_on`
+    /// receive exactly their own instructions either way. The synthesizer
+    /// prompt is not affected.
+    ///
+    /// Declared dependency names are deduplicated and ordered by bytewise
+    /// name (`left` before `right` even when declared in the other order).
+    /// Only those direct dependencies are included; sibling and transitive
+    /// outputs are left out. Each output is cut to
+    /// [`MAX_DECOMPOSE_DEPENDENCY_OUTPUT_BYTES`] on a UTF-8 character
+    /// boundary, and the appended section is cut to
+    /// [`MAX_DECOMPOSE_DEPENDENCY_CONTEXT_BYTES`]. Earlier names are kept
+    /// first. A shortened output is marked `[truncated]`. A dependency is
+    /// omitted when the remaining budget cannot hold any of its text, so the
+    /// section never gains a truncation marker with an empty body.
+    #[must_use]
+    pub fn with_dependency_context(mut self, enabled: bool) -> Self {
+        self.dependency_context = enabled;
         self
     }
 
@@ -340,6 +396,9 @@ impl DecomposeRequest {
 
     /// Replace the subtask cap asked of the planner. Ignored for a supplied
     /// plan. Checked when the request runs.
+    ///
+    /// This replaces `max_subtasks` in the planner prompt only. Validation
+    /// still uses the limits from [`Self::with_limits`].
     #[must_use]
     pub fn with_planner_max_subtasks(mut self, max_subtasks: usize) -> Self {
         if let PlanMode::Planner {
@@ -347,7 +406,7 @@ impl DecomposeRequest {
             ..
         } = &mut self.mode
         {
-            *current = max_subtasks;
+            *current = Some(max_subtasks);
         }
         self
     }
@@ -362,7 +421,10 @@ impl DecomposeRequest {
         if !(1..=MAX_DECOMPOSE_CONCURRENCY).contains(&self.max_concurrency) {
             return Err(DecomposeRequestError::InvalidConcurrency);
         }
-        if let PlanMode::Planner { max_subtasks, .. } = &self.mode
+        if let PlanMode::Planner {
+            max_subtasks: Some(max_subtasks),
+            ..
+        } = &self.mode
             && !(1..=DecompositionLimits::DEFAULT_MAX_SUBTASKS).contains(max_subtasks)
         {
             return Err(DecomposeRequestError::InvalidMaxSubtasks);
@@ -390,9 +452,10 @@ impl fmt::Debug for DecomposeRequest {
                 target,
                 max_subtasks,
             } => {
-                debug
-                    .field("planner", target)
-                    .field("planner_max_subtasks", max_subtasks);
+                debug.field("planner", target).field(
+                    "planner_max_subtasks",
+                    &max_subtasks.unwrap_or(self.limits.max_subtasks),
+                );
             }
         }
         debug
@@ -401,6 +464,7 @@ impl fmt::Debug for DecomposeRequest {
             .field("synthesizer", &self.synthesizer)
             .field("limits", &self.limits)
             .field("max_concurrency", &self.max_concurrency)
+            .field("dependency_context", &self.dependency_context)
             .finish()
     }
 }
@@ -669,12 +733,16 @@ impl<E: DecomposeStepExecutor> DecomposeRunner<E> {
                 target,
                 max_subtasks,
             } => {
+                let mut limits = request.limits;
+                if let Some(max_subtasks) = *max_subtasks {
+                    limits.max_subtasks = max_subtasks;
+                }
                 let step = DecomposeStep {
                     kind: DecomposeStepKind::Plan,
                     subtask: None,
                     layer: None,
                     target: target.clone(),
-                    prompt: build_decomposition_prompt(&request.task, *max_subtasks),
+                    prompt: build_decomposition_prompt_with_limits(&request.task, &limits),
                 };
                 let reply = self
                     .run_step(&step)
@@ -730,7 +798,7 @@ impl<E: DecomposeStepExecutor> DecomposeRunner<E> {
                     subtask: Some(subtask.name.clone()),
                     layer: Some(index),
                     target: request.target_for(subtask),
-                    prompt: subtask_prompt(subtask, &outputs),
+                    prompt: subtask_prompt(subtask, &outputs, request.dependency_context),
                 })
                 .collect();
             let results: Vec<Option<Result<String, DecomposeStepFault>>> = stream::iter(&steps)
@@ -855,25 +923,114 @@ fn skipped<'a>(
     })
 }
 
-/// Subtask instructions followed by each dependency's result in name order.
-fn subtask_prompt(subtask: &Subtask, outputs: &BTreeMap<String, String>) -> String {
+/// Subtask instructions, plus each direct dependency's output when
+/// `include_context` is set.
+///
+/// Dependencies are deduplicated and ordered by bytewise name. Each output
+/// and the appended section are cut on a UTF-8 character boundary. Earlier
+/// names are kept when the context budget runs out. A dependency whose text
+/// does not fit in the remaining budget is left out, including when the only
+/// bytes that fit are the truncation marker. With the switch off, or with no
+/// dependencies, the result is exactly `subtask.task`.
+fn subtask_prompt(
+    subtask: &Subtask,
+    outputs: &BTreeMap<String, String>,
+    include_context: bool,
+) -> String {
+    if !include_context {
+        return subtask.task.clone();
+    }
     let dependencies: BTreeSet<&str> = subtask.depends_on.iter().map(String::as_str).collect();
     if dependencies.is_empty() {
         return subtask.task.clone();
     }
-    let mut prompt = String::new();
-    prompt.push_str(&subtask.task);
-    prompt.push_str("\n\n## Results from earlier subtasks\n");
+    let mut section = String::from(DEPENDENCY_SECTION_HEADER);
+    let mut included = 0usize;
     for dependency in dependencies {
-        prompt.push_str("\n### ");
-        prompt.push_str(dependency);
-        prompt.push('\n');
-        if let Some(output) = outputs.get(dependency) {
-            prompt.push_str(output);
-            prompt.push('\n');
+        let output = outputs.get(dependency).map(String::as_str).unwrap_or("");
+        if !push_dependency_block(&mut section, dependency, output) {
+            break;
         }
+        included += 1;
     }
+    if included == 0 {
+        return subtask.task.clone();
+    }
+    let mut prompt = String::with_capacity(subtask.task.len() + section.len());
+    prompt.push_str(&subtask.task);
+    prompt.push_str(&section);
     prompt
+}
+
+fn push_dependency_block(section: &mut String, name: &str, output: &str) -> bool {
+    let budget = MAX_DECOMPOSE_DEPENDENCY_CONTEXT_BYTES.saturating_sub(section.len());
+    let Some(block) = dependency_block(name, output, budget) else {
+        return false;
+    };
+    if block.len() > budget {
+        return false;
+    }
+    section.push_str(&block);
+    true
+}
+
+fn dependency_block(name: &str, output: &str, budget: usize) -> Option<String> {
+    let header = format!("\n### {name}\n");
+    if header.len().saturating_add(DEPENDENCY_FULL_TRAILER.len()) > budget {
+        return None;
+    }
+    let capped = truncate_utf8(output, MAX_DECOMPOSE_DEPENDENCY_OUTPUT_BYTES);
+    let full_len = header.len() + capped.len() + DEPENDENCY_FULL_TRAILER.len();
+    if capped.len() == output.len() && full_len <= budget {
+        let mut block = String::with_capacity(full_len);
+        block.push_str(&header);
+        block.push_str(capped);
+        block.push_str(DEPENDENCY_FULL_TRAILER);
+        return Some(block);
+    }
+    if header
+        .len()
+        .saturating_add(DEPENDENCY_TRUNCATED_TRAILER.len())
+        > budget
+    {
+        return None;
+    }
+    let body_budget = budget - header.len() - DEPENDENCY_TRUNCATED_TRAILER.len();
+    let body = truncate_utf8(
+        output,
+        body_budget.min(MAX_DECOMPOSE_DEPENDENCY_OUTPUT_BYTES),
+    );
+    // Header plus a truncation marker, with no copied text, is not a result.
+    if body.is_empty() {
+        return None;
+    }
+    let truncated = body.len() < output.len();
+    let trailer = if truncated {
+        DEPENDENCY_TRUNCATED_TRAILER
+    } else {
+        DEPENDENCY_FULL_TRAILER
+    };
+    let block_len = header.len() + body.len() + trailer.len();
+    if block_len > budget {
+        return None;
+    }
+    let mut block = String::with_capacity(block_len);
+    block.push_str(&header);
+    block.push_str(body);
+    block.push_str(trailer);
+    Some(block)
+}
+
+/// Shorten `text` to at most `max_bytes` without splitting a UTF-8 scalar.
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if max_bytes >= text.len() {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// Sends each step through [`VyaneService::dispatch`] with a read-only
@@ -997,14 +1154,114 @@ mod tests {
             ("left".to_owned(), "L".to_owned()),
             ("right".to_owned(), "R".to_owned()),
         ]);
-        let prompt = subtask_prompt(&subtask, &outputs);
+        let prompt = subtask_prompt(&subtask, &outputs, true);
         assert_eq!(
             prompt,
             "combine\n\n## Results from earlier subtasks\n\n### left\nL\n\n### right\nR\n"
         );
+        assert_eq!(subtask_prompt(&subtask, &outputs, false), "combine");
         assert_eq!(
-            subtask_prompt(&Subtask::new("solo", "alone"), &outputs),
+            subtask_prompt(&Subtask::new("solo", "alone"), &outputs, true),
             "alone"
+        );
+    }
+
+    #[test]
+    fn dependency_context_truncates_on_a_char_boundary_without_panicking() {
+        let output = "你".repeat(4_000);
+        assert!(output.len() > super::MAX_DECOMPOSE_DEPENDENCY_OUTPUT_BYTES);
+        assert!(!output.is_char_boundary(super::MAX_DECOMPOSE_DEPENDENCY_OUTPUT_BYTES));
+        let cut = super::truncate_utf8(&output, super::MAX_DECOMPOSE_DEPENDENCY_OUTPUT_BYTES);
+        assert!(output.is_char_boundary(cut.len()));
+        assert!(cut.len() <= super::MAX_DECOMPOSE_DEPENDENCY_OUTPUT_BYTES);
+        assert!(cut.len() + "你".len() > super::MAX_DECOMPOSE_DEPENDENCY_OUTPUT_BYTES);
+        assert_eq!(super::truncate_utf8("🙂", 1), "");
+        assert_eq!(super::truncate_utf8("🙂", 4), "🙂");
+
+        let mut subtask = Subtask::new("join", "join");
+        let mut outputs = BTreeMap::new();
+        for name in ["a", "b", "c", "d", "e", "f"] {
+            subtask.depends_on.push((*name).to_owned());
+            outputs.insert((*name).to_owned(), output.clone());
+        }
+        let prompt = subtask_prompt(&subtask, &outputs, true);
+        let section_len = prompt.len() - "join".len();
+        assert!(section_len <= super::MAX_DECOMPOSE_DEPENDENCY_CONTEXT_BYTES);
+        assert!(prompt.contains("[truncated]"));
+        assert!(!prompt.contains(&output));
+        assert!(!prompt.contains('\u{FFFD}'));
+        assert!(prompt.contains("\n### a\n"));
+        assert!(!prompt.contains("\n### f\n"));
+    }
+
+    /// Fill `a` and `b` to the per-output cap, then size `c` so `reserve_for_d`
+    /// bytes remain under the context budget.
+    fn budget_edge_fixture(reserve_for_d: usize) -> (Subtask, BTreeMap<String, String>, usize) {
+        let max_out = super::MAX_DECOMPOSE_DEPENDENCY_OUTPUT_BYTES;
+        let mut used = super::DEPENDENCY_SECTION_HEADER.len();
+        let mut subtask = Subtask::new("join", "join");
+        let mut outputs = BTreeMap::new();
+        for name in ["a", "b"] {
+            subtask.depends_on.push((*name).to_owned());
+            outputs.insert((*name).to_owned(), "Z".repeat(max_out));
+            used +=
+                format!("\n### {name}\n").len() + max_out + super::DEPENDENCY_FULL_TRAILER.len();
+        }
+        let c_overhead = "\n### c\n".len() + super::DEPENDENCY_FULL_TRAILER.len();
+        let c_room = super::MAX_DECOMPOSE_DEPENDENCY_CONTEXT_BYTES
+            .checked_sub(used + reserve_for_d)
+            .expect("reserve fits in the context budget");
+        let c_body = c_room.checked_sub(c_overhead).expect("c fits in one block");
+        assert!(c_body >= 1 && c_body <= max_out);
+        subtask.depends_on.push("c".to_owned());
+        outputs.insert("c".to_owned(), "C".repeat(c_body));
+        subtask.depends_on.push("d".to_owned());
+        (subtask, outputs, c_body)
+    }
+
+    #[test]
+    fn dependency_context_omits_a_marker_only_entry_at_the_budget_edge() {
+        let header_d = "\n### d\n".len();
+        let marker = super::DEPENDENCY_TRUNCATED_TRAILER.len();
+
+        let (subtask, mut outputs, c_body) = budget_edge_fixture(header_d + marker);
+        outputs.insert("d".to_owned(), "D".repeat(64));
+        let prompt = subtask_prompt(&subtask, &outputs, true);
+        assert!(prompt.contains("\n### a\n") && prompt.contains("\n### c\n"));
+        assert!(prompt.contains(&"C".repeat(c_body)));
+        assert!(!prompt.contains("\n### d\n"));
+        assert!(!prompt.contains("[truncated]"));
+        assert!(!prompt.contains(&"D".repeat(64)));
+        assert_eq!(
+            prompt.len() - "join".len() + header_d + marker,
+            super::MAX_DECOMPOSE_DEPENDENCY_CONTEXT_BYTES
+        );
+
+        // Two spare bytes cannot hold the next scalar.
+        let (subtask, mut outputs, _) = budget_edge_fixture(header_d + marker + 2);
+        outputs.insert("d".to_owned(), "你".repeat(8));
+        let prompt = subtask_prompt(&subtask, &outputs, true);
+        assert!(!prompt.contains("\n### d\n"));
+        assert!(!prompt.contains("[truncated]"));
+        assert!(!prompt.contains('你'));
+        assert!(!prompt.contains('\u{FFFD}'));
+        assert_eq!(
+            prompt.len() - "join".len() + header_d + marker + 2,
+            super::MAX_DECOMPOSE_DEPENDENCY_CONTEXT_BYTES
+        );
+
+        // One full scalar still produces a shortened entry.
+        let (subtask, mut outputs, _) = budget_edge_fixture(header_d + marker + "你".len());
+        outputs.insert("d".to_owned(), "你".repeat(8));
+        let prompt = subtask_prompt(&subtask, &outputs, true);
+        let header = "\n### d\n";
+        let start = prompt.find(header).expect("d header") + header.len();
+        let marker_at = prompt[start..].find("\n[truncated]\n").expect("marker");
+        assert_eq!(&prompt[start..start + marker_at], "你");
+        assert!(!prompt.contains('\u{FFFD}'));
+        assert_eq!(
+            prompt.len() - "join".len(),
+            super::MAX_DECOMPOSE_DEPENDENCY_CONTEXT_BYTES
         );
     }
 
