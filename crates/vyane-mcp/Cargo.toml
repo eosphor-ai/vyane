@@ -11,6 +11,7 @@ rust-version.workspace = true
 
 [dependencies]
 vyane-core = { workspace = true }
+vyane-kernel = { workspace = true }
 vyane-service = { workspace = true }
 vyane-router = { workspace = true }
 vyane-workflow = { workspace = true }

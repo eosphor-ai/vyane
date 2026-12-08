@@ -136,7 +136,7 @@ async fn optional_workflow_port_preserves_the_base_tools_and_enables_strict_cont
 -> anyhow::Result<()> {
     let (service, _root) = test_service()?;
     let default_tools = list_tools(VyaneMcpServer::new(service.clone())).await?;
-    assert_eq!(default_tools.len(), 12);
+    assert_eq!(default_tools.len(), 13);
     assert!(default_tools.iter().any(|name| name == "vyane_roundtable"));
     assert!(
         default_tools
@@ -164,7 +164,7 @@ async fn optional_workflow_port_preserves_the_base_tools_and_enables_strict_cont
         .into_iter()
         .map(|tool| tool.name.to_string())
         .collect::<Vec<_>>();
-    assert_eq!(names.len(), 15);
+    assert_eq!(names.len(), 16);
     for name in [
         "vyane_workflow_submit",
         "vyane_workflow_status",

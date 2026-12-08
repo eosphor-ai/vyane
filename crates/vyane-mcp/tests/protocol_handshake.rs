@@ -2,7 +2,7 @@
 //!
 //! `initialize` stays on the 2025-11-25 legacy lifecycle even when a client
 //! offers 2026-07-28. `server/discover` can still negotiate 2026-07-28. Both
-//! paths keep the twelve-tool library contract.
+//! paths keep the thirteen-tool library contract.
 
 #![allow(clippy::unwrap_used)]
 
@@ -13,9 +13,10 @@ use rmcp::{
 use vyane_mcp::VyaneMcpServer;
 use vyane_service::{StoragePaths, VyaneService};
 
-const BASE_TOOLS: [&str; 12] = [
+const BASE_TOOLS: [&str; 13] = [
     "vyane_broadcast",
     "vyane_check",
+    "vyane_collaborate",
     "vyane_decompose",
     "vyane_dispatch",
     "vyane_feedback",

@@ -4,22 +4,27 @@
 //! consensus, history, session, and static diagnostic operations as callable tools.
 //!
 //! The server is transport-agnostic: it wraps a [`vyane_service::VyaneService`]
-//! and registers twelve base tools (`vyane_dispatch`, `vyane_broadcast`,
-//! `vyane_roundtable`, `vyane_decompose`, `vyane_history`, `vyane_sessions`,
-//! `vyane_session_inspect`, `vyane_route`, `vyane_check`, `vyane_workflow_plan`,
-//! `vyane_feedback`, and `vyane_outcomes`). `vyane_roundtable` runs the service
+//! and registers thirteen base tools (`vyane_dispatch`, `vyane_broadcast`,
+//! `vyane_roundtable`, `vyane_decompose`, `vyane_collaborate`, `vyane_history`,
+//! `vyane_sessions`, `vyane_session_inspect`, `vyane_route`, `vyane_check`,
+//! `vyane_workflow_plan`, `vyane_feedback`, and `vyane_outcomes`). `vyane_roundtable` runs the service
 //! roundtable runner over two to eight `id=provider/model` targets. It does not
 //! accept a workdir, a host path, or a caller-supplied stance prompt.
 //! `vyane_decompose` runs the service decomposition runner over a supplied plan
 //! or a planner target. Arguments and a supplied plan are checked before any
 //! step runs, `dry_run` returns the layer preview without calling a model, and
-//! the result never contains the task or subtask instructions. `vyane_check` accepts an
-//! optional `include_capabilities` flag that appends a path-free runtime
+//! the result never contains the task or subtask instructions.
+//! `vyane_collaborate` runs the service collaboration runner (review,
+//! consensus, or debate) over one to sixteen `provider/model` direct targets.
+//! Arguments, participant resolution, and the session are checked before any
+//! turn runs, `dry_run` returns the preview without calling a model, every turn
+//! is read-only, and the result never contains the task or a prompt.
+//! `vyane_check` accepts an optional `include_capabilities` flag that appends a path-free runtime
 //! capability summary (host sandbox backends, rules-manifest counts and digest,
 //! per-profile transport identity) to the static report. An embedding process
 //! may inject an authenticated [`WorkflowControl`] port to add workflow
 //! submit/status/cancel without giving this crate daemon discovery or
-//! credentials. The `vyane mcp` CLI injects that port and exposes fifteen tools.
+//! credentials. The `vyane mcp` CLI injects that port and exposes sixteen tools.
 //!
 //! ## Tool result contract
 //!
@@ -67,20 +72,26 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
-use vyane_core::{ErrorKind, RunStatus, VyaneError};
+use vyane_core::{ErrorKind, RunStatus, Target, VyaneError};
+use vyane_kernel::{
+    COLLABORATION_MAX_PARTICIPANTS_CAP, CollaborationError, CollaborationLimits,
+    CollaborationPattern, CollaborationSession, CollaborationStatus,
+    DEFAULT_COLLABORATION_MAX_ROUNDS, RoundOutcome,
+};
 use vyane_router::{DecompositionLimits, DecompositionPlan, Subtask};
 use vyane_service::{
-    BroadcastParams, DEFAULT_DECOMPOSE_CONCURRENCY, DEFAULT_OUTCOME_GROUP_BY,
+    BroadcastParams, CollaborationRequest, CollaborationResult, CollaborationRunError,
+    CollaborationRunner, DEFAULT_DECOMPOSE_CONCURRENCY, DEFAULT_OUTCOME_GROUP_BY,
     DIAGNOSTIC_MAX_OUTPUT_BYTES, DecomposeError, DecomposePlanSource, DecomposeReport,
     DecomposeRequest, DecomposeRequestError, DecomposeRunner, DecomposeStatus, DecomposeStepFault,
     DecomposeTarget, DiagnosticError, DiagnosticErrorKind, DispatchParams, HistoryFilter,
-    MAX_DECOMPOSE_CONCURRENCY, MAX_DECOMPOSE_TASK_BYTES, MAX_ROUNDTABLE_TOPIC_BYTES,
-    MAX_SERVICE_ROUNDTABLE_PARTICIPANTS, MAX_SERVICE_ROUNDTABLE_ROUNDS, ParticipantStatus,
-    RoundTranscript, RoundtableConsensusState, RoundtableError, RoundtableOutcome,
-    RoundtableParticipant, RoundtableRequest, RoundtableRequestError, RoundtableRunError,
-    RoundtableRunner, RoutePreviewParams, RunView, ServiceDecomposeExecutor,
-    ServiceRoundtableExecutor, SessionView, SubtaskOutcome, SubtaskStatus, VyaneService,
-    parse_outcome_group_by,
+    MAX_COLLABORATION_TASK_BYTES, MAX_DECOMPOSE_CONCURRENCY, MAX_DECOMPOSE_TASK_BYTES,
+    MAX_ROUNDTABLE_TOPIC_BYTES, MAX_SERVICE_ROUNDTABLE_PARTICIPANTS, MAX_SERVICE_ROUNDTABLE_ROUNDS,
+    ParticipantStatus, RoundTranscript, RoundtableConsensusState, RoundtableError,
+    RoundtableOutcome, RoundtableParticipant, RoundtableRequest, RoundtableRequestError,
+    RoundtableRunError, RoundtableRunner, RoutePreviewParams, RunView,
+    ServiceCollaborationExecutor, ServiceDecomposeExecutor, ServiceRoundtableExecutor, SessionView,
+    SubtaskOutcome, SubtaskStatus, VyaneService, parse_outcome_group_by,
 };
 use vyane_workflow::{
     WORKFLOW_PLAN_MAX_PROMPT_BYTES, WORKFLOW_PLAN_MAX_ROUTE_VALUES, WORKFLOW_PLAN_MAX_SYSTEM_BYTES,
@@ -94,6 +105,7 @@ const BASE_SERVER_INSTRUCTIONS: &str = "Vyane multi-model dispatch server. \
     Use vyane_dispatch to run a task against a configured target (profile name, provider/model, or auto), \
     vyane_broadcast to fan one task out to several targets concurrently, \
     vyane_roundtable to collect bounded stances from two to eight id=provider/model targets and return a consensus verdict without the topic,     vyane_decompose to run a supplied or planner-produced plan in dependency layers (dry_run=true validates a plan and previews its layers without calling a model; the task and subtask instructions are never returned), \
+    vyane_collaborate to run a bounded review, consensus, or debate across one to sixteen provider/model direct targets read-only (dry_run=true validates and previews without calling a model; the task and prompts are never returned), \
     vyane_history to query the run ledger, vyane_sessions to list saved sessions, \
     vyane_session_inspect to inspect one saved session without transcript or native binding details, \
     vyane_route to preview deterministic routing, and vyane_check for a static-only redacted config check (include_capabilities=true adds path-free sandbox, rules-manifest, and transport capability summaries). \
@@ -102,7 +114,7 @@ const BASE_SERVER_INSTRUCTIONS: &str = "Vyane multi-model dispatch server. \
     A result with operation_status=completed is final even when detail_omitted=true; use its run receipt and never retry it as an execution failure.";
 
 const WORKFLOW_SERVER_INSTRUCTIONS: &str = "Vyane multi-model dispatch and durable workflow server. \
-    The execution, history, session, route, check, feedback, outcomes, roundtable, and decompose tools retain their base contracts. \
+    The execution, history, session, route, check, feedback, outcomes, roundtable, decompose, and collaborate tools retain their base contracts. \
     Use vyane_workflow_plan for static compilation without execution; it returns supplied prompts, system text, and workdirs. \
     Use vyane_workflow_submit with a caller-owned canonical UUIDv7 and bounded source bundle; \
     use workflow status before retrying an outcome_unknown submission, and workflow cancel for idempotent cancellation. \
@@ -463,6 +475,55 @@ pub struct DecomposeArgs {
     /// independent of upstream outputs; the layer order is unchanged.
     #[serde(default)]
     pub dependency_context: Option<bool>,
+}
+
+/// Arguments for `vyane_collaborate`.
+///
+/// Host paths, workdirs, sandbox levels, owners, and a caller-supplied system
+/// prompt are not fields of this object. Every turn runs read-only. `Debug`
+/// reports sizes and counts only, never the task or a participant.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CollaborateArgs {
+    /// Task sent to every participant. It is never returned. At most 65536
+    /// UTF-8 bytes.
+    #[schemars(length(min = 1, max = 65536))]
+    pub task: String,
+    /// Collaboration pattern: `review`, `consensus`, or `debate`. Omitted
+    /// means `review`. `consensus` and `debate` need two participants.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 16))]
+    pub pattern: Option<String>,
+    /// One to sixteen distinct participants, each `provider/model`. Each one
+    /// must resolve to exactly one configured direct target without a harness.
+    #[schemars(length(min = 1, max = 16), inner(length(min = 3, max = 256)))]
+    pub participants: Vec<String>,
+    /// Rounds to allow, from 1 through 16. Omitted means 4.
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 16))]
+    pub max_rounds: Option<u32>,
+    /// Whether later rounds include bounded summaries of earlier replies.
+    /// Omitted means true.
+    #[serde(default)]
+    pub round_context: Option<bool>,
+    /// Validate and return the preview without calling any model. Omitted
+    /// means false.
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+}
+
+impl std::fmt::Debug for CollaborateArgs {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CollaborateArgs")
+            .field("task_bytes", &self.task.len())
+            .field("pattern_set", &self.pattern.is_some())
+            .field("participants", &self.participants.len())
+            .field("max_rounds", &self.max_rounds)
+            .field("round_context", &self.round_context)
+            .field("dry_run", &self.dry_run)
+            .finish()
+    }
 }
 
 /// A decomposition plan supplied by the caller.
@@ -931,6 +992,49 @@ struct DecomposeReceipt {
 }
 
 #[derive(Serialize)]
+struct CollaborateParticipantEntry {
+    provider: String,
+    model: String,
+    protocol: &'static str,
+}
+
+#[derive(Serialize)]
+struct CollaboratePreviewOutput {
+    schema: &'static str,
+    mode: &'static str,
+    status: &'static str,
+    pattern: CollaborationPattern,
+    max_rounds: u32,
+    round_context: bool,
+    sandbox: &'static str,
+    participants: Vec<CollaborateParticipantEntry>,
+}
+
+#[derive(Serialize)]
+struct CollaborateTurnEntry<'a> {
+    round: u32,
+    participant: String,
+    outcome: RoundOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct CollaborateToolOutput<'a> {
+    schema: &'static str,
+    mode: &'static str,
+    operation_status: &'static str,
+    status: CollaborationStatus,
+    pattern: CollaborationPattern,
+    round_context: bool,
+    sandbox: &'static str,
+    rounds_completed: u32,
+    participants: Vec<CollaborateParticipantEntry>,
+    turns: Vec<CollaborateTurnEntry<'a>>,
+    detail_omitted: bool,
+}
+
+#[derive(Serialize)]
 struct ToolErrorEnvelope {
     status: &'static str,
     error: SafeToolError,
@@ -1280,6 +1384,45 @@ impl VyaneMcpServer {
         match DecomposeRunner::new(executor).run(*request, cancel).await {
             Ok(report) => Ok(decompose_success_json(&report)),
             Err(error) => Ok(error_json(decompose_public_error(error, source))),
+        }
+    }
+
+    /// Run a bounded review, consensus, or debate across direct targets.
+    ///
+    /// Every argument is checked, each participant is resolved from
+    /// configuration, and the session is built in memory before any model
+    /// call. `dry_run` stops after that check. The task and every prompt are
+    /// not part of the result.
+    #[tool(
+        description = "Run an opt-in bounded collaboration. pattern is review (default), consensus, or debate; participants are 1 to 16 distinct provider/model direct targets (consensus and debate need 2); max_rounds is 1 through 16 (default 4); round_context (default true) passes bounded earlier replies into later rounds. Every turn runs read-only and must end with a VERDICT line. dry_run=true validates and returns the preview without calling any model. The task and prompts are never returned. Returns operation_status=completed with status converged, stopped, or max_rounds_reached, or a receipt with detail_omitted=true when replies exceed the tool budget. Never retry a completed receipt.",
+        input_schema = rmcp::handler::server::tool::schema_for_type::<CollaborateArgs>()
+    )]
+    async fn vyane_collaborate(
+        &self,
+        arguments: JsonObject,
+        cancel: CancellationToken,
+    ) -> Result<CallToolResult, McpError> {
+        let args: CollaborateArgs = match parse_arguments(arguments) {
+            Ok(args) => args,
+            Err(error) => return Ok(error_json(error)),
+        };
+        let dry_run = args.dry_run.unwrap_or(false);
+        let request = match collaborate_check(args)
+            .and_then(|shape| collaborate_resolve(&self.service, shape))
+        {
+            Ok(request) => request,
+            Err(error) => return Ok(error_json(error)),
+        };
+        if dry_run {
+            return Ok(success_json(&collaborate_preview(&request)));
+        }
+        let executor = ServiceCollaborationExecutor::new(&self.service, cancel.clone());
+        match CollaborationRunner::new(executor)
+            .run(&request, &cancel)
+            .await
+        {
+            Ok(result) => Ok(collaborate_success_json(&result, &request)),
+            Err(error) => Ok(error_json(collaborate_run_error(error))),
         }
     }
 
@@ -2365,6 +2508,294 @@ fn decompose_success_json(report: &DecomposeReport) -> CallToolResult {
     execution_success_json(&payload, &receipt)
 }
 
+const COLLABORATE_SCHEMA: &str = "vyane-collaborate.v1";
+
+/// Largest accepted `provider/model` participant selector, in bytes.
+const MAX_COLLABORATE_PARTICIPANT_BYTES: usize = 256;
+
+/// Argument-only shape of a `vyane_collaborate` call. Built before
+/// configuration is consulted.
+struct CollaborateShape {
+    task: String,
+    pattern: CollaborationPattern,
+    limits: CollaborationLimits,
+    round_context: bool,
+    participants: Vec<(String, String)>,
+}
+
+/// Check every argument-only rule. Nothing here reads configuration,
+/// opens storage, or calls a model.
+fn collaborate_check(
+    args: CollaborateArgs,
+) -> std::result::Result<CollaborateShape, SafeToolError> {
+    if args.task.trim().is_empty() {
+        return Err(collaborate_run_error(CollaborationRunError::EmptyTask));
+    }
+    if args.task.len() > MAX_COLLABORATION_TASK_BYTES {
+        return Err(collaborate_run_error(CollaborationRunError::TaskTooLong));
+    }
+    let pattern = match args.pattern.as_deref() {
+        None | Some("review") => CollaborationPattern::Review,
+        Some("consensus") => CollaborationPattern::Consensus,
+        Some("debate") => CollaborationPattern::Debate,
+        Some(_) => {
+            return Err(SafeToolError::invalid_argument(
+                "pattern must be review, consensus, or debate",
+            ));
+        }
+    };
+    let limits = CollaborationLimits {
+        max_rounds: args.max_rounds.unwrap_or(DEFAULT_COLLABORATION_MAX_ROUNDS),
+        max_participants: COLLABORATION_MAX_PARTICIPANTS_CAP,
+    };
+    if limits.validate().is_err() {
+        return Err(SafeToolError::invalid_argument(
+            "max_rounds must be from 1 through 16",
+        ));
+    }
+    if args.participants.len() > COLLABORATION_MAX_PARTICIPANTS_CAP {
+        return Err(collaborate_run_error(
+            CollaborationRunError::InvalidParticipants {
+                code: "too_many_participants",
+            },
+        ));
+    }
+    let mut participants: Vec<(String, String)> = Vec::with_capacity(args.participants.len());
+    for selector in &args.participants {
+        let (provider, model) = collaborate_participant(selector).ok_or(
+            SafeToolError::invalid_argument("collaboration participant must be provider/model"),
+        )?;
+        if participants
+            .iter()
+            .any(|(seen_provider, seen_model)| seen_provider == provider && seen_model == model)
+        {
+            return Err(collaborate_run_error(
+                CollaborationRunError::InvalidParticipants {
+                    code: "duplicate_participant",
+                },
+            ));
+        }
+        participants.push((provider.to_owned(), model.to_owned()));
+    }
+    if participants.len() < pattern.min_participants() {
+        return Err(collaborate_run_error(
+            CollaborationRunError::InvalidParticipants {
+                code: "too_few_participants",
+            },
+        ));
+    }
+    Ok(CollaborateShape {
+        task: args.task,
+        pattern,
+        limits,
+        round_context: args.round_context.unwrap_or(true),
+        participants,
+    })
+}
+
+/// Accept only `provider/model`. Profile names, `auto`, prefixed selectors,
+/// whitespace, control characters, and backslashes are rejected: a
+/// participant must name the exact direct target the executor will dispatch.
+fn collaborate_participant(selector: &str) -> Option<(&str, &str)> {
+    if selector.len() > MAX_COLLABORATE_PARTICIPANT_BYTES
+        || selector.contains('\\')
+        || selector
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return None;
+    }
+    let (provider, model) = selector.split_once('/')?;
+    let valid = |part: &str| !part.is_empty() && !part.starts_with('.');
+    (valid(provider) && !provider.contains(':') && valid(model)).then_some((provider, model))
+}
+
+/// Resolve every participant from configuration and build the session in
+/// memory. Configuration is read; storage is not opened and no model is
+/// called.
+fn collaborate_resolve(
+    service: &VyaneService,
+    shape: CollaborateShape,
+) -> std::result::Result<CollaborationRequest, SafeToolError> {
+    let mut targets = Vec::with_capacity(shape.participants.len());
+    for (provider, model) in &shape.participants {
+        targets.push(collaborate_target(service, provider, model).map_err(collaborate_run_error)?);
+    }
+    // The session is the authority on participants and limits.
+    CollaborationSession::new(shape.pattern, targets.clone(), shape.limits)
+        .map_err(|error| collaborate_run_error(collaborate_session_error(error)))?;
+    Ok(
+        CollaborationRequest::new(shape.task, shape.pattern, targets, shape.limits)
+            .round_context(shape.round_context),
+    )
+}
+
+/// Resolve one participant the way the service executor will and require a
+/// single direct target with the same provider and model.
+fn collaborate_target(
+    service: &VyaneService,
+    provider: &str,
+    model: &str,
+) -> std::result::Result<Target, CollaborationRunError> {
+    let resolved = match service.resolve(&format!("target:{provider}/{model}")) {
+        Ok(resolved) => resolved,
+        // Drop the error as a value. Its text can quote configuration details.
+        Err(error) => {
+            drop(error);
+            return Err(CollaborationRunError::Unavailable);
+        }
+    };
+    let [bound] = resolved.chain.as_slice() else {
+        return Err(CollaborationRunError::UnsupportedParticipant { code: "identity" });
+    };
+    let target = &bound.target;
+    if target.harness.is_some() {
+        return Err(CollaborationRunError::UnsupportedParticipant { code: "harness" });
+    }
+    if target.provider.as_str() != provider || target.model.as_str() != model {
+        return Err(CollaborationRunError::UnsupportedParticipant { code: "identity" });
+    }
+    Ok(target.clone())
+}
+
+fn collaborate_session_error(error: CollaborationError) -> CollaborationRunError {
+    match error {
+        CollaborationError::InvalidMaxRounds { .. } => CollaborationRunError::InvalidLimits {
+            code: "invalid_max_rounds",
+        },
+        CollaborationError::InvalidMaxParticipants { .. } => CollaborationRunError::InvalidLimits {
+            code: "invalid_max_participants",
+        },
+        CollaborationError::TooFewParticipants { .. } => {
+            CollaborationRunError::InvalidParticipants {
+                code: "too_few_participants",
+            }
+        }
+        CollaborationError::TooManyParticipants { .. } => {
+            CollaborationRunError::InvalidParticipants {
+                code: "too_many_participants",
+            }
+        }
+        CollaborationError::DuplicateParticipant { .. } => {
+            CollaborationRunError::InvalidParticipants {
+                code: "duplicate_participant",
+            }
+        }
+        _ => CollaborationRunError::SessionRejected { code: "invalid" },
+    }
+}
+
+/// Map a run error to a closed public error. Every message is a compile-time
+/// constant; the task, prompts, replies, and provider errors never appear.
+fn collaborate_run_error(error: CollaborationRunError) -> SafeToolError {
+    let (code, message) = match error {
+        CollaborationRunError::EmptyTask => (
+            PublicErrorCode::InvalidArgument,
+            "collaboration task is empty",
+        ),
+        CollaborationRunError::TaskTooLong => (
+            PublicErrorCode::InvalidArgument,
+            "collaboration task is too long",
+        ),
+        CollaborationRunError::InvalidLimits { .. } => (
+            PublicErrorCode::InvalidArgument,
+            "max_rounds must be from 1 through 16",
+        ),
+        CollaborationRunError::InvalidParticipants { code } => (
+            PublicErrorCode::InvalidArgument,
+            match code {
+                "too_few_participants" => {
+                    "collaboration participants are invalid (too_few_participants)"
+                }
+                "too_many_participants" => {
+                    "collaboration participants are invalid (too_many_participants)"
+                }
+                "duplicate_participant" => {
+                    "collaboration participants are invalid (duplicate_participant)"
+                }
+                _ => "collaboration participants are invalid",
+            },
+        ),
+        CollaborationRunError::Unavailable => (
+            PublicErrorCode::Unavailable,
+            "collaboration participant is not configured or unavailable",
+        ),
+        CollaborationRunError::UnsupportedParticipant { code } => (
+            PublicErrorCode::InvalidArgument,
+            match code {
+                "harness" => "collaboration participant cannot be dispatched (harness)",
+                "protocol" => "collaboration participant cannot be dispatched (protocol)",
+                "identity" => "collaboration participant cannot be dispatched (identity)",
+                _ => "collaboration participant cannot be dispatched",
+            },
+        ),
+        CollaborationRunError::Cancelled => return SafeToolError::from_kind(ErrorKind::Cancelled),
+        CollaborationRunError::UnusableOutput => (
+            PublicErrorCode::Internal,
+            "collaboration step returned unusable output",
+        ),
+        _ => (PublicErrorCode::Internal, "collaboration run failed"),
+    };
+    SafeToolError { code, message }
+}
+
+fn collaborate_label(target: &Target) -> String {
+    format!("{}/{}", target.provider.as_str(), target.model.as_str())
+}
+
+fn collaborate_participants(targets: &[Target]) -> Vec<CollaborateParticipantEntry> {
+    targets
+        .iter()
+        .map(|target| CollaborateParticipantEntry {
+            provider: target.provider.as_str().to_owned(),
+            model: target.model.as_str().to_owned(),
+            protocol: target.protocol.as_str(),
+        })
+        .collect()
+}
+
+fn collaborate_preview(request: &CollaborationRequest) -> CollaboratePreviewOutput {
+    CollaboratePreviewOutput {
+        schema: COLLABORATE_SCHEMA,
+        mode: "dry_run",
+        status: "valid",
+        pattern: request.pattern,
+        max_rounds: request.limits.max_rounds,
+        round_context: request.round_context,
+        sandbox: "read_only",
+        participants: collaborate_participants(&request.participants),
+    }
+}
+
+fn collaborate_success_json(
+    result: &CollaborationResult,
+    request: &CollaborationRequest,
+) -> CallToolResult {
+    let output = |detail: bool| CollaborateToolOutput {
+        schema: COLLABORATE_SCHEMA,
+        mode: "run",
+        operation_status: "completed",
+        status: result.status,
+        pattern: result.pattern,
+        round_context: request.round_context,
+        sandbox: "read_only",
+        rounds_completed: result.rounds_completed,
+        participants: collaborate_participants(&request.participants),
+        turns: result
+            .outputs
+            .iter()
+            .map(|turn| CollaborateTurnEntry {
+                round: turn.round,
+                participant: collaborate_label(&turn.participant),
+                outcome: turn.outcome,
+                response: detail.then_some(turn.response.as_str()),
+            })
+            .collect(),
+        detail_omitted: !detail,
+    };
+    execution_success_json(&output(true), &output(false))
+}
+
 fn validate_broadcast_targets(raw: &str) -> std::result::Result<(), SafeToolError> {
     if raw.len() > MAX_BROADCAST_TARGETS_BYTES {
         return Err(SafeToolError::invalid_argument(
@@ -2922,6 +3353,12 @@ mod tests {
         assert!(serde_json::from_str::<RouteArgs>(r#"{"task":"hi","surprise":true}"#).is_err());
         assert!(serde_json::from_str::<CheckArgs>(r#"{"surprise":true}"#).is_err());
         assert!(serde_json::from_str::<DecomposeArgs>(r#"{"surprise":true}"#).is_err());
+        assert!(
+            serde_json::from_str::<CollaborateArgs>(
+                r#"{"task":"t","participants":["a/b"],"workdir":"x"}"#
+            )
+            .is_err()
+        );
         assert!(
             serde_json::from_str::<DecomposeArgs>(
                 r#"{"plan":{"subtasks":[{"name":"a","task":"t","workdir":"x"}]}}"#,
@@ -3581,7 +4018,7 @@ mod tests {
             <() as rmcp::ServiceExt<rmcp::RoleClient>>::serve((), client_transport).await?;
 
         let tools = client.list_all_tools().await?;
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
         for tool in &tools {
             let expected = match tool.name.as_ref() {
                 "vyane_dispatch" => rmcp::handler::server::tool::schema_for_type::<
@@ -3607,6 +4044,9 @@ mod tests {
                 >(),
                 "vyane_decompose" => rmcp::handler::server::tool::schema_for_type::<
                     rmcp::handler::server::wrapper::Parameters<DecomposeArgs>,
+                >(),
+                "vyane_collaborate" => rmcp::handler::server::tool::schema_for_type::<
+                    rmcp::handler::server::wrapper::Parameters<CollaborateArgs>,
                 >(),
                 "vyane_check" => rmcp::handler::server::tool::schema_for_type::<
                     rmcp::handler::server::wrapper::Parameters<CheckArgs>,

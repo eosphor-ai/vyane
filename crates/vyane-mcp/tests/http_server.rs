@@ -16,9 +16,10 @@ use vyane_mcp::{
 };
 use vyane_service::{StoragePaths, VyaneService};
 
-const BASE_TOOLS: [&str; 12] = [
+const BASE_TOOLS: [&str; 13] = [
     "vyane_broadcast",
     "vyane_check",
+    "vyane_collaborate",
     "vyane_decompose",
     "vyane_dispatch",
     "vyane_feedback",
@@ -262,7 +263,7 @@ async fn end_to_end_initialize_tools_list_tools_call_and_ping_over_loopback() ->
     assert_eq!(initialized.status, 202);
     assert!(initialized.body.is_empty());
 
-    // 3. tools/list returns the twelve base tools with inputSchema
+    // 3. tools/list returns the thirteen base tools with inputSchema
     let tools_list = post_json(
         harness.addr,
         "/mcp",
