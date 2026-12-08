@@ -1,5 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
+#[allow(unused_imports)]
+mod common;
+
 use std::future::Future;
 use std::sync::Mutex;
 
@@ -9,6 +12,7 @@ use vyane_kernel::{
     COLLABORATION_MAX_PARTICIPANTS_CAP, COLLABORATION_MAX_ROUNDS_CAP, CollaborationLimits,
     CollaborationPattern, CollaborationStatus, RoundOutcome,
 };
+use vyane_ledger::EventLog;
 use vyane_service::{
     CollaborationExecutor, CollaborationRequest, CollaborationResult, CollaborationRunError,
     CollaborationRunner, CollaborationStepInput, CollaborationStepOutput,
@@ -155,6 +159,14 @@ fn collaboration_runner_run_is_send() {
     );
     let cancel = CancellationToken::new();
     assert_send(runner.run(&task, &cancel));
+    let root = common::private_tempdir();
+    let events = EventLog::new(root.path().join("events"));
+    let logged = CollaborationRunner::new(&script).with_event_log("local", events);
+    assert_send(logged.run(&task, &cancel));
+    assert!(
+        !root.path().join("events").exists(),
+        "building the send future must not open event storage"
+    );
 }
 
 #[tokio::test]

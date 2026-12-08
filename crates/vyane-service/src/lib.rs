@@ -63,6 +63,10 @@
 //!     selector and refuses the turn before dispatch when the participant has
 //!     a harness or the resolved direct target differs in provider, protocol,
 //!     or model. Ordinary dispatch does not collaborate.
+//!     [`CollaborationRunner::with_event_log`] appends one redacted
+//!     `collab.terminal` event for that owner after a terminal run. Without
+//!     it, the runner opens no event storage, and an append failure leaves
+//!     the collaboration result unchanged.
 //!
 //! The CLI is now a thin assembler: it parses arguments, calls into this crate,
 //! and formats output. The REST API and MCP server will do the same, sharing
@@ -78,6 +82,7 @@ mod approval_fsm;
 mod broadcast_compare;
 mod codex_sandbox_orphans;
 mod collab;
+mod collab_event;
 mod config;
 mod decompose;
 mod diagnostics;
@@ -159,6 +164,11 @@ pub use collab::{
     MAX_COLLABORATION_RESPONSE_BYTES, MAX_COLLABORATION_ROUND_CONTEXT_BYTES,
     MAX_COLLABORATION_STEP_TIMEOUT_SECS, MAX_COLLABORATION_TASK_BYTES,
     ServiceCollaborationExecutor, parse_round_outcome,
+};
+pub use collab_event::{
+    COLLAB_EVENT_STREAM, COLLAB_TERMINAL_EVENT_TYPE, CollabTerminalEventPayload,
+    CollabTerminalRound, CollabTerminalTarget, collab_terminal_event_id,
+    record_collab_terminal_event,
 };
 pub use config::{LoadedConfig, Runtime, StoragePaths, load_config};
 pub use decompose::{
