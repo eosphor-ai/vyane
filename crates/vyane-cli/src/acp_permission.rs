@@ -43,13 +43,14 @@ const RAW_INPUT_CHARS: usize = 200;
 const REDACTED: &str = "[redacted]";
 
 /// Read from the environment once, when the shell starts.
-const MODE_VAR: &str = "VYANE_ACP_PERMISSION";
+pub(crate) const MODE_VAR: &str = "VYANE_ACP_PERMISSION";
 const TIMEOUT_VAR: &str = "VYANE_ACP_PERMISSION_TIMEOUT_MS";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Deny,
     Ask,
+    Auto,
 }
 
 /// Whether the shell asks the client, and how long it waits.
@@ -69,16 +70,25 @@ impl Policy {
         }
     }
 
-    pub(crate) fn from_env() -> Self {
-        Self::from_values(
+    pub(crate) fn from_cli_or_env(cli_override: Option<crate::cli::AcpPermissionArg>) -> Self {
+        let mut policy = Self::from_values(
             std::env::var(MODE_VAR).ok().as_deref(),
             std::env::var(TIMEOUT_VAR).ok().as_deref(),
-        )
+        );
+        if let Some(arg) = cli_override {
+            policy.mode = match arg {
+                crate::cli::AcpPermissionArg::Ask => Mode::Ask,
+                crate::cli::AcpPermissionArg::Deny => Mode::Deny,
+                crate::cli::AcpPermissionArg::Auto => Mode::Auto,
+            };
+        }
+        policy
     }
 
     fn from_values(mode: Option<&str>, timeout_ms: Option<&str>) -> Self {
-        let mode = match mode {
-            Some(value) if value.trim().eq_ignore_ascii_case("ask") => Mode::Ask,
+        let mode = match mode.map(str::trim) {
+            Some(value) if value.eq_ignore_ascii_case("ask") => Mode::Ask,
+            Some(value) if value.eq_ignore_ascii_case("auto") => Mode::Auto,
             _ => Mode::Deny,
         };
         let timeout = timeout_ms
@@ -90,6 +100,46 @@ impl Policy {
 
     pub(crate) fn asks(&self) -> bool {
         self.mode == Mode::Ask
+    }
+
+    /// Reject permission policies that cannot yet be enforced on real harness
+    /// backends. Interactive `ask` and explicit `deny` are currently enforced
+    /// only in `--stub` mode; real backends allow only an omitted policy or
+    /// `auto` (bounded by `--sandbox`).
+    pub(crate) fn validate_for_real_backend(
+        cli_override: Option<crate::cli::AcpPermissionArg>,
+        env_mode: Option<&str>,
+    ) -> Result<(), &'static str> {
+        match cli_override {
+            Some(crate::cli::AcpPermissionArg::Auto) => Ok(()),
+            Some(crate::cli::AcpPermissionArg::Ask) => Err(
+                "--permission ask is not supported with real harness backends yet; interactive permission approval is currently available only in --stub mode",
+            ),
+            Some(crate::cli::AcpPermissionArg::Deny) => Err(
+                "--permission deny is not enforced on real harness backends yet; use --sandbox read-only to restrict workspace writes, or run --stub",
+            ),
+            None => {
+                let Some(raw) = env_mode.map(str::trim).filter(|value| !value.is_empty()) else {
+                    return Ok(());
+                };
+                if raw.eq_ignore_ascii_case("auto") {
+                    Ok(())
+                } else if raw.eq_ignore_ascii_case("ask") {
+                    Err(
+                        "VYANE_ACP_PERMISSION=ask is not supported with real harness backends yet; interactive permission approval is currently available only in --stub mode",
+                    )
+                } else {
+                    Err(
+                        "VYANE_ACP_PERMISSION is not enforced on real harness backends yet (only unset or `auto` is permitted; use --sandbox read-only to restrict workspace writes)",
+                    )
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_auto(&self) -> bool {
+        self.mode == Mode::Auto
     }
 
     pub(crate) fn timeout(&self) -> Duration {
@@ -464,7 +514,46 @@ mod tests {
         for value in ["ask", "ASK", " ask\n"] {
             assert!(Policy::from_values(Some(value), None).asks(), "{value:?}");
         }
+        for value in ["auto", "AUTO", " auto "] {
+            let policy = Policy::from_values(Some(value), None);
+            assert!(policy.is_auto(), "{value:?}");
+            assert!(!policy.asks(), "{value:?}");
+        }
+        assert!(Policy::from_cli_or_env(Some(crate::cli::AcpPermissionArg::Ask)).asks());
+        assert!(Policy::from_cli_or_env(Some(crate::cli::AcpPermissionArg::Auto)).is_auto());
+        assert!(!Policy::from_cli_or_env(Some(crate::cli::AcpPermissionArg::Deny)).asks());
         assert!(!Policy::deny().asks());
+    }
+
+    #[test]
+    fn real_backend_rejects_unenforced_permission_policies_from_cli_and_env() {
+        assert!(Policy::validate_for_real_backend(None, None).is_ok());
+        assert!(Policy::validate_for_real_backend(None, Some("")).is_ok());
+        assert!(Policy::validate_for_real_backend(None, Some("   ")).is_ok());
+        assert!(Policy::validate_for_real_backend(None, Some("auto")).is_ok());
+        assert!(Policy::validate_for_real_backend(None, Some(" AUTO ")).is_ok());
+        assert!(
+            Policy::validate_for_real_backend(
+                Some(crate::cli::AcpPermissionArg::Auto),
+                Some("ask")
+            )
+            .is_ok()
+        );
+
+        assert!(
+            Policy::validate_for_real_backend(Some(crate::cli::AcpPermissionArg::Ask), None)
+                .is_err()
+        );
+        assert!(
+            Policy::validate_for_real_backend(Some(crate::cli::AcpPermissionArg::Deny), None)
+                .is_err()
+        );
+        for env in ["ask", "ASK", "deny", "DENY", "unknown"] {
+            assert!(
+                Policy::validate_for_real_backend(None, Some(env)).is_err(),
+                "{env:?}"
+            );
+        }
     }
 
     #[test]

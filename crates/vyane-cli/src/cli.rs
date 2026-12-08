@@ -111,9 +111,9 @@ pub enum Command {
     /// Create, inspect, and advance owner-scoped local goals.
     #[command(subcommand)]
     Goal(GoalCommand),
-    /// Serve an Agent Client Protocol echo shell over stdio.
+    /// Serve an Agent Client Protocol stdio server (stub or live CLI harness).
     #[command(
-        long_about = "Serve a canned Agent Client Protocol stub over stdio. The --stub flag is optional and selects this same stub, which is the default. Answers initialize and session/new, then streams a plan, framed echo chunks, and a demo tool call. A session/cancel during the turn stops it with stopReason cancelled. Does not dispatch, read configuration or credentials, call a model, or create a state database."
+        long_about = "Serve Agent Client Protocol JSON-RPC 2.0 over stdio. Pass --harness <id|auto> to run a real CLI harness (`claude-code`, `codex-cli`, `codex-app-server`, `cursor-cli`, `grok-build`, `kimi-code`, `codebuddy`, `opencode`, `agy`) or automatic routing, with optional --model, --sandbox, and --permission overrides. Without --harness or real-backend environment variables (or with --stub), serves the canned echo stub without reading configuration, credentials, or state databases."
     )]
     Acp(AcpArgs),
     /// List read-only items that are waiting for a human.
@@ -186,11 +186,34 @@ pub struct McpSmokeArgs {
     pub json: bool,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AcpPermissionArg {
+    Ask,
+    Deny,
+    Auto,
+}
+
+#[derive(Debug, Default, Args)]
 pub struct AcpArgs {
-    /// Select the canned stub explicitly. Omitting the flag selects the same stub.
-    #[arg(long)]
+    /// Select the canned stub explicitly. Omitting --harness and real env gates selects this same stub.
+    #[arg(long, conflicts_with = "harness")]
     pub stub: bool,
+
+    /// CLI harness to drive (`claude-code`, `codex-cli`, `codex-app-server`, `cursor-cli`, `grok-build`, `kimi-code`, `codebuddy`, `opencode`, `agy`) or `auto`.
+    #[arg(long, value_name = "HARNESS|auto")]
+    pub harness: Option<String>,
+
+    /// Default model id override for new ACP sessions.
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+
+    /// Workspace sandbox tier ceiling (`read-only`, `write`, or `full`). Session mode changes cannot escalate above this tier.
+    #[arg(long, value_enum, value_name = "SANDBOX")]
+    pub sandbox: Option<SandboxArg>,
+
+    /// Permission approval policy (`ask`, `deny`, or `auto`). Interactive `ask` and explicit `deny` are currently enforced only in `--stub` mode; real backends fail closed unless omitted or `auto`.
+    #[arg(long, value_enum, value_name = "POLICY")]
+    pub permission: Option<AcpPermissionArg>,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -3010,5 +3033,60 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn acp_args_parse_harness_model_sandbox_and_permission_flags() {
+        let parsed = Cli::try_parse_from([
+            "vyane",
+            "acp",
+            "--harness",
+            "claude-code",
+            "--model",
+            "demo-model",
+            "--sandbox",
+            "write",
+            "--permission",
+            "ask",
+        ])
+        .unwrap();
+        let Command::Acp(args) = parsed.command else {
+            panic!("expected acp command");
+        };
+        assert!(!args.stub);
+        assert_eq!(args.harness.as_deref(), Some("claude-code"));
+        assert_eq!(args.model.as_deref(), Some("demo-model"));
+        assert_eq!(args.sandbox.map(Sandbox::from), Some(Sandbox::Write));
+        assert_eq!(args.permission, Some(AcpPermissionArg::Ask));
+
+        let auto = Cli::try_parse_from([
+            "vyane",
+            "acp",
+            "--harness",
+            "auto",
+            "--sandbox",
+            "full",
+            "--permission",
+            "auto",
+        ])
+        .unwrap();
+        let Command::Acp(args) = auto.command else {
+            panic!("expected acp command");
+        };
+        assert_eq!(args.harness.as_deref(), Some("auto"));
+        assert_eq!(args.sandbox.map(Sandbox::from), Some(Sandbox::Full));
+        assert_eq!(args.permission, Some(AcpPermissionArg::Auto));
+
+        let stub = Cli::try_parse_from(["vyane", "acp", "--stub"]).unwrap();
+        let Command::Acp(args) = stub.command else {
+            panic!("expected acp command");
+        };
+        assert!(args.stub);
+        assert!(args.harness.is_none());
+
+        assert!(
+            Cli::try_parse_from(["vyane", "acp", "--stub", "--harness", "claude-code"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["vyane", "acp", "--native"]).is_err());
     }
 }
