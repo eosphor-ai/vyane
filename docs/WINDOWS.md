@@ -161,15 +161,21 @@ CLI contracts. The platform split in source is:
   `vyane-agent`, and `vyane-message` fold via `to_lowercase()`. This
   serialization is same-process only; cross-process concurrency continues to
   rely on SQLite WAL, `BEGIN IMMEDIATE`, and `busy_timeout`. Read-only schedule
-  listing in `vyane-cli` (`vyane task schedule list`) validates any existing
-  database file through `SqliteDispatchStore::open` first (leaving a missing
-  database absent) and delegates to `SqliteDispatchStore::list_schedules_readonly`
-  in `vyane-task`, which opens with
+  listing in `vyane-cli` (`vyane task schedule list`) calls
+  `SqliteDispatchStore::list_schedules_readonly` in `vyane-task` directly
+  without a read-write open. Under its per-path process lock and after existing
+  symlink/junction/sidecar checks, `open_readonly_database` reads and prechecks
+  the raw 100-byte SQLite file header as a plain file (opening Windows reparse
+  points as themselves and rejecting them, and failing closed on truncated
+  files, missing SQLite magic, foreign `application_id`, or newer `user_version`
+  before SQLite opens the path so foreign WAL databases do not acquire
+  `-wal`/`-shm` sidecars, while deferring an unstamped all-zero header to
+  post-open schema checks), then opens with
   `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX | SQLITE_OPEN_NOFOLLOW`,
   returns an empty list when the file is missing, rejects symlinks, junctions,
   non-regular files, and schema mismatches, and closes the SQLite handle before
-  releasing its per-path lock; `vyane-cli` production code no longer depends
-  directly on `rusqlite` (moved to `dev-dependencies`).
+  releasing its per-path lock; `vyane-cli` production code does not depend
+  directly on `rusqlite` (kept in `dev-dependencies`).
 - Live run ledger (`ledger.jsonl`) appends, monthly `history_archive`
   rotations, and `vyane-ledger::audit` appends lock on sibling
   `.{file}.vyane-lock` files so Windows mandatory `LockFileEx` locking does
