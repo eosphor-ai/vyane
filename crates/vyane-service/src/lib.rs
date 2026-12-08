@@ -44,7 +44,9 @@
 //! 11. **Opt-in layered decomposition** — [`DecomposeRunner`] validates a
 //!     supplied or planner-produced decomposition plan before any subtask
 //!     runs, executes it layer by layer through [`DecomposeStepExecutor`],
-//!     and can merge the results with one synthesizer step.
+//!     and can merge the results with one synthesizer step. Subtask prompts
+//!     stay equal to each subtask's own instructions unless the request opts
+//!     into bounded upstream dependency context.
 //!     [`ServiceDecomposeExecutor`] sends each step through
 //!     [`VyaneService::dispatch`]. Ordinary dispatch never decomposes.
 //! 12. **Opt-in durable wake service** — [`DurableWakeService`] composes wake
@@ -143,7 +145,8 @@ pub use decompose::{
     DEFAULT_DECOMPOSE_CONCURRENCY, DEFAULT_DECOMPOSE_STEP_TIMEOUT_SECS, DecomposeError,
     DecomposePlanSource, DecomposeReport, DecomposeRequest, DecomposeRequestError, DecomposeRunner,
     DecomposeStatus, DecomposeStep, DecomposeStepExecutor, DecomposeStepFault, DecomposeStepKind,
-    DecomposeTarget, MAX_DECOMPOSE_CONCURRENCY, MAX_DECOMPOSE_STEP_OUTPUT_BYTES,
+    DecomposeTarget, MAX_DECOMPOSE_CONCURRENCY, MAX_DECOMPOSE_DEPENDENCY_CONTEXT_BYTES,
+    MAX_DECOMPOSE_DEPENDENCY_OUTPUT_BYTES, MAX_DECOMPOSE_STEP_OUTPUT_BYTES,
     MAX_DECOMPOSE_STEP_TIMEOUT_SECS, MAX_DECOMPOSE_TARGET_BYTES, MAX_DECOMPOSE_TASK_BYTES,
     ServiceDecomposeExecutor, SubtaskOutcome, SubtaskStatus,
 };
