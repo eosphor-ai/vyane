@@ -417,6 +417,11 @@ fn ensure_parent_directory(parent: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
+pub(crate) fn ensure_open_parent_directory(path: &Path) -> Result<()> {
+    ensure_parent_directory(database_parent(path))
+}
+
+#[cfg(unix)]
 pub fn prepare_database_path(path: &Path) -> Result<()> {
     let parent = database_parent(path);
     ensure_parent_directory(parent)?;

@@ -733,6 +733,11 @@ fn attach_existing(
 ) -> Result<Arc<SqliteEngine>> {
     {
         let _life = acquire_read(&engine.lifecycle);
+        #[cfg(unix)]
+        if let Err(error) = crate::path::ensure_open_parent_directory(path) {
+            engine.security.taint();
+            return Err(error);
+        }
         if let Err(error) = validate_path_strict(path) {
             engine.security.taint();
             return Err(error);
@@ -845,17 +850,20 @@ mod tests {
         let dir = private_tempdir();
         let direct = dir.path().join("shared.sqlite3");
         let dotted = dir.path().join(".").join("shared.sqlite3");
+        let via_parent = dir.path().join("nested").join("..").join("shared.sqlite3");
         let other = dir.path().join("other.sqlite3");
 
         let a = SqliteEngine::open(&direct, test_spec(), EngineConfig::default()).unwrap();
         let b = SqliteEngine::open(&dotted, test_spec(), EngineConfig::default()).unwrap();
-        let c = SqliteEngine::open(&other, test_spec(), EngineConfig::default()).unwrap();
+        let c = SqliteEngine::open(&via_parent, test_spec(), EngineConfig::default()).unwrap();
+        let d = SqliteEngine::open(&other, test_spec(), EngineConfig::default()).unwrap();
 
         assert!(Arc::ptr_eq(&a, &b));
-        assert!(!Arc::ptr_eq(&a, &c));
+        assert!(Arc::ptr_eq(&a, &c));
+        assert!(!Arc::ptr_eq(&a, &d));
 
         let weak = Arc::downgrade(&a);
-        drop((a, b));
+        drop((a, b, c));
         assert!(
             weak.upgrade().is_none(),
             "weak registry must reclaim dropped engine immediately"

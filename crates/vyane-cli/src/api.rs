@@ -5217,13 +5217,34 @@ mod tests {
             },
         ));
 
-        for suffix in ["-wal", "-shm"] {
-            let mut sidecar = database.as_os_str().to_os_string();
-            sidecar.push(suffix);
-            let _ = std::fs::remove_file(PathBuf::from(sidecar));
+        // Trigger a real at-rest store failure on the live resident engine
+        // without unlinking an open file (Windows rejects unlinking an open
+        // SQLite database with ERROR_SHARING_VIOLATION, and Unix keeps resident
+        // descriptors on the unlinked inode).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o644)).unwrap();
         }
-        std::fs::remove_file(&database).unwrap();
-        std::fs::write(&database, b"not a sqlite database").unwrap();
+        #[cfg(windows)]
+        {
+            let output = std::process::Command::new("icacls")
+                .arg(&database)
+                .arg("/grant")
+                .arg("*S-1-1-0:R")
+                .output()
+                .expect("run icacls");
+            assert!(
+                output.status.success(),
+                "icacls failed for {}: {}",
+                database.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        assert!(matches!(
+            SqliteTaskStore::open(&database),
+            Err(TaskStoreError::InvalidInput(_))
+        ));
 
         let error = supervisor
             .shutdown_and_drain(Duration::from_millis(5))
