@@ -41,7 +41,13 @@
 //!     consensus machine. [`ServiceRoundtableExecutor`] sends one turn through
 //!     [`VyaneService::dispatch`]. Ordinary dispatch and broadcast do not start
 //!     a roundtable.
-//! 11. **Opt-in durable wake service** — [`DurableWakeService`] composes wake
+//! 11. **Opt-in layered decomposition** — [`DecomposeRunner`] validates a
+//!     supplied or planner-produced decomposition plan before any subtask
+//!     runs, executes it layer by layer through [`DecomposeStepExecutor`],
+//!     and can merge the results with one synthesizer step.
+//!     [`ServiceDecomposeExecutor`] sends each step through
+//!     [`VyaneService::dispatch`]. Ordinary dispatch never decomposes.
+//! 12. **Opt-in durable wake service** — [`DurableWakeService`] composes wake
 //!     policy persistence, bounded retries, and crash-safe dead-letter replay
 //!     without running background tasks during ordinary dispatch.
 //!
@@ -59,6 +65,7 @@ mod approval_fsm;
 mod broadcast_compare;
 mod codex_sandbox_orphans;
 mod config;
+mod decompose;
 mod diagnostics;
 mod dispatch_event;
 mod dogfood;
@@ -132,6 +139,14 @@ pub use codex_sandbox_orphans::{
     scan_codex_sandbox_orphans,
 };
 pub use config::{LoadedConfig, Runtime, StoragePaths, load_config};
+pub use decompose::{
+    DEFAULT_DECOMPOSE_CONCURRENCY, DEFAULT_DECOMPOSE_STEP_TIMEOUT_SECS, DecomposeError,
+    DecomposePlanSource, DecomposeReport, DecomposeRequest, DecomposeRequestError, DecomposeRunner,
+    DecomposeStatus, DecomposeStep, DecomposeStepExecutor, DecomposeStepFault, DecomposeStepKind,
+    DecomposeTarget, MAX_DECOMPOSE_CONCURRENCY, MAX_DECOMPOSE_STEP_OUTPUT_BYTES,
+    MAX_DECOMPOSE_STEP_TIMEOUT_SECS, MAX_DECOMPOSE_TARGET_BYTES, MAX_DECOMPOSE_TASK_BYTES,
+    ServiceDecomposeExecutor, SubtaskOutcome, SubtaskStatus,
+};
 pub use diagnostics::{
     ConfigCheckReport, ConfigCheckStatus, ConfigIssue, ConfigIssueCode, CredentialStatus,
     DIAGNOSTIC_MAX_CONFIG_ITEMS, DIAGNOSTIC_MAX_ENDPOINT_BYTES, DIAGNOSTIC_MAX_FAILOVER_LEGS,
