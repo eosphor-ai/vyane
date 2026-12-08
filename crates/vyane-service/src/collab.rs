@@ -13,6 +13,11 @@
 //! [`ServiceCollaborationExecutor`] sends each turn through
 //! [`VyaneService::dispatch`] with a read-only sandbox and reads one final
 //! verdict line. Ordinary dispatch does not start a collaboration.
+//!
+//! [`CollaborationRunner::with_event_log`] records one redacted terminal
+//! event after a completed run. Each run mints its own collaboration id.
+//! Without the event log, no event storage is opened. An append failure
+//! does not change the collaboration result.
 
 use std::fmt;
 
@@ -22,7 +27,9 @@ use vyane_kernel::{
     CollaborationError, CollaborationLimits, CollaborationPattern, CollaborationSession,
     CollaborationStatus, RoundOutcome, RoundRecord,
 };
+use vyane_ledger::EventLog;
 
+use crate::collab_event::record_collab_terminal_event;
 use crate::{DispatchParams, VyaneService};
 
 /// Maximum UTF-8 bytes accepted for the collaboration task.
@@ -385,13 +392,38 @@ pub trait CollaborationExecutor: Send + Sync {
 /// Drives a [`CollaborationSession`] one participant at a time.
 pub struct CollaborationRunner<E> {
     executor: E,
+    event_log: Option<CollabEventSink>,
+}
+
+struct CollabEventSink {
+    owner: String,
+    events: EventLog,
 }
 
 impl<E> CollaborationRunner<E> {
     /// Wrap an executor. No turn runs until [`Self::run`].
+    ///
+    /// Event storage stays closed until [`Self::with_event_log`].
     #[must_use]
     pub const fn new(executor: E) -> Self {
-        Self { executor }
+        Self {
+            executor,
+            event_log: None,
+        }
+    }
+
+    /// Append one redacted `collab.terminal` event for `owner` after a terminal run.
+    ///
+    /// Each [`Self::run`] mints a new collaboration id. The log is not opened
+    /// until a collaboration reaches a terminal status. An append failure is
+    /// reported as an error kind and leaves the [`CollaborationResult`] intact.
+    #[must_use]
+    pub fn with_event_log(mut self, owner: impl Into<String>, event_log: EventLog) -> Self {
+        self.event_log = Some(CollabEventSink {
+            owner: owner.into(),
+            events: event_log,
+        });
+        self
     }
 }
 
@@ -415,11 +447,15 @@ impl<E: CollaborationExecutor> CollaborationRunner<E> {
     /// Returns [`CollaborationRunError`] when the task or the session is
     /// rejected, the caller cancels, or a turn fails. Rejection and a
     /// cancellation seen before the first call perform zero executor calls.
+    /// A configured event log is written only after the result is built, using
+    /// the collaboration id minted for this call. Append failures are not
+    /// returned.
     pub async fn run(
         &self,
         request: &CollaborationRequest,
         cancel: &CancellationToken,
     ) -> Result<CollaborationResult, CollaborationRunError> {
+        let collaboration_id = uuid::Uuid::now_v7().to_string();
         validate_task(&request.task)?;
         let mut session = CollaborationSession::new(
             request.pattern,
@@ -478,13 +514,43 @@ impl<E: CollaborationExecutor> CollaborationRunner<E> {
         }
         let records = session.rounds().to_vec();
         let rounds_completed = records.last().map(|record| record.round).unwrap_or(0);
-        Ok(CollaborationResult {
+        let result = CollaborationResult {
             pattern: request.pattern,
             status,
             rounds_completed,
             records,
             outputs,
-        })
+        };
+        self.record_terminal_event(&collaboration_id, request.participants.len(), &result)
+            .await;
+        Ok(result)
+    }
+
+    async fn record_terminal_event(
+        &self,
+        collaboration_id: &str,
+        participant_count: usize,
+        result: &CollaborationResult,
+    ) {
+        let Some(sink) = &self.event_log else {
+            return;
+        };
+        if let Err(error) = record_collab_terminal_event(
+            &sink.events,
+            &sink.owner,
+            collaboration_id,
+            participant_count,
+            result,
+        )
+        .await
+        {
+            // Kind only. A failed projection must not hide or rewrite the
+            // collaboration result, and must not repeat the finished run.
+            tracing::warn!(
+                error = error.as_str(),
+                "collab terminal event append failed"
+            );
+        }
     }
 }
 
@@ -806,6 +872,7 @@ mod tests {
         AuthStyle, CancellationToken, HarnessKind, ModelId, Protocol, ProviderId, Target,
     };
     use vyane_kernel::{CollaborationLimits, CollaborationPattern, RoundOutcome};
+    use vyane_ledger::EventLog;
     use vyane_provider::{Provider, ProviderRegistry};
 
     use super::{
@@ -867,7 +934,23 @@ mod tests {
         let request = review_request("check the patch", 1);
         let cancel = CancellationToken::new();
         assert_send(runner.run(&request, &cancel));
+        let directory = tempfile::tempdir().expect("temp");
+        let events = EventLog::new(directory.path().join("events"));
+        let logged = CollaborationRunner::new(StaticConsensus).with_event_log("local", events);
+        assert_send(logged.run(&request, &cancel));
+        assert!(!directory.path().join("events").exists());
         let _ = service_runner_is_send;
+    }
+
+    #[test]
+    fn runner_debug_hides_the_event_log_path() {
+        let directory = tempfile::tempdir().expect("temp");
+        let path = directory.path().join(SECRET);
+        let runner =
+            CollaborationRunner::new(StaticConsensus).with_event_log("local", EventLog::new(&path));
+        let rendered = format!("{runner:?}");
+        assert!(!rendered.contains(SECRET), "{rendered}");
+        assert!(!path.exists());
     }
 
     #[test]
