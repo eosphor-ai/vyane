@@ -201,7 +201,7 @@ pub use dogfood::{
 pub use factory::{
     ADAPTER_PROVIDER_EXTRA_KEY, AssemblerFactory, CHAT_TRANSPORT_EXTRA_KEY,
     authorized_native_client, authorized_web_fetch_client, authorized_web_search_client,
-    direct_http_client,
+    direct_http_client, make_explicit_harness,
 };
 pub use goal::{
     GOAL_NEXT_ACTION_VIEW_SCHEMA, GoalNextActionKind, GoalNextActionView, GoalNextReasonCode,
@@ -288,10 +288,10 @@ pub use rules::ServiceRulesConfig;
 pub use secret_hook::{RunCredentialOffer, RunSecretError, RunSecretLease};
 pub use selector::{resolve_target_chain, split_targets};
 pub use service::{
-    BroadcastParams, DispatchParams, HistoryFilter, OwnerScopedService, PreparedHarnessDispatch,
-    RUN_VIEW_SCHEMA, RunAttemptOutcomeView, RunAttemptView, RunView, SESSION_VIEW_SCHEMA,
-    ServiceDirectoryLockConfig, ServiceDispatchOptions, SessionNativeState, SessionView,
-    VyaneService,
+    BroadcastParams, DispatchParams, HarnessStreamParams, HistoryFilter, OwnerScopedService,
+    PreparedHarnessDispatch, RUN_VIEW_SCHEMA, RunAttemptOutcomeView, RunAttemptView, RunView,
+    SESSION_VIEW_SCHEMA, ServiceDirectoryLockConfig, ServiceDispatchOptions, SessionNativeState,
+    SessionView, VyaneService,
 };
 pub use task::{
     MAX_LABEL_KEY_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, MAX_LABELS_TOTAL_BYTES,

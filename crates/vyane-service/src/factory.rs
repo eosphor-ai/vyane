@@ -795,6 +795,29 @@ fn explicit_harness(kind: &HarnessKind) -> Result<Arc<dyn Harness>> {
     }
 }
 
+/// Construct any concrete CLI harness adapter by explicit [`HarnessKind`],
+/// including the resident `codex-app-server` adapter.
+///
+/// This seam is used only by explicit harness dispatch
+/// (`VyaneService::dispatch_harness_stream`) and never alters automatic
+/// routing, failover, or broadcast default pools.
+pub fn make_explicit_harness(kind: &HarnessKind) -> Result<Arc<dyn Harness>> {
+    match kind.as_str() {
+        "claude-code" => Ok(Arc::new(ClaudeCodeHarness::new())),
+        "codex-cli" => Ok(Arc::new(CodexCliHarness::new())),
+        CODEX_APP_SERVER_KIND => Ok(Arc::new(CodexAppServerHarness::new())),
+        "cursor-cli" => Ok(Arc::new(CursorCliHarness::new())),
+        "grok-build" => Ok(Arc::new(GrokBuildHarness::new())),
+        "kimi-code" => Ok(Arc::new(KimiCodeHarness::new())),
+        "codebuddy" => Ok(Arc::new(CodebuddyHarness::new())),
+        "opencode" => Ok(Arc::new(OpencodeHarness::new())),
+        "agy" => Ok(Arc::new(AgyHarness::new())),
+        _ => Err(assembler_support_error(
+            AssemblerSupportError::UnsupportedHarness,
+        )),
+    }
+}
+
 struct EnvPolicyHarness {
     inner: Arc<dyn Harness>,
     env: EnvPolicy,
@@ -2317,5 +2340,24 @@ mod tests {
             .await
             .expect_err("refusal must be stable");
         assert_eq!(again.kind, ErrorKind::Unsupported);
+    }
+
+    #[test]
+    fn make_explicit_harness_constructs_every_known_cli_harness_and_rejects_unknown() {
+        for name in vyane_core::ALL_CLI_HARNESSES {
+            let kind = HarnessKind::from(*name);
+            let adapter = make_explicit_harness(&kind)
+                .unwrap_or_else(|err| panic!("expected harness `{name}` to assemble: {err}"));
+            assert_eq!(adapter.kind().as_str(), *name);
+        }
+        // Both OpenCode enum and Other("opencode") spellings work.
+        let other_oc = make_explicit_harness(&HarnessKind::Other("opencode".into())).unwrap();
+        assert_eq!(other_oc.kind().as_str(), "opencode");
+
+        let err = match make_explicit_harness(&HarnessKind::Other("unknown-cli".into())) {
+            Ok(_) => panic!("unknown harness must fail closed"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind, ErrorKind::Unsupported);
     }
 }
