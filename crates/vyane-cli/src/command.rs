@@ -109,7 +109,7 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
         Command::A2a(command) => crate::a2a::run(command).await,
         Command::Presence(command) => crate::presence::run(command),
         Command::Goal(command) => crate::goal::run(cli.config, command).await,
-        Command::Acp(args) => crate::acp::run(args.stub).await,
+        Command::Acp(args) => crate::acp::run(cli.config, args).await,
         Command::Waiting(args) => crate::waiting::run(args),
         Command::WakeDlq(args) => crate::wake_dlq::run(args),
         Command::Liveness { json, command } => crate::liveness::run(json, command),

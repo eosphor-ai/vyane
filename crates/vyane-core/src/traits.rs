@@ -234,6 +234,20 @@ pub enum HarnessStreamEvent {
     Plan { entries: Vec<PlanEntry> },
 }
 
+impl HarnessStreamEvent {
+    /// Semantic ACP tool-call kind when this event is [`Self::ToolUse`] or
+    /// [`Self::ToolResult`].
+    #[must_use]
+    pub fn tool_kind(&self) -> Option<crate::acp_update::ToolCallKind> {
+        match self {
+            Self::ToolUse { name, .. } | Self::ToolResult { name, .. } => {
+                Some(crate::acp_update::classify_tool_kind(name))
+            }
+            Self::Delta(_) | Self::ReasoningDelta(_) | Self::Plan { .. } => None,
+        }
+    }
+}
+
 /// One step of an agent plan reported through [`HarnessStreamEvent::Plan`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanEntry {

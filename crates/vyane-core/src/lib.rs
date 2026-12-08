@@ -56,8 +56,10 @@ pub mod web_search;
 pub mod workdir;
 
 pub use acp_update::{
-    MAX_PLAN_ENTRIES, MAX_PLAN_ENTRY_BYTES, MAX_THOUGHT_BYTES, MAX_TOOL_NAME_BYTES,
-    MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_SUMMARY_BYTES, project_session_update,
+    MAX_PLAN_ENTRIES, MAX_PLAN_ENTRY_BYTES, MAX_THOUGHT_BYTES, MAX_TOOL_LOCATION_PATH_BYTES,
+    MAX_TOOL_LOCATIONS, MAX_TOOL_NAME_BYTES, MAX_TOOL_OUTPUT_BYTES, MAX_TOOL_SUMMARY_BYTES,
+    ToolCallKind, ToolCallLocation, classify_tool_kind, extract_tool_locations,
+    project_session_update, structured_raw_input,
 };
 pub use adapter_clock::{expiry_proof_time, fence_expired_claim, monotonic_time, server_time};
 pub use attachments::{
@@ -119,8 +121,9 @@ pub use session::{
 };
 pub use session_handle::{ResumeHandleError, assert_resume_handle};
 pub use target::{
-    AdapterTransport, AuthMaterial, AuthStyle, BoundTarget, EXPLICIT_ONLY_HARNESSES, Endpoint,
-    HarnessKind, ModelId, Protocol, ProviderId, Sandbox, Secret, Target,
+    ALL_CLI_HARNESSES, AdapterTransport, AuthMaterial, AuthStyle, BoundTarget,
+    EXPLICIT_ONLY_HARNESSES, Endpoint, HarnessCapabilities, HarnessKind, ModelId, Protocol,
+    ProviderId, Sandbox, Secret, Target,
 };
 pub use task::{
     Effort, GenParams, HarnessLifecycleEvent, HarnessLifecycleReporter, HarnessSpawnAuthority,

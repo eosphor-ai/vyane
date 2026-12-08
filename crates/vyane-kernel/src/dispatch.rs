@@ -2112,7 +2112,7 @@ pub fn validate_explicit_native_resume(task: &TaskSpec, chain: &[BoundTarget]) -
             return Err(VyaneError::new(
                 ErrorKind::Unsupported,
                 format!(
-                    "native resume needs a CLI harness that supports it (claude-code, codex-cli, cursor-cli, grok-build); target {} does not",
+                    "native resume needs a CLI harness that supports it; target {} does not",
                     bound.target
                 ),
             ));

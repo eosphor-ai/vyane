@@ -16,12 +16,17 @@ use serde::Serialize;
 use vyane_broker::ResidentBrokerSupervisor;
 use vyane_config::{ResolvedConfig, SecretBroker, SecretMaterial};
 use vyane_core::{
-    AdapterTransport, AttemptOutcome, BoundTarget, CancellationToken, ErrorKind, HarnessKind,
-    HarnessLifecycleReporter, HarnessSpawnAuthority, NativeSessionState, NativeSessionTransition,
-    ProviderId, RunQuery, RunRecord, RunStatus, Sandbox, SessionRef, SessionSnapshot, Target,
-    TaskSpec, Usage, VyaneError,
+    AdapterTransport, Attempt, AttemptOutcome, BoundTarget, CancellationToken, Effort, EnvPolicy,
+    ErrorKind, GenParams, Harness, HarnessJob, HarnessKind, HarnessLifecycleReporter,
+    HarnessSpawnAuthority, HarnessStreamEvent, ModelId, NativeSessionState,
+    NativeSessionTransition, Protocol, ProviderId, RunQuery, RunRecord, RunStatus, Sandbox,
+    SessionRef, SessionSnapshot, Target, TaskSpec, Usage, VyaneError, assert_resume_handle,
+    estimate_configured_cost,
 };
-use vyane_kernel::{DispatchOutcome, PreparedDispatch, StreamDispatchEvent};
+use vyane_kernel::{
+    DispatchOutcome, DispatchPersistence, PersistenceStep, PreparedDispatch, StreamDispatchEvent,
+    task_digest,
+};
 use vyane_ledger::{
     EventLog, EventRecord, FeedbackQuery, FeedbackRecord, FeedbackSource, JsonlFeedbackStore,
     Rating,
@@ -62,6 +67,30 @@ pub struct DispatchParams {
     pub sandbox: Sandbox,
     pub session: Option<String>,
     pub system: Option<String>,
+    pub timeout_secs: Option<u64>,
+    pub labels: Vec<String>,
+}
+
+/// Parameters for direct streaming execution against one explicitly named CLI
+/// harness (`claude-code`, `codex-cli`, `codex-app-server`, `cursor-cli`,
+/// `grok-build`, `kimi-code`, `codebuddy`, `opencode`, or `agy`).
+///
+/// Explicit harness dispatch bypasses automatic routing pools and failover
+/// chains without altering `auto` routing safety boundaries.
+#[derive(Debug, Clone)]
+pub struct HarnessStreamParams {
+    pub harness: HarnessKind,
+    pub task: String,
+    /// Optional model id override passed to the harness. `None` or empty lets
+    /// the harness choose its own default.
+    pub model: Option<String>,
+    pub workdir: Option<PathBuf>,
+    pub sandbox: Sandbox,
+    /// Optional native session id returned by an earlier turn on the same
+    /// harness.
+    pub resume: Option<String>,
+    pub system: Option<String>,
+    pub effort: Option<Effort>,
     pub timeout_secs: Option<u64>,
     pub labels: Vec<String>,
 }
@@ -796,10 +825,50 @@ impl VyaneService {
             .await
     }
 
+    /// Stream one local single-target dispatch, optionally forwarding a native
+    /// harness session id to resume on turn 2+.
+    pub async fn dispatch_stream_with_resume<F>(
+        &self,
+        params: DispatchParams,
+        resume: Option<String>,
+        cancel: CancellationToken,
+        on_event: F,
+    ) -> Result<Option<DispatchOutcome>>
+    where
+        F: FnMut(StreamDispatchEvent) + Send,
+    {
+        self.scope(OwnerContext::single_user_local())
+            .dispatch_stream_with_resume(params, resume, cancel, on_event)
+            .await
+    }
+
+    /// Stream one task directly against an explicitly chosen CLI harness
+    /// (`claude-code`, `codex-cli`, `codex-app-server`, `cursor-cli`,
+    /// `grok-build`, `kimi-code`, `codebuddy`, `opencode`, or `agy`).
+    ///
+    /// Automatic routing, failover, and broadcast pools are untouched.
+    /// Adapters that do not implement incremental streaming (`opencode`,
+    /// `codebuddy`, `agy`) fall back to one-shot [`Harness::run`] and emit
+    /// their final text as a single [`HarnessStreamEvent::Delta`].
+    pub async fn dispatch_harness_stream<F>(
+        &self,
+        params: HarnessStreamParams,
+        cancel: CancellationToken,
+        on_event: F,
+    ) -> Result<DispatchOutcome>
+    where
+        F: FnMut(HarnessStreamEvent) + Send,
+    {
+        self.scope(OwnerContext::single_user_local())
+            .dispatch_harness_stream(params, cancel, on_event)
+            .await
+    }
+
     async fn dispatch_stream_with<F>(
         &self,
         dispatcher: &vyane_kernel::Dispatcher,
         params: DispatchParams,
+        resume: Option<String>,
         cancel: CancellationToken,
         on_event: F,
     ) -> Result<Option<DispatchOutcome>>
@@ -811,6 +880,7 @@ impl VyaneService {
         }
         let selector = params.target.clone();
         let mut task = self.task_from_dispatch(params)?;
+        task.native_resume = resume;
         validate_user_routing_labels(&task.labels)?;
         let plan = self.plan_dispatch(&selector, &mut task)?;
         let [bound] = plan.chain.as_slice() else {
@@ -820,6 +890,302 @@ impl VyaneService {
             .dispatch_stream(&task, bound, cancel, on_event)
             .await
             .map_err(anyhow::Error::from)
+    }
+
+    async fn dispatch_harness_stream_with<F>(
+        &self,
+        owner: &str,
+        params: HarnessStreamParams,
+        adapter_override: Option<Arc<dyn Harness>>,
+        cancel: CancellationToken,
+        mut on_event: F,
+    ) -> Result<DispatchOutcome>
+    where
+        F: FnMut(HarnessStreamEvent) + Send,
+    {
+        if !params.harness.is_known_cli() {
+            return Err(VyaneError::new(
+                ErrorKind::Unsupported,
+                format!("unsupported explicit CLI harness `{}`", params.harness),
+            )
+            .into());
+        }
+
+        let mut task = build_task_spec(
+            params.task,
+            params.workdir,
+            params.sandbox,
+            params.system,
+            params.timeout_secs,
+            params.labels,
+        )?;
+        validate_user_routing_labels(&task.labels)?;
+        self.apply_rules(&mut task)?;
+
+        let ceiling = self
+            .loaded
+            .config
+            .harness_permission_ceilings
+            .iter()
+            .fold(Sandbox::Full, |current, entry| {
+                current.restrict_with(entry.max_sandbox)
+            });
+        if !task.sandbox.is_within(ceiling) {
+            return Err(VyaneError::new(
+                ErrorKind::Config,
+                "requested CLI-harness sandbox exceeds configured maximum",
+            )
+            .into());
+        }
+
+        let caps = params.harness.capabilities();
+        if !caps.supports_sandbox(task.sandbox) {
+            return Err(VyaneError::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "harness `{}` does not support `{}` sandbox",
+                    params.harness, task.sandbox
+                ),
+            )
+            .into());
+        }
+
+        if let Some(handle) = params.resume.as_deref() {
+            if handle.trim().is_empty() {
+                return Err(VyaneError::config("native resume handle is empty").into());
+            }
+            if !caps.native_resume {
+                return Err(VyaneError::new(
+                    ErrorKind::Unsupported,
+                    format!(
+                        "harness `{}` does not support native resume",
+                        params.harness
+                    ),
+                )
+                .into());
+            }
+            match assert_resume_handle(handle, params.harness.as_str()) {
+                Ok(trimmed) if trimmed == handle => {}
+                Ok(_) => {
+                    return Err(VyaneError::config(
+                        "native resume handle must not have surrounding whitespace",
+                    )
+                    .into());
+                }
+                Err(error) => return Err(VyaneError::config(error.to_string()).into()),
+            }
+        }
+
+        let (provider_name, protocol) = default_harness_target_meta(&params.harness);
+        let model_id = ModelId::new(params.model.as_deref().unwrap_or("").trim());
+        let target = Target {
+            provider: ProviderId::new(provider_name),
+            protocol,
+            harness: Some(params.harness.clone()),
+            model: model_id.clone(),
+        };
+        let started_at = Utc::now();
+        let attempt_start = std::time::Instant::now();
+        let run_id = uuid::Uuid::now_v7().to_string();
+
+        if cancel.is_cancelled() {
+            let err = VyaneError::cancelled();
+            return Ok(self
+                .record_explicit_harness_outcome(
+                    owner,
+                    &run_id,
+                    started_at,
+                    attempt_start,
+                    &task,
+                    target,
+                    Err(&err),
+                )
+                .await);
+        }
+
+        let harness = match adapter_override {
+            Some(adapter) => adapter,
+            None => crate::factory::make_explicit_harness(&params.harness)?,
+        };
+
+        let prompt = match task.system.as_deref() {
+            Some(system) => format!("{}\n\n## Additional instructions\n\n{system}", task.prompt),
+            None => task.prompt.clone(),
+        };
+        let job = HarnessJob {
+            prompt,
+            model: model_id,
+            protocol,
+            endpoint: None,
+            params: GenParams {
+                effort: params.effort,
+                ..GenParams::default()
+            },
+            workdir: task.workdir.clone(),
+            sandbox: task.sandbox,
+            resume: params.resume.clone(),
+            env: EnvPolicy::scrubbed(),
+            timeout: task.timeout,
+            harness_lifecycle_reporter: None,
+        };
+
+        let stream_result = {
+            let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+            let harness_run = harness.run_stream(
+                job.clone(),
+                cancel.clone(),
+                Box::new(move |event| {
+                    let _ = event_tx.send(event);
+                }),
+            );
+            tokio::pin!(harness_run);
+
+            let mut channel_open = true;
+            let outcome = loop {
+                tokio::select! {
+                    biased;
+                    event = event_rx.recv(), if channel_open => {
+                        match event {
+                            Some(event) => on_event(event),
+                            None => channel_open = false,
+                        }
+                    }
+                    result = &mut harness_run => break result,
+                }
+            };
+            while let Ok(event) = event_rx.try_recv() {
+                on_event(event);
+            }
+            outcome
+        };
+
+        let run_result = match stream_result {
+            Err(err) if err.kind == ErrorKind::Unsupported => {
+                let fallback = harness.run(job, cancel).await;
+                if let Ok(ref ok) = fallback
+                    && !ok.text.is_empty()
+                {
+                    on_event(HarnessStreamEvent::Delta(ok.text.clone()));
+                }
+                fallback
+            }
+            other => other,
+        };
+
+        Ok(self
+            .record_explicit_harness_outcome(
+                owner,
+                &run_id,
+                started_at,
+                attempt_start,
+                &task,
+                target,
+                run_result.as_ref(),
+            )
+            .await)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record_explicit_harness_outcome(
+        &self,
+        owner: &str,
+        run_id: &str,
+        started_at: DateTime<Utc>,
+        attempt_start: std::time::Instant,
+        task: &TaskSpec,
+        target: Target,
+        result: std::result::Result<&vyane_core::HarnessOutcome, &VyaneError>,
+    ) -> DispatchOutcome {
+        let finished_at = Utc::now();
+        let duration_ms = attempt_start.elapsed().as_millis() as u64;
+        let (status, usage, output, native_session_id, output_chars, error_msg, attempt_outcome) =
+            match result {
+                Ok(ok) => (
+                    RunStatus::Success,
+                    ok.usage,
+                    Some(ok.text.clone()),
+                    ok.native_session_id.clone(),
+                    Some(ok.text.chars().count() as u64),
+                    None,
+                    AttemptOutcome::Ok,
+                ),
+                Err(err) => {
+                    let status = match err.kind {
+                        ErrorKind::Timeout => RunStatus::Timeout,
+                        ErrorKind::Cancelled => RunStatus::Cancelled,
+                        _ => RunStatus::Error,
+                    };
+                    (
+                        status,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(err.to_string()),
+                        AttemptOutcome::Err {
+                            kind: err.kind,
+                            message: err.to_string(),
+                            failed_over: false,
+                        },
+                    )
+                }
+            };
+
+        let cost_usd = estimate_configured_cost(
+            self.loaded.config.model_rates.get(target.model.as_str()),
+            usage.as_ref(),
+        );
+        let record = RunRecord {
+            run_id: run_id.to_string(),
+            owner: owner.to_string(),
+            started_at,
+            finished_at,
+            task_digest: task_digest(&task.prompt),
+            task_preview: None,
+            workdir: task
+                .workdir
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            sandbox: task.sandbox,
+            target: target.clone(),
+            transport: AdapterTransport::CliWrap,
+            attempts: vec![Attempt {
+                target,
+                transport: AdapterTransport::CliWrap,
+                started_at,
+                duration_ms,
+                outcome: attempt_outcome,
+            }],
+            status,
+            usage,
+            cost_usd,
+            session_id: None,
+            output_chars,
+            error: error_msg,
+            labels: task.labels.clone(),
+        };
+
+        let ledger = match self.runtime.ledger.append(&record).await {
+            Ok(()) => PersistenceStep::Saved,
+            Err(error) => {
+                tracing::warn!(
+                    run_id = %record.run_id,
+                    error = error.kind.as_str(),
+                    "ledger append failed after explicit harness run completed"
+                );
+                PersistenceStep::Failed { kind: error.kind }
+            }
+        };
+
+        DispatchOutcome {
+            record,
+            output,
+            persistence: DispatchPersistence {
+                ledger,
+                session: PersistenceStep::NotRequested,
+            },
+            native_session_id,
+        }
     }
 
     async fn dispatch_with(
@@ -1480,6 +1846,20 @@ fn lock_checkout_on_worker(
         .map_err(anyhow::Error::from)
 }
 
+fn default_harness_target_meta(kind: &HarnessKind) -> (&'static str, Protocol) {
+    match kind.as_str() {
+        "claude-code" => ("anthropic", Protocol::AnthropicMessages),
+        "codex-cli" | "codex-app-server" => ("openai", Protocol::OpenaiResponses),
+        "cursor-cli" => ("cursor", Protocol::OpenaiResponses),
+        "grok-build" => ("xai", Protocol::OpenaiResponses),
+        "kimi-code" => ("moonshot", Protocol::OpenaiChat),
+        "codebuddy" => ("codebuddy", Protocol::OpenaiChat),
+        "opencode" => ("opencode", Protocol::OpenaiChat),
+        "agy" => ("antigravity", Protocol::Gemini),
+        _ => ("unknown", Protocol::OpenaiChat),
+    }
+}
+
 fn write_dispatch_audit(owner: &str, audit_path: &Path, selector: &str, outcome: &DispatchOutcome) {
     let record = &outcome.record;
     let duration_seconds = record
@@ -1680,7 +2060,40 @@ impl OwnerScopedService {
         F: FnMut(StreamDispatchEvent) + Send,
     {
         self.service
-            .dispatch_stream_with(&self.dispatcher, params, cancel, on_event)
+            .dispatch_stream_with(&self.dispatcher, params, None, cancel, on_event)
+            .await
+    }
+
+    /// Stream one single-target dispatch under the frozen owner, optionally
+    /// passing a native harness resume handle.
+    pub async fn dispatch_stream_with_resume<F>(
+        &self,
+        params: DispatchParams,
+        resume: Option<String>,
+        cancel: CancellationToken,
+        on_event: F,
+    ) -> Result<Option<DispatchOutcome>>
+    where
+        F: FnMut(StreamDispatchEvent) + Send,
+    {
+        self.service
+            .dispatch_stream_with(&self.dispatcher, params, resume, cancel, on_event)
+            .await
+    }
+
+    /// Stream one task directly against an explicitly chosen CLI harness under
+    /// the frozen owner.
+    pub async fn dispatch_harness_stream<F>(
+        &self,
+        params: HarnessStreamParams,
+        cancel: CancellationToken,
+        on_event: F,
+    ) -> Result<DispatchOutcome>
+    where
+        F: FnMut(HarnessStreamEvent) + Send,
+    {
+        self.service
+            .dispatch_harness_stream_with(&self.owner, params, None, cancel, on_event)
             .await
     }
 
@@ -2713,5 +3126,265 @@ mod tests {
             .as_str()
             .contains("secret")
         );
+    }
+
+    struct MockExplicitHarness {
+        kind: HarnessKind,
+        streaming: bool,
+        events: Vec<HarnessStreamEvent>,
+        reply: String,
+        native_id: Option<String>,
+        seen_jobs: std::sync::Arc<std::sync::Mutex<Vec<HarnessJob>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Harness for MockExplicitHarness {
+        fn kind(&self) -> HarnessKind {
+            self.kind.clone()
+        }
+
+        async fn available(&self) -> bool {
+            true
+        }
+
+        async fn run(
+            &self,
+            job: HarnessJob,
+            _cancel: CancellationToken,
+        ) -> vyane_core::Result<vyane_core::HarnessOutcome> {
+            self.seen_jobs.lock().unwrap().push(job);
+            Ok(vyane_core::HarnessOutcome {
+                text: self.reply.clone(),
+                native_session_id: self.native_id.clone(),
+                usage: None,
+                exit_code: 0,
+                duration: std::time::Duration::from_millis(5),
+            })
+        }
+
+        async fn run_stream(
+            &self,
+            job: HarnessJob,
+            _cancel: CancellationToken,
+            mut on_event: Box<dyn FnMut(HarnessStreamEvent) + Send + Sync>,
+        ) -> vyane_core::Result<vyane_core::HarnessOutcome> {
+            if !self.streaming {
+                return Err(VyaneError::unsupported("mock non-streaming harness"));
+            }
+            self.seen_jobs.lock().unwrap().push(job);
+            for event in &self.events {
+                on_event(event.clone());
+            }
+            Ok(vyane_core::HarnessOutcome {
+                text: self.reply.clone(),
+                native_session_id: self.native_id.clone(),
+                usage: None,
+                exit_code: 0,
+                duration: std::time::Duration::from_millis(5),
+            })
+        }
+    }
+
+    fn explicit_params(
+        harness: &str,
+        sandbox: Sandbox,
+        resume: Option<&str>,
+    ) -> HarnessStreamParams {
+        HarnessStreamParams {
+            harness: HarnessKind::from(harness),
+            task: "say hi".into(),
+            model: Some("test-model".into()),
+            workdir: None,
+            sandbox,
+            resume: resume.map(str::to_string),
+            system: None,
+            effort: Some(Effort::High),
+            timeout_secs: None,
+            labels: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_harness_stream_forwards_resume_sandbox_effort_and_records_ledger() {
+        let directory = crate::test_support::private_tempdir();
+        let svc = service(&directory);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let adapter: Arc<dyn Harness> = Arc::new(MockExplicitHarness {
+            kind: HarnessKind::Other("grok-build".into()),
+            streaming: true,
+            events: vec![
+                HarnessStreamEvent::ReasoningDelta("thinking".into()),
+                HarnessStreamEvent::ToolUse {
+                    name: "read_file".into(),
+                    summary: r#"{"target_file":"src/lib.rs"}"#.into(),
+                },
+                HarnessStreamEvent::Delta("hello".into()),
+            ],
+            reply: "hello".into(),
+            native_id: Some("grok-session-2".into()),
+            seen_jobs: std::sync::Arc::clone(&seen),
+        });
+
+        let mut received = Vec::new();
+        let outcome = svc
+            .dispatch_harness_stream_with(
+                "local",
+                explicit_params("grok-build", Sandbox::Write, Some("grok-session-1")),
+                Some(adapter),
+                CancellationToken::new(),
+                |event| received.push(event),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.record.status, RunStatus::Success);
+        assert_eq!(outcome.output.as_deref(), Some("hello"));
+        assert_eq!(outcome.native_session_id.as_deref(), Some("grok-session-2"));
+        assert_eq!(outcome.record.sandbox, Sandbox::Write);
+        assert_eq!(
+            outcome
+                .record
+                .target
+                .harness
+                .as_ref()
+                .map(HarnessKind::as_str),
+            Some("grok-build")
+        );
+        assert_eq!(received.len(), 3);
+
+        {
+            let jobs = seen.lock().unwrap();
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].resume.as_deref(), Some("grok-session-1"));
+            assert_eq!(jobs[0].sandbox, Sandbox::Write);
+            assert_eq!(jobs[0].model.as_str(), "test-model");
+            assert_eq!(jobs[0].params.effort, Some(Effort::High));
+        }
+
+        let history = svc.history(HistoryFilter::default()).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, RunStatus::Success);
+    }
+
+    #[tokio::test]
+    async fn explicit_harness_stream_falls_back_to_oneshot_run_for_non_streaming_adapters() {
+        let directory = crate::test_support::private_tempdir();
+        let svc = service(&directory);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let adapter: Arc<dyn Harness> = Arc::new(MockExplicitHarness {
+            kind: HarnessKind::OpenCode,
+            streaming: false,
+            events: Vec::new(),
+            reply: "oneshot answer".into(),
+            native_id: Some("oc-sess-1".into()),
+            seen_jobs: std::sync::Arc::clone(&seen),
+        });
+
+        let mut received = Vec::new();
+        let outcome = svc
+            .dispatch_harness_stream_with(
+                "local",
+                explicit_params("opencode", Sandbox::ReadOnly, None),
+                Some(adapter),
+                CancellationToken::new(),
+                |event| received.push(event),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.record.status, RunStatus::Success);
+        assert_eq!(outcome.output.as_deref(), Some("oneshot answer"));
+        assert_eq!(outcome.native_session_id.as_deref(), Some("oc-sess-1"));
+        assert_eq!(received.len(), 1);
+        assert!(matches!(
+            &received[0],
+            HarnessStreamEvent::Delta(text) if text == "oneshot answer"
+        ));
+    }
+
+    #[tokio::test]
+    async fn explicit_harness_stream_validates_harness_sandbox_and_resume_before_spawn() {
+        let directory = crate::test_support::private_tempdir();
+        let svc = service(&directory);
+
+        // Unknown harness fails closed.
+        let err = svc
+            .dispatch_harness_stream(
+                explicit_params("unknown-harness", Sandbox::ReadOnly, None),
+                CancellationToken::new(),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unsupported explicit CLI harness"));
+
+        // Unsupported sandbox for grok-build (ReadOnly) fails closed.
+        let err = svc
+            .dispatch_harness_stream(
+                explicit_params("grok-build", Sandbox::ReadOnly, None),
+                CancellationToken::new(),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("does not support `read-only`"));
+
+        // Unsupported sandbox for cursor-cli (Write) fails closed.
+        let err = svc
+            .dispatch_harness_stream(
+                explicit_params("cursor-cli", Sandbox::Write, None),
+                CancellationToken::new(),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("does not support `write`"));
+
+        // Invalid resume handles fail closed before spawn.
+        let err = svc
+            .dispatch_harness_stream(
+                explicit_params("claude-code", Sandbox::ReadOnly, Some("-rf")),
+                CancellationToken::new(),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("resume handle"));
+
+        // Cursor requires a hyphenated UUID for resume.
+        let err = svc
+            .dispatch_harness_stream(
+                explicit_params("cursor-cli", Sandbox::ReadOnly, Some("not-a-uuid")),
+                CancellationToken::new(),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("hyphenated UUID"));
+
+        // Pre-cancelled token records Cancelled without invoking the adapter.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let adapter: Arc<dyn Harness> = Arc::new(MockExplicitHarness {
+            kind: HarnessKind::ClaudeCode,
+            streaming: true,
+            events: Vec::new(),
+            reply: "unused".into(),
+            native_id: None,
+            seen_jobs: std::sync::Arc::clone(&seen),
+        });
+        let outcome = svc
+            .dispatch_harness_stream_with(
+                "local",
+                explicit_params("claude-code", Sandbox::ReadOnly, None),
+                Some(adapter),
+                cancel,
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.record.status, RunStatus::Cancelled);
+        assert!(seen.lock().unwrap().is_empty());
     }
 }

@@ -49,10 +49,12 @@
 //!   text, or with no answer text, is [`ErrorKind::HarnessFailed`]. A
 //!   non-zero exit is `HarnessFailed` as well.
 //!
-//! Streaming, a pinned workdir, and live spawn authority fail closed before a
-//! process starts. This type is not selected by the service assembler.
-//! Profiles, auto, failover, and broadcast keep the Claude Code and Codex CLI
-//! support matrix.
+//! Streaming emits live [`vyane_core::HarnessStreamEvent`] updates from Kimi's
+//! `--output-format stream-json` NDJSON lines (assistant text deltas,
+//! reasoning deltas, tool calls, and correlated tool results). A pinned
+//! workdir and live spawn authority fail closed before a process starts. This
+//! type is not selected by the service assembler. Profiles, auto, failover,
+//! and broadcast keep the Claude Code and Codex CLI support matrix.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -63,11 +65,12 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 use vyane_core::error::{ErrorKind, Result, VyaneError};
 use vyane_core::target::{HarnessKind, Sandbox};
-use vyane_core::traits::{Harness, HarnessJob, HarnessOutcome};
+use vyane_core::traits::{Harness, HarnessJob, HarnessOutcome, HarnessStreamEvent};
 
+use crate::agent_stream::{ToolNameIndex, bounded_outcome_summary};
 use crate::spawn::{
     RunControl, RunResult, Termination, env_key_list, materialize_env, parent_env_snapshot,
-    run_capture_with_pinned,
+    run_capture_with_pinned, run_stream_capture_with_pinned,
 };
 
 /// Metered key. Removed from the child and never injected.
@@ -183,6 +186,15 @@ fn build_launch(job: &HarnessJob, program: &str) -> Result<Launch> {
             .filter(|dir| !dir.as_os_str().is_empty())
             .cloned(),
     })
+}
+
+fn build_stream_launch(job: &HarnessJob, program: &str) -> Result<Launch> {
+    let mut stream_job = job.clone();
+    stream_job
+        .params
+        .extra
+        .insert("output_format".into(), Value::String("stream-json".into()));
+    build_launch(&stream_job, program)
 }
 
 pub(crate) fn build_argv(job: &HarnessJob) -> Result<Vec<String>> {
@@ -541,6 +553,100 @@ fn display_json(value: &Value) -> String {
     }
 }
 
+fn parse_stream_line_with(line: &str, names: &mut ToolNameIndex) -> Vec<HarnessStreamEvent> {
+    let Ok(value) = serde_json::from_str::<Value>(line) else {
+        return Vec::new();
+    };
+    let Some(data) = value.as_object() else {
+        return Vec::new();
+    };
+    match data.get("role").and_then(Value::as_str) {
+        Some("assistant") => {
+            let mut events = Vec::new();
+            for reasoning_key in ["reasoning_content", "thinking", "reasoning"] {
+                if let Some(text) = data.get(reasoning_key).and_then(Value::as_str)
+                    && !text.trim().is_empty()
+                {
+                    events.push(HarnessStreamEvent::ReasoningDelta(text.to_string()));
+                    break;
+                }
+            }
+            if let Some(tool_calls) = data.get("tool_calls").and_then(Value::as_array) {
+                for call in tool_calls {
+                    let function = call.get("function").unwrap_or(call);
+                    let name = function
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|name| !name.trim().is_empty())
+                        .unwrap_or("unknown")
+                        .to_string();
+                    if let Some(id) = call.get("id").and_then(Value::as_str) {
+                        names.remember(id, &name);
+                    }
+                    let summary = match function.get("arguments") {
+                        Some(Value::String(text)) => text.clone(),
+                        Some(other) if !other.is_null() => other.to_string(),
+                        _ => String::new(),
+                    };
+                    events.push(HarnessStreamEvent::ToolUse { name, summary });
+                }
+            }
+            if let Some(content) = data.get("content").and_then(Value::as_str)
+                && !content.is_empty()
+            {
+                events.push(HarnessStreamEvent::Delta(content.to_string()));
+            }
+            events
+        }
+        Some("tool") => {
+            let call_id = data
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty());
+            let name = call_id
+                .and_then(|id| names.get(id))
+                .or_else(|| {
+                    data.get("name")
+                        .and_then(Value::as_str)
+                        .filter(|name| !name.trim().is_empty())
+                })
+                .or(call_id)
+                .unwrap_or("tool")
+                .to_string();
+            let err_value = data.get("error").filter(|value| json_truthy(value));
+            let is_error = err_value.is_some()
+                || data
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            let raw_summary = if let Some(err) = err_value {
+                display_json(err)
+            } else {
+                data.get("content")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_default()
+            };
+            let summary = bounded_outcome_summary(&raw_summary);
+            let summary = if summary.is_empty() {
+                if is_error {
+                    "error".to_string()
+                } else {
+                    "ok".to_string()
+                }
+            } else {
+                summary
+            };
+            vec![HarnessStreamEvent::ToolResult {
+                name,
+                summary,
+                is_error,
+            }]
+        }
+        _ => Vec::new(),
+    }
+}
+
 #[async_trait]
 impl Harness for KimiCodeHarness {
     fn kind(&self) -> HarnessKind {
@@ -569,6 +675,43 @@ impl Harness for KimiCodeHarness {
             None,
             &env,
             RunControl::new(cancel, job.timeout, job.harness_lifecycle_reporter.clone()),
+        )
+        .await?;
+
+        self.classify_result(result)
+    }
+
+    async fn run_stream(
+        &self,
+        job: HarnessJob,
+        cancel: CancellationToken,
+        on_event: Box<dyn FnMut(HarnessStreamEvent) + Send + Sync>,
+    ) -> Result<HarnessOutcome> {
+        let launch = build_stream_launch(&job, &self.bin)?;
+        let env = self.build_env(&job);
+
+        tracing::debug!(
+            harness = KIND,
+            mode = "stream",
+            argc = launch.args.len(),
+            env_keys = %env_key_list(&env),
+            "spawning kimi-code harness (streaming)"
+        );
+
+        let mut on_event = on_event;
+        let mut names = ToolNameIndex::new();
+        let result = run_stream_capture_with_pinned(
+            &self.bin,
+            &launch.args,
+            launch.cwd.as_deref(),
+            None,
+            &env,
+            RunControl::new(cancel, job.timeout, job.harness_lifecycle_reporter.clone()),
+            Box::new(move |line: &str| {
+                for event in parse_stream_line_with(line, &mut names) {
+                    on_event(event);
+                }
+            }),
         )
         .await?;
 
@@ -1129,5 +1272,70 @@ mod tests {
                 .available()
                 .await
         );
+    }
+
+    #[test]
+    fn stream_parser_maps_reasoning_tool_calls_correlated_results_and_deltas() {
+        let mut names = ToolNameIndex::new();
+        let events: Vec<HarnessStreamEvent> = SAMPLE_TOOL
+            .lines()
+            .flat_map(|line| parse_stream_line_with(line, &mut names))
+            .collect();
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert!(matches!(
+            &events[0],
+            HarnessStreamEvent::ToolUse { name, summary }
+                if name == "Read" && summary == r#"{"path":"sample.txt"}"#
+        ));
+        assert!(matches!(
+            &events[1],
+            HarnessStreamEvent::ToolResult { name, summary, is_error: false }
+                if name == "Read" && summary == "1\thello world"
+        ));
+        assert!(matches!(
+            &events[2],
+            HarnessStreamEvent::Delta(text) if text == "hello world"
+        ));
+
+        let mut names = ToolNameIndex::new();
+        let reasoning_and_error = "\
+{\"role\":\"assistant\",\"reasoning_content\":\"checking files\",\"content\":\"done\"}\n\
+{\"role\":\"tool\",\"tool_call_id\":\"missing-id\",\"error\":\"permission denied\"}\n\
+not json noise\n";
+        let events: Vec<HarnessStreamEvent> = reasoning_and_error
+            .lines()
+            .flat_map(|line| parse_stream_line_with(line, &mut names))
+            .collect();
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert!(matches!(
+            &events[0],
+            HarnessStreamEvent::ReasoningDelta(text) if text == "checking files"
+        ));
+        assert!(matches!(
+            &events[1],
+            HarnessStreamEvent::Delta(text) if text == "done"
+        ));
+        assert!(matches!(
+            &events[2],
+            HarnessStreamEvent::ToolResult { name, summary, is_error: true }
+                if name == "missing-id" && summary == "permission denied"
+        ));
+    }
+
+    #[test]
+    fn build_stream_launch_forces_stream_json_format() {
+        let mut sample = job("hi");
+        sample
+            .params
+            .extra
+            .insert("output_format".into(), json!("text"));
+        let launch = build_stream_launch(&sample, "kimi").unwrap();
+        assert!(
+            launch
+                .args
+                .windows(2)
+                .any(|window| window == ["--output-format", "stream-json"])
+        );
+        assert!(!launch.args.iter().any(|arg| arg == "text"));
     }
 }

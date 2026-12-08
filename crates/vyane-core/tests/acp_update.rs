@@ -6,7 +6,9 @@
 //! tool output, and plan caps.
 
 use vyane_core::{
-    HarnessStreamEvent, PlanEntry, PlanEntryPriority, PlanEntryStatus, project_session_update,
+    HarnessStreamEvent, PlanEntry, PlanEntryPriority, PlanEntryStatus, ToolCallKind,
+    ToolCallLocation, classify_tool_kind, extract_tool_locations, project_session_update,
+    structured_raw_input,
 };
 
 const SESSION_ID: &str = "sess-1";
@@ -73,16 +75,23 @@ fn tool_use_projects_to_tool_call() {
     assert_eq!(update["toolCallId"].as_str(), Some(TOOL_CALL_ID));
     assert_eq!(update["title"].as_str(), Some("Read"));
     assert_eq!(update["name"].as_str(), Some("Read"));
-    assert_eq!(update["kind"].as_str(), Some("other"));
+    assert_eq!(update["kind"].as_str(), Some("read"));
     assert_eq!(update["status"].as_str(), Some("in_progress"));
+    assert!(update["rawInput"].is_object());
+    assert_eq!(update["rawInput"]["path"].as_str(), Some("src/lib.rs"));
     assert_eq!(
-        update["rawInput"].as_str(),
+        update["rawInput"]["summary"].as_str(),
         Some(r#"{"path":"src/lib.rs"}"#)
+    );
+    assert_eq!(
+        update["locations"],
+        serde_json::json!([{ "path": "src/lib.rs" }])
     );
     assert_eq!(
         sorted_keys(update),
         vec![
             "kind",
+            "locations",
             "name",
             "rawInput",
             "sessionUpdate",
@@ -161,9 +170,9 @@ fn tool_summary_is_capped_at_1024_bytes() {
     };
     let note = project_session_update(SESSION_ID, &event, TOOL_CALL_ID).expect("notification");
     let raw = note
-        .pointer("/params/update/rawInput")
+        .pointer("/params/update/rawInput/summary")
         .and_then(|value| value.as_str())
-        .expect("rawInput");
+        .expect("rawInput.summary");
     assert_eq!(raw, "a".repeat(1024));
     assert_eq!(raw.len(), 1024);
     assert!(!raw.ends_with('Z'));
@@ -182,9 +191,9 @@ fn tool_summary_truncation_keeps_utf8_boundaries() {
     };
     let note = project_session_update(SESSION_ID, &event, TOOL_CALL_ID).expect("notification");
     let raw = note
-        .pointer("/params/update/rawInput")
+        .pointer("/params/update/rawInput/summary")
         .and_then(|value| value.as_str())
-        .expect("rawInput");
+        .expect("rawInput.summary");
     assert_eq!(raw, "a".repeat(1022));
     assert_eq!(raw.len(), 1022);
     assert!(raw.len() <= 1024);
@@ -200,9 +209,9 @@ fn tool_summary_truncation_keeps_utf8_boundaries() {
     };
     let note = project_session_update(SESSION_ID, &event, TOOL_CALL_ID).expect("notification");
     let raw = note
-        .pointer("/params/update/rawInput")
+        .pointer("/params/update/rawInput/summary")
         .and_then(|value| value.as_str())
-        .expect("rawInput");
+        .expect("rawInput.summary");
     assert_eq!(raw.len(), 1024);
     assert!(raw.ends_with('你'));
 
@@ -216,9 +225,9 @@ fn tool_summary_truncation_keeps_utf8_boundaries() {
     };
     let note = project_session_update(SESSION_ID, &event, TOOL_CALL_ID).expect("notification");
     let raw = note
-        .pointer("/params/update/rawInput")
+        .pointer("/params/update/rawInput/summary")
         .and_then(|value| value.as_str())
-        .expect("rawInput");
+        .expect("rawInput.summary");
     assert_eq!(raw, "c".repeat(1023));
     assert!(!raw.contains('😀'));
 }
@@ -249,16 +258,140 @@ fn delta_wire_bytes_are_unchanged() {
 }
 
 #[test]
-fn tool_use_wire_bytes_are_unchanged() {
+fn tool_use_wire_shape_emits_structured_raw_input_semantic_kind_and_locations() {
     let event = HarnessStreamEvent::ToolUse {
         name: "Read".to_string(),
         summary: r#"{"path":"src/lib.rs"}"#.to_string(),
     };
+    assert_eq!(event.tool_kind(), Some(ToolCallKind::Read));
     let note = project_session_update(SESSION_ID, &event, TOOL_CALL_ID).expect("notification");
     assert_eq!(
         serde_json::to_string(&note).expect("serialize"),
-        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"kind":"other","name":"Read","rawInput":"{\"path\":\"src/lib.rs\"}","sessionUpdate":"tool_call","status":"in_progress","title":"Read","toolCallId":"call-7"}}}"#
+        r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"kind":"read","locations":[{"path":"src/lib.rs"}],"name":"Read","rawInput":{"path":"src/lib.rs","summary":"{\"path\":\"src/lib.rs\"}"},"sessionUpdate":"tool_call","status":"in_progress","title":"Read","toolCallId":"call-7"}}}"#
     );
+
+    let bash = HarnessStreamEvent::ToolUse {
+        name: "Bash".to_string(),
+        summary: "cargo test --workspace".to_string(),
+    };
+    let note = project_session_update(SESSION_ID, &bash, TOOL_CALL_ID).expect("notification");
+    let update = note.pointer("/params/update").expect("update");
+    assert_eq!(update["kind"].as_str(), Some("execute"));
+    assert_eq!(
+        update["rawInput"],
+        serde_json::json!({ "summary": "cargo test --workspace" })
+    );
+    assert!(update.get("locations").is_none());
+}
+
+#[test]
+fn classify_tool_kind_covers_all_semantic_categories_and_avoids_false_matches() {
+    for read in [
+        "Read",
+        "read_file",
+        "readFile",
+        "ViewFile",
+        "ls",
+        "list_dir",
+        "list_files",
+        "get_file",
+    ] {
+        assert_eq!(classify_tool_kind(read), ToolCallKind::Read, "{read}");
+    }
+    for edit in [
+        "Edit",
+        "Write",
+        "MultiEdit",
+        "NotebookEdit",
+        "write_file",
+        "edit_file",
+        "file_change",
+        "apply_patch",
+        "search_replace",
+        "StrReplaceFile",
+        "delete_file",
+    ] {
+        assert_eq!(classify_tool_kind(edit), ToolCallKind::Edit, "{edit}");
+    }
+    for execute in [
+        "Bash",
+        "Shell",
+        "exec_command",
+        "command_execution",
+        "command",
+        "run_terminal_cmd",
+        "powershell",
+    ] {
+        assert_eq!(
+            classify_tool_kind(execute),
+            ToolCallKind::Execute,
+            "{execute}"
+        );
+    }
+    for search in [
+        "Grep",
+        "Glob",
+        "web_search",
+        "codebase_search",
+        "find_by_name",
+        "tool_search",
+        "rg",
+    ] {
+        assert_eq!(classify_tool_kind(search), ToolCallKind::Search, "{search}");
+    }
+    for other in ["stub.echo", "thread_info", "todo", "custom_mcp", ""] {
+        assert_eq!(classify_tool_kind(other), ToolCallKind::Other, "{other}");
+    }
+}
+
+#[test]
+fn structured_raw_input_and_locations_handle_objects_arrays_and_plain_text() {
+    let parsed_obj = structured_raw_input(r#"{"file_path":"src/main.rs","line":42}"#);
+    assert_eq!(parsed_obj["file_path"], "src/main.rs");
+    assert_eq!(parsed_obj["line"], 42);
+    assert_eq!(
+        parsed_obj["summary"],
+        r#"{"file_path":"src/main.rs","line":42}"#
+    );
+
+    let with_summary = structured_raw_input(r#"{"summary":"custom","path":"a.rs"}"#);
+    assert_eq!(with_summary["summary"], "custom");
+    assert_eq!(with_summary["path"], "a.rs");
+
+    let parsed_arr = structured_raw_input(r#"[{"path":"a.rs"},{"path":"b.rs"}]"#);
+    assert!(parsed_arr["args"].is_array());
+    assert_eq!(
+        parsed_arr["summary"],
+        r#"[{"path":"a.rs"},{"path":"b.rs"}]"#
+    );
+
+    let plain = structured_raw_input("ls -la");
+    assert_eq!(plain, serde_json::json!({ "summary": "ls -la" }));
+
+    assert_eq!(
+        extract_tool_locations(r#"{"file_path":"src/main.rs","line":42}"#),
+        vec![ToolCallLocation {
+            path: "src/main.rs".into(),
+            line: Some(42),
+        }]
+    );
+    assert_eq!(
+        extract_tool_locations(
+            r#"[{"path":"a.rs"},{"path":"a.rs"},{"path":"b.rs","start_line":7}]"#
+        ),
+        vec![
+            ToolCallLocation {
+                path: "a.rs".into(),
+                line: None,
+            },
+            ToolCallLocation {
+                path: "b.rs".into(),
+                line: Some(7),
+            },
+        ]
+    );
+    assert!(extract_tool_locations("plain text").is_empty());
+    assert!(extract_tool_locations(r#"{"path":"bad\npath"}"#).is_empty());
 }
 
 // --- Reasoning.

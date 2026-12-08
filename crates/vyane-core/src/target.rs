@@ -95,6 +95,70 @@ pub const EXPLICIT_ONLY_HARNESSES: &[&str] = &[
     "agy",
 ];
 
+/// Every concrete CLI harness adapter supported for explicit harness dispatch
+/// (built-in pool, resident app-server, and explicit-only adapters).
+pub const ALL_CLI_HARNESSES: &[&str] = &[
+    "claude-code",
+    "codex-cli",
+    "codex-app-server",
+    "cursor-cli",
+    "grok-build",
+    "kimi-code",
+    "codebuddy",
+    "opencode",
+    "agy",
+];
+
+const ALL_SANDBOXES: &[Sandbox] = &[Sandbox::ReadOnly, Sandbox::Write, Sandbox::Full];
+const CURSOR_SANDBOXES: &[Sandbox] = &[Sandbox::ReadOnly, Sandbox::Full];
+const GROK_SANDBOXES: &[Sandbox] = &[Sandbox::Write, Sandbox::Full];
+const READ_ONLY_SANDBOXES: &[Sandbox] = &[Sandbox::ReadOnly];
+
+/// Declarative runtime capabilities advertised by one CLI harness adapter.
+///
+/// Every flag reflects what the Rust adapter actually implements today, never
+/// planned or upstream-only features. Front ends (such as `vyane acp`) derive
+/// protocol capability advertisements and config options directly from this
+/// matrix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HarnessCapabilities {
+    /// Whether the adapter implements incremental [`crate::Harness::run_stream`].
+    pub streaming: bool,
+    /// Whether the adapter forwards `HarnessJob::resume` and returns a native
+    /// session id on completion.
+    pub native_resume: bool,
+    /// Sandbox tiers the adapter accepts without failing closed before spawn.
+    pub supported_sandboxes: &'static [Sandbox],
+    /// Whether the adapter forwards HTTP MCP servers into the underlying CLI.
+    pub mcp_http: bool,
+    /// Whether the adapter accepts structured image input blocks directly.
+    pub image_input: bool,
+    /// Whether the adapter maps structured `GenParams::effort` onto a CLI flag
+    /// or config override.
+    pub reasoning_effort: bool,
+}
+
+impl HarnessCapabilities {
+    /// Capability set for an unknown or unsupported harness.
+    #[must_use]
+    pub const fn unsupported() -> Self {
+        Self {
+            streaming: false,
+            native_resume: false,
+            supported_sandboxes: &[],
+            mcp_http: false,
+            image_input: false,
+            reasoning_effort: false,
+        }
+    }
+
+    /// Whether this harness accepts `sandbox` without refusing it before spawn.
+    #[must_use]
+    pub fn supports_sandbox(self, sandbox: Sandbox) -> bool {
+        self.supported_sandboxes.contains(&sandbox)
+    }
+}
+
 /// The execution shell a run works inside.
 ///
 /// A harness decides workspace capabilities: files, shell, tools, MCP,
@@ -138,15 +202,67 @@ impl HarnessKind {
         }
     }
 
+    /// Declarative capabilities for this harness adapter.
+    #[must_use]
+    pub fn capabilities(&self) -> HarnessCapabilities {
+        match self.as_str() {
+            "claude-code" | "codex-cli" | "codex-app-server" => HarnessCapabilities {
+                streaming: true,
+                native_resume: true,
+                supported_sandboxes: ALL_SANDBOXES,
+                mcp_http: false,
+                image_input: false,
+                reasoning_effort: true,
+            },
+            "cursor-cli" => HarnessCapabilities {
+                streaming: true,
+                native_resume: true,
+                supported_sandboxes: CURSOR_SANDBOXES,
+                mcp_http: false,
+                image_input: false,
+                reasoning_effort: false,
+            },
+            "grok-build" => HarnessCapabilities {
+                streaming: true,
+                native_resume: true,
+                supported_sandboxes: GROK_SANDBOXES,
+                mcp_http: false,
+                image_input: false,
+                reasoning_effort: true,
+            },
+            "kimi-code" => HarnessCapabilities {
+                streaming: true,
+                native_resume: true,
+                supported_sandboxes: ALL_SANDBOXES,
+                mcp_http: false,
+                image_input: false,
+                reasoning_effort: false,
+            },
+            "opencode" | "codebuddy" => HarnessCapabilities {
+                streaming: false,
+                native_resume: true,
+                supported_sandboxes: ALL_SANDBOXES,
+                mcp_http: false,
+                image_input: false,
+                reasoning_effort: false,
+            },
+            "agy" => HarnessCapabilities {
+                streaming: false,
+                native_resume: true,
+                supported_sandboxes: READ_ONLY_SANDBOXES,
+                mcp_http: false,
+                image_input: false,
+                reasoning_effort: true,
+            },
+            _ => HarnessCapabilities::unsupported(),
+        }
+    }
+
     /// Whether the adapter for this harness passes a native session handle
-    /// to its CLI (`claude-code`, `codex-cli`, `cursor-cli`, `grok-build`).
+    /// to its CLI.
     #[must_use]
     pub fn supports_native_resume(&self) -> bool {
-        match self {
-            Self::ClaudeCode | Self::CodexCli => true,
-            Self::Other(name) => matches!(name.as_str(), "cursor-cli" | "grok-build"),
-            Self::OpenCode => false,
-        }
+        self.capabilities().native_resume
     }
 
     /// Whether this harness is a supported CLI harness (built-in pool or
@@ -154,6 +270,13 @@ impl HarnessKind {
     #[must_use]
     pub fn is_supported_cli(&self) -> bool {
         self.is_builtin_pool() || self.is_explicit_only()
+    }
+
+    /// Whether this harness is one of the concrete CLI adapters supported for
+    /// explicit harness dispatch (including `codex-app-server`).
+    #[must_use]
+    pub fn is_known_cli(&self) -> bool {
+        ALL_CLI_HARNESSES.contains(&self.as_str())
     }
 }
 
@@ -514,6 +637,125 @@ mod tests {
             assert!(!kind.is_builtin_pool(), "{rejected}");
             assert!(!kind.is_explicit_only(), "{rejected}");
             assert!(!kind.is_supported_cli(), "{rejected}");
+            assert!(!kind.is_known_cli(), "{rejected}");
+            assert_eq!(kind.capabilities(), HarnessCapabilities::unsupported());
+            assert!(!kind.supports_native_resume(), "{rejected}");
         }
+    }
+
+    #[test]
+    fn harness_capabilities_matrix_matches_adapter_contracts() {
+        assert_eq!(
+            ALL_CLI_HARNESSES,
+            &[
+                "claude-code",
+                "codex-cli",
+                "codex-app-server",
+                "cursor-cli",
+                "grok-build",
+                "kimi-code",
+                "codebuddy",
+                "opencode",
+                "agy",
+            ]
+        );
+
+        for name in ALL_CLI_HARNESSES {
+            let kind = HarnessKind::from(*name);
+            assert!(kind.is_known_cli(), "{name}");
+            let caps = kind.capabilities();
+            assert!(caps.native_resume, "{name} should support native resume");
+            assert!(
+                kind.supports_native_resume(),
+                "{name} supports_native_resume"
+            );
+            assert!(!caps.mcp_http, "{name} mcp_http stays honestly false");
+            assert!(!caps.image_input, "{name} image_input stays honestly false");
+            assert!(
+                !caps.supported_sandboxes.is_empty(),
+                "{name} must declare at least one sandbox"
+            );
+        }
+
+        // Streaming adapters vs one-shot adapters.
+        for streaming in [
+            "claude-code",
+            "codex-cli",
+            "codex-app-server",
+            "cursor-cli",
+            "grok-build",
+            "kimi-code",
+        ] {
+            assert!(
+                HarnessKind::from(streaming).capabilities().streaming,
+                "{streaming} supports streaming"
+            );
+        }
+        for oneshot in ["opencode", "codebuddy", "agy"] {
+            assert!(
+                !HarnessKind::from(oneshot).capabilities().streaming,
+                "{oneshot} does not implement streaming yet"
+            );
+        }
+
+        // Sandbox restrictions per adapter.
+        let cursor = HarnessKind::from("cursor-cli").capabilities();
+        assert!(cursor.supports_sandbox(Sandbox::ReadOnly));
+        assert!(!cursor.supports_sandbox(Sandbox::Write));
+        assert!(cursor.supports_sandbox(Sandbox::Full));
+
+        let grok = HarnessKind::from("grok-build").capabilities();
+        assert!(!grok.supports_sandbox(Sandbox::ReadOnly));
+        assert!(grok.supports_sandbox(Sandbox::Write));
+        assert!(grok.supports_sandbox(Sandbox::Full));
+
+        let agy = HarnessKind::from("agy").capabilities();
+        assert!(agy.supports_sandbox(Sandbox::ReadOnly));
+        assert!(!agy.supports_sandbox(Sandbox::Write));
+        assert!(!agy.supports_sandbox(Sandbox::Full));
+
+        for full_matrix in [
+            "claude-code",
+            "codex-cli",
+            "codex-app-server",
+            "kimi-code",
+            "codebuddy",
+            "opencode",
+        ] {
+            let caps = HarnessKind::from(full_matrix).capabilities();
+            assert!(caps.supports_sandbox(Sandbox::ReadOnly), "{full_matrix}");
+            assert!(caps.supports_sandbox(Sandbox::Write), "{full_matrix}");
+            assert!(caps.supports_sandbox(Sandbox::Full), "{full_matrix}");
+        }
+
+        // Reasoning effort support.
+        for with_effort in [
+            "claude-code",
+            "codex-cli",
+            "codex-app-server",
+            "grok-build",
+            "agy",
+        ] {
+            assert!(
+                HarnessKind::from(with_effort)
+                    .capabilities()
+                    .reasoning_effort,
+                "{with_effort}"
+            );
+        }
+        for without_effort in ["cursor-cli", "kimi-code", "codebuddy", "opencode"] {
+            assert!(
+                !HarnessKind::from(without_effort)
+                    .capabilities()
+                    .reasoning_effort,
+                "{without_effort}"
+            );
+        }
+
+        // Both OpenCode spellings yield identical capabilities.
+        assert_eq!(
+            HarnessKind::OpenCode.capabilities(),
+            HarnessKind::Other("opencode".into()).capabilities()
+        );
     }
 }

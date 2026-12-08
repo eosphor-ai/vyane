@@ -45,14 +45,36 @@
 //!   when the id is not already in this process. The store is not opened
 //!   otherwise.
 //!
-//! `--stub` selects the canned stub and is the default. The canned path does
+//! `--stub` selects the canned stub explicitly and is the default when neither
+//! `--harness` nor a real-backend environment gate is set. The canned path does
 //! not load configuration files, read credentials, dispatch a target, call a
-//! model, or create a state database. The real backend does that work only
-//! after a prompt or a persisted load.
+//! model, or create a state database.
+//!
+//! Production CLI flags:
+//!
+//! * `--harness <id|auto>` activates the real execution backend against one
+//!   explicit CLI harness (`claude-code`, `codex-cli`, `codex-app-server`,
+//!   `cursor-cli`, `grok-build`, `kimi-code`, `codebuddy`, `opencode`, `agy`)
+//!   or automatic routing (`auto`), derives `initialize` capabilities and
+//!   `session/new` `configOptions` from [`vyane_core::HarnessCapabilities`],
+//!   enables `session/set_config_option`, and tracks per-session
+//!   `native_session_id` across turns for native resume on turn 2+.
+//! * `--model <id>` sets the default model override for new sessions.
+//! * `--sandbox <read-only|write|full>` sets the workspace sandbox tier ceiling
+//!   (session `mode` changes can narrow within the chosen harness's supported
+//!   sandboxes, never escalate above this ceiling).
+//! * `--permission <ask|deny|auto>` overrides `VYANE_ACP_PERMISSION`. Interactive
+//!   `ask` and explicit `deny` are currently enforced only in `--stub` mode; real
+//!   backends fail closed unless `--permission` is omitted or `auto`.
+//!
+//! Framing: inbound NDJSON lines are bounded to [`MAX_MESSAGE_BYTES`] (1 MiB).
+//! An oversized single line is drained in constant memory and answered with a
+//! JSON-RPC error without terminating the stdio server loop.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
+use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -66,7 +88,10 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 use vyane_core::proc::{OrphanReapPolicy, reap_orphan_descendants};
-use vyane_core::{CancellationToken, HarnessStreamEvent, Sandbox, project_session_update};
+use vyane_core::{
+    ALL_CLI_HARNESSES, CancellationToken, Effort, HarnessKind, HarnessStreamEvent, RunStatus,
+    Sandbox, project_session_update,
+};
 use vyane_kernel::StreamDispatchEvent;
 use vyane_kernel::warm_session::{
     InstantClock, SessionIdleAction, WARM_IDLE_ENV, WarmIdleBudget, WarmSessionError,
@@ -76,7 +101,9 @@ use vyane_protocol::{
     AcpMcpBridge, AcpMcpBridgeError, AcpMcpCapabilities, mcp_http_enabled,
     mcp_http_enabled_from_env_value,
 };
-use vyane_service::{DispatchParams, StoragePaths, VyaneService};
+use vyane_service::{DispatchParams, HarnessStreamParams, StoragePaths, VyaneService};
+
+use crate::cli::AcpArgs;
 
 #[cfg(windows)]
 use vyane_core::proc::JobObject;
@@ -142,11 +169,18 @@ struct Shell {
     warm_max: usize,
     job_policy: OrphanReapPolicy,
     config_enabled: bool,
+    /// True when `--harness` was passed via CLI so `session/set_config_option`
+    /// returns full ACP `configOptions` descriptors instead of the legacy
+    /// `{id, value}` stub response.
+    structured_config: bool,
     /// `None` keeps the canned echo turn.
     runner: Option<Arc<dyn PromptRunner>>,
     /// True only when `runner` is set. `initialize` advertises the same bit.
     load_session: bool,
     default_target: String,
+    harness_kind: Option<HarnessKind>,
+    default_model: Option<String>,
+    default_sandbox: Sandbox,
     catalog: Option<Arc<dyn SessionCatalog>>,
 }
 
@@ -154,6 +188,9 @@ struct SessionState {
     cwd: String,
     cancels: u64,
     config: BTreeMap<String, String>,
+    /// Native harness session handle returned by the latest completed turn for
+    /// this ACP session; forwarded as `resume` on turn 2+.
+    native_session_id: Option<String>,
     /// Initialized loopback clients stay with the session. Nothing in this
     /// stub calls them again after `session/new`.
     #[allow(dead_code)]
@@ -173,6 +210,7 @@ impl SessionState {
             cwd: cwd.into(),
             cancels: 0,
             config: BTreeMap::new(),
+            native_session_id: None,
             bridge,
             direct_exited: false,
             active_processes: 0,
@@ -194,6 +232,9 @@ struct Gates {
     warm_max: usize,
     job: OrphanReapPolicy,
     config: bool,
+    structured_config: bool,
+    default_model: Option<String>,
+    default_sandbox: Sandbox,
     execution: ExecutionMode,
 }
 
@@ -203,11 +244,12 @@ enum ExecutionMode {
         runner: Arc<dyn PromptRunner>,
         catalog: Option<Arc<dyn SessionCatalog>>,
         target: String,
+        harness: Option<HarnessKind>,
     },
 }
 
 impl Gates {
-    fn from_env() -> Result<Self> {
+    fn from_args_and_env(config_path: Option<PathBuf>, args: &AcpArgs) -> Result<Self> {
         let warm = WarmIdleBudget::parse(std::env::var(WARM_IDLE_ENV).ok().as_deref())
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         let warm_ms = match warm {
@@ -216,14 +258,100 @@ impl Gates {
         };
         let warm_max = parse_warm_max(std::env::var(WARM_MAX_ENV).ok().as_deref())
             .map_err(|error| anyhow::anyhow!(error))?;
+        let default_sandbox = args.sandbox.map(Sandbox::from).unwrap_or(Sandbox::ReadOnly);
+        let default_model = match args.model.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || trimmed.len() > MODEL_VALUE_MAX
+                    || trimmed.chars().any(char::is_control)
+                {
+                    anyhow::bail!(
+                        "--model must be a non-empty string up to {MODEL_VALUE_MAX} bytes without control characters"
+                    );
+                }
+                Some(trimmed.to_string())
+            }
+            None => None,
+        };
+
+        let (execution, config, structured_config) =
+            if let Some(raw_harness) = args.harness.as_deref() {
+                let trimmed = raw_harness.trim();
+                let catalog = flag_enabled(std::env::var(SESSION_STORE_ENV).ok().as_deref())
+                    .then(|| Arc::new(ServiceCatalog) as Arc<dyn SessionCatalog>);
+                let runner = Arc::new(ServiceRunner::new(config_path));
+                if trimmed.eq_ignore_ascii_case("auto") {
+                    (
+                        ExecutionMode::Real {
+                            runner,
+                            catalog,
+                            target: DEFAULT_TARGET.to_string(),
+                            harness: None,
+                        },
+                        true,
+                        true,
+                    )
+                } else {
+                    let kind = HarnessKind::from(trimmed);
+                    if !kind.is_known_cli() {
+                        anyhow::bail!(
+                            "unknown --harness `{trimmed}`; expected `auto` or one of: {}",
+                            ALL_CLI_HARNESSES.join(", ")
+                        );
+                    }
+                    let caps = kind.capabilities();
+                    if !caps.supports_sandbox(default_sandbox) {
+                        let supported: Vec<&str> = caps
+                            .supported_sandboxes
+                            .iter()
+                            .map(|s| s.as_str())
+                            .collect();
+                        anyhow::bail!(
+                            "harness `{}` does not support `{}` sandbox (supported: {})",
+                            kind,
+                            default_sandbox,
+                            supported.join(", ")
+                        );
+                    }
+                    (
+                        ExecutionMode::Real {
+                            runner,
+                            catalog,
+                            target: trimmed.to_string(),
+                            harness: Some(kind),
+                        },
+                        true,
+                        true,
+                    )
+                }
+            } else {
+                let execution = if args.stub {
+                    ExecutionMode::Stub
+                } else {
+                    execution_from_env(config_path)?
+                };
+                let config = flag_enabled(std::env::var(CONFIG_ENV).ok().as_deref());
+                (execution, config, false)
+            };
+
+        if matches!(execution, ExecutionMode::Real { .. }) {
+            let env_mode = std::env::var(acp_permission::MODE_VAR).ok();
+            Policy::validate_for_real_backend(args.permission, env_mode.as_deref())
+                .map_err(|message| anyhow::anyhow!("{message}"))?;
+        }
+
         Ok(Self {
-            permission: Policy::from_env(),
+            permission: Policy::from_cli_or_env(args.permission),
             mcp_http: mcp_http_enabled(),
             warm_ms,
             warm_max,
             job: OrphanReapPolicy::from_env(),
-            config: flag_enabled(std::env::var(CONFIG_ENV).ok().as_deref()),
-            execution: execution_from_env()?,
+            config,
+            structured_config,
+            default_model,
+            default_sandbox,
+            execution,
         })
     }
 
@@ -236,6 +364,9 @@ impl Gates {
             warm_max: DEFAULT_WARM_ACTIVE_MAX,
             job: OrphanReapPolicy::job_tree(),
             config: false,
+            structured_config: false,
+            default_model: None,
+            default_sandbox: Sandbox::ReadOnly,
             execution: ExecutionMode::Stub,
         }
     }
@@ -249,10 +380,40 @@ impl Gates {
             warm_max: DEFAULT_WARM_ACTIVE_MAX,
             job: OrphanReapPolicy::job_tree(),
             config: false,
+            structured_config: false,
+            default_model: None,
+            default_sandbox: Sandbox::ReadOnly,
             execution: ExecutionMode::Real {
                 runner,
                 catalog,
                 target: DEFAULT_TARGET.to_string(),
+                harness: None,
+            },
+        }
+    }
+
+    #[cfg(test)]
+    fn real_harness(
+        harness: HarnessKind,
+        model: Option<String>,
+        sandbox: Sandbox,
+        runner: Arc<dyn PromptRunner>,
+    ) -> Self {
+        Self {
+            permission: Policy::deny(),
+            mcp_http: false,
+            warm_ms: None,
+            warm_max: DEFAULT_WARM_ACTIVE_MAX,
+            job: OrphanReapPolicy::job_tree(),
+            config: true,
+            structured_config: true,
+            default_model: model,
+            default_sandbox: sandbox,
+            execution: ExecutionMode::Real {
+                runner,
+                catalog: None,
+                target: harness.as_str().to_string(),
+                harness: Some(harness),
             },
         }
     }
@@ -283,13 +444,14 @@ impl WarmSlot {
 
 impl Shell {
     fn from_gates(gates: Gates) -> Self {
-        let (runner, load_session, catalog, default_target) = match gates.execution {
-            ExecutionMode::Stub => (None, false, None, DEFAULT_TARGET.to_string()),
+        let (runner, load_session, catalog, default_target, harness_kind) = match gates.execution {
+            ExecutionMode::Stub => (None, false, None, DEFAULT_TARGET.to_string(), None),
             ExecutionMode::Real {
                 runner,
                 catalog,
                 target,
-            } => (Some(runner), true, catalog, target),
+                harness,
+            } => (Some(runner), true, catalog, target, harness),
         };
         Self {
             initialized: false,
@@ -303,9 +465,13 @@ impl Shell {
             warm_max: gates.warm_max,
             job_policy: gates.job,
             config_enabled: gates.config,
+            structured_config: gates.structured_config,
             runner,
             load_session,
             default_target,
+            harness_kind,
+            default_model: gates.default_model,
+            default_sandbox: gates.default_sandbox,
             catalog,
         }
     }
@@ -366,18 +532,26 @@ struct PromptJob {
     cwd: String,
     prompt: String,
     target: String,
+    harness: Option<HarnessKind>,
+    model: Option<String>,
+    sandbox: Sandbox,
+    effort: Option<Effort>,
+    resume: Option<String>,
     cancel: CancelGate,
 }
 
 /// How a real prompt finished. `Failed` carries no backend text.
 enum PromptEnd {
-    Completed,
+    Completed { native_session_id: Option<String> },
     Cancelled,
     Failed,
 }
 
 enum TurnStop {
-    Reason(&'static str),
+    Reason {
+        stop_reason: &'static str,
+        native_session_id: Option<String>,
+    },
     Failed,
 }
 
@@ -408,7 +582,15 @@ trait SessionCatalog: Send + Sync {
     async fn find(&self, session_id: String) -> Option<String>;
 }
 
-struct ServiceRunner;
+struct ServiceRunner {
+    config_path: Option<PathBuf>,
+}
+
+impl ServiceRunner {
+    fn new(config_path: Option<PathBuf>) -> Self {
+        Self { config_path }
+    }
+}
 
 #[async_trait]
 impl PromptRunner for ServiceRunner {
@@ -422,25 +604,60 @@ impl PromptRunner for ServiceRunner {
             token.cancel();
         }));
         let _cancel_on_drop = CancelOnDrop(cancel.clone());
-        let service = match VyaneService::load(None) {
+        let service = match VyaneService::load(self.config_path.as_deref()) {
             Ok(service) => service,
             Err(_) => {
                 drop(watcher);
                 return PromptEnd::Failed;
             }
         };
+        if let Some(harness) = job.harness {
+            let params = HarnessStreamParams {
+                harness,
+                task: job.prompt,
+                model: job.model,
+                workdir: Some(PathBuf::from(&job.cwd)),
+                sandbox: job.sandbox,
+                resume: job.resume,
+                system: None,
+                effort: job.effort,
+                timeout_secs: None,
+                labels: Vec::new(),
+            };
+            let outcome = service
+                .dispatch_harness_stream(params, cancel, move |event| {
+                    let _ = sink.emit(event);
+                })
+                .await;
+            drop(watcher);
+            if job.cancel.is_cancelled() {
+                return PromptEnd::Cancelled;
+            }
+            return match outcome {
+                Ok(result) if result.record.status == RunStatus::Success => PromptEnd::Completed {
+                    native_session_id: result.native_session_id,
+                },
+                Ok(result) if result.record.status == RunStatus::Cancelled => PromptEnd::Cancelled,
+                Ok(_) | Err(_) => PromptEnd::Failed,
+            };
+        }
+
+        let target = job.model.filter(|m| !m.is_empty()).unwrap_or(job.target);
+        let resume = (job.sandbox == Sandbox::ReadOnly)
+            .then_some(job.resume)
+            .flatten();
         let params = DispatchParams {
             task: job.prompt,
-            target: job.target,
-            workdir: Some(std::path::PathBuf::from(&job.cwd)),
-            sandbox: Sandbox::ReadOnly,
+            target,
+            workdir: Some(PathBuf::from(&job.cwd)),
+            sandbox: job.sandbox,
             session: None,
             system: None,
             timeout_secs: None,
             labels: Vec::new(),
         };
         let outcome = service
-            .dispatch_stream(params, cancel, move |event| {
+            .dispatch_stream_with_resume(params, resume, cancel, move |event| {
                 let _ = sink.emit(harness_from_stream(event));
             })
             .await;
@@ -449,8 +666,18 @@ impl PromptRunner for ServiceRunner {
             return PromptEnd::Cancelled;
         }
         match outcome {
-            Ok(_) => PromptEnd::Completed,
-            Err(_) => PromptEnd::Failed,
+            Ok(Some(result)) if result.record.status == RunStatus::Success => {
+                PromptEnd::Completed {
+                    native_session_id: result.native_session_id,
+                }
+            }
+            Ok(Some(result)) if result.record.status == RunStatus::Cancelled => {
+                PromptEnd::Cancelled
+            }
+            Ok(None) => PromptEnd::Completed {
+                native_session_id: None,
+            },
+            Ok(Some(_)) | Err(_) => PromptEnd::Failed,
         }
     }
 }
@@ -612,6 +839,7 @@ enum TurnMsg {
     Finished {
         id: Value,
         stop_reason: &'static str,
+        native_session_id: Option<String>,
     },
     Failed {
         id: Value,
@@ -652,11 +880,9 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// `explicit_stub` is true when the caller passed `--stub`. Omitting the flag
-/// selects this same canned stub.
-pub async fn run(explicit_stub: bool) -> Result<ExitCode> {
-    let _explicit_stub = explicit_stub;
-    let gates = Gates::from_env()?;
+/// Start the ACP stdio server with parsed CLI flags and environment gates.
+pub async fn run(config_path: Option<PathBuf>, args: AcpArgs) -> Result<ExitCode> {
+    let gates = Gates::from_args_and_env(config_path, &args)?;
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
     let stdout = tokio::io::stdout();
     serve_with(stdin, stdout, gates).await?;
@@ -672,6 +898,13 @@ where
     serve_with(reader, writer, Gates::closed()).await
 }
 
+enum InboundFrame {
+    Line(String),
+    Oversized,
+    InvalidUtf8,
+    Eof,
+}
+
 async fn serve_with<R, W>(mut reader: R, mut writer: W, gates: Gates) -> io::Result<()>
 where
     R: AsyncBufRead + Unpin + Send + 'static,
@@ -680,10 +913,12 @@ where
     let (in_tx, mut in_rx) = mpsc::unbounded_channel();
     // The reader task owns the byte buffer. Cancelling a read from `select`
     // would drop a partial line, so inbound messages arrive only as whole lines.
+    // Oversized or invalid-UTF-8 single frames are drained and reported as
+    // recoverable framing errors so the stdio loop stays alive.
     let reader_task = AbortOnDrop(tokio::spawn(async move {
         loop {
-            let incoming = read_message(&mut reader).await;
-            let stop = !matches!(incoming, Ok(Some(_)));
+            let incoming = read_frame(&mut reader).await;
+            let stop = matches!(incoming, Ok(InboundFrame::Eof) | Err(_));
             if in_tx.send(incoming).is_err() {
                 break;
             }
@@ -713,14 +948,20 @@ where
                         warm_note_frame(&mut shell, &value);
                         write_message(&mut writer, &value).await?;
                     }
-                    Some(TurnMsg::Finished { id, stop_reason }) if finish_inflight(&mut shell, &id) => {
-                        write_message(
-                            &mut writer,
-                            &success(id, json!({ "stopReason": stop_reason })),
-                        )
-                        .await?;
+                    Some(TurnMsg::Finished {
+                        id,
+                        stop_reason,
+                        native_session_id,
+                    }) => {
+                        if finish_inflight(&mut shell, &id, native_session_id) {
+                            write_message(
+                                &mut writer,
+                                &success(id, json!({ "stopReason": stop_reason })),
+                            )
+                            .await?;
+                        }
                     }
-                    Some(TurnMsg::Failed { id }) if finish_inflight(&mut shell, &id) => {
+                    Some(TurnMsg::Failed { id }) if finish_inflight(&mut shell, &id, None) => {
                         write_message(
                             &mut writer,
                             &error_response(id, INTERNAL_ERROR, "prompt failed"),
@@ -732,12 +973,7 @@ where
                         shell.pending_permission = Some(pending);
                         write_message(&mut writer, &frame).await?;
                     }
-                    Some(
-                        TurnMsg::Permission(_)
-                        | TurnMsg::Finished { .. }
-                        | TurnMsg::Failed { .. },
-                    )
-                    | None => {}
+                    Some(TurnMsg::Permission(_) | TurnMsg::Failed { .. }) | None => {}
                 }
             }
             dialed = dial_rx.recv() => {
@@ -748,7 +984,7 @@ where
             }
             incoming = in_rx.recv() => {
                 match incoming {
-                    Some(Ok(Some(line))) => {
+                    Some(Ok(InboundFrame::Line(line))) => {
                         handle_line(
                             &mut shell,
                             &line,
@@ -759,7 +995,25 @@ where
                         )
                         .await?;
                     }
-                    Some(Ok(None)) => break Ok(()),
+                    Some(Ok(InboundFrame::Oversized)) => {
+                        write_message(
+                            &mut writer,
+                            &error_response(
+                                Value::Null,
+                                INVALID_REQUEST,
+                                "ACP message exceeds maximum frame size",
+                            ),
+                        )
+                        .await?;
+                    }
+                    Some(Ok(InboundFrame::InvalidUtf8)) => {
+                        write_message(
+                            &mut writer,
+                            &error_response(Value::Null, PARSE_ERROR, "invalid UTF-8 frame"),
+                        )
+                        .await?;
+                    }
+                    Some(Ok(InboundFrame::Eof)) => break Ok(()),
                     Some(Err(error)) => break Err(error),
                     None => {
                         break Err(io::Error::new(
@@ -777,7 +1031,7 @@ where
     outcome
 }
 
-fn finish_inflight(shell: &mut Shell, id: &Value) -> bool {
+fn finish_inflight(shell: &mut Shell, id: &Value, native_session_id: Option<String>) -> bool {
     let Some(inflight) = shell.inflight.as_ref() else {
         return false;
     };
@@ -787,6 +1041,11 @@ fn finish_inflight(shell: &mut Shell, id: &Value) -> bool {
     let session_id = inflight.session_id.clone();
     shell.inflight = None;
     shell.pending_permission = None;
+    if let Some(native_id) = native_session_id.filter(|id| !id.trim().is_empty())
+        && let Some(session) = shell.sessions.get_mut(&session_id)
+    {
+        session.native_session_id = Some(native_id);
+    }
     warm_finish_turn(shell, &session_id);
     true
 }
@@ -873,13 +1132,36 @@ fn start_turn(
             .map(|session| session.cwd.clone())
             .unwrap_or_default();
         let target = prompt_target(shell, &session_id);
+        let harness = shell.harness_kind.clone();
+        let model = prompt_model(shell, &session_id);
+        let sandbox = prompt_sandbox(shell, &session_id);
+        let effort = prompt_effort(shell, &session_id);
+        let resume = prompt_resume(shell, &session_id);
+        let job = PromptJob {
+            cwd,
+            prompt: text,
+            target,
+            harness,
+            model,
+            sandbox,
+            effort,
+            resume,
+            cancel: gate.clone(),
+        };
         *turn_task = Some(AbortOnDrop(tokio::spawn(async move {
-            let stop = drive_real_turn(runner, session_id, cwd, target, text, gate, |frame| {
+            let stop = drive_real_turn(runner, session_id, job, gate, |frame| {
                 tx.send(TurnMsg::Frame(frame)).is_ok()
             })
             .await;
             let message = match stop {
-                TurnStop::Reason(stop_reason) => TurnMsg::Finished { id, stop_reason },
+                TurnStop::Reason {
+                    stop_reason,
+                    native_session_id,
+                } => TurnMsg::Finished {
+                    id,
+                    stop_reason,
+                    native_session_id,
+                },
                 TurnStop::Failed => TurnMsg::Failed { id },
             };
             let _ = tx.send(message);
@@ -893,26 +1175,22 @@ fn start_turn(
             tx.send(TurnMsg::Frame(frame)).is_ok()
         })
         .await;
-        let _ = tx.send(TurnMsg::Finished { id, stop_reason });
+        let _ = tx.send(TurnMsg::Finished {
+            id,
+            stop_reason,
+            native_session_id: None,
+        });
     })));
 }
 
 async fn drive_real_turn(
     runner: Arc<dyn PromptRunner>,
     session_id: String,
-    cwd: String,
-    target: String,
-    text: String,
+    job: PromptJob,
     gate: CancelGate,
     mut emit: impl FnMut(Value) -> bool,
 ) -> TurnStop {
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let job = PromptJob {
-        cwd,
-        prompt: text,
-        target,
-        cancel: gate.clone(),
-    };
     let run = runner.execute(job, EventSink { tx });
     tokio::pin!(run);
     let mut tools = ToolCalls::default();
@@ -924,7 +1202,10 @@ async fn drive_real_turn(
                 match event {
                     Some(event) => {
                         if !forward_event(&session_id, &event, &gate, &mut tools, &mut emit) {
-                            return TurnStop::Reason("cancelled");
+                            return TurnStop::Reason {
+                                stop_reason: "cancelled",
+                                native_session_id: None,
+                            };
                         }
                     }
                     None => {
@@ -945,14 +1226,29 @@ async fn drive_real_turn(
     }
     while let Ok(event) = rx.try_recv() {
         if !forward_event(&session_id, &event, &gate, &mut tools, &mut emit) {
-            return TurnStop::Reason("cancelled");
+            return TurnStop::Reason {
+                stop_reason: "cancelled",
+                native_session_id: None,
+            };
         }
     }
     match end {
-        Some(PromptEnd::Cancelled) => TurnStop::Reason("cancelled"),
-        Some(PromptEnd::Completed) if gate.is_cancelled() => TurnStop::Reason("cancelled"),
-        Some(PromptEnd::Completed) => TurnStop::Reason("end_turn"),
-        Some(PromptEnd::Failed) if gate.is_cancelled() => TurnStop::Reason("cancelled"),
+        Some(PromptEnd::Cancelled) => TurnStop::Reason {
+            stop_reason: "cancelled",
+            native_session_id: None,
+        },
+        Some(PromptEnd::Completed { .. }) if gate.is_cancelled() => TurnStop::Reason {
+            stop_reason: "cancelled",
+            native_session_id: None,
+        },
+        Some(PromptEnd::Completed { native_session_id }) => TurnStop::Reason {
+            stop_reason: "end_turn",
+            native_session_id,
+        },
+        Some(PromptEnd::Failed) if gate.is_cancelled() => TurnStop::Reason {
+            stop_reason: "cancelled",
+            native_session_id: None,
+        },
         Some(PromptEnd::Failed) | None => TurnStop::Failed,
     }
 }
@@ -983,6 +1279,83 @@ fn prompt_target(shell: &Shell, session_id: &str) -> String {
         return model.clone();
     }
     shell.default_target.clone()
+}
+
+fn prompt_model(shell: &Shell, session_id: &str) -> Option<String> {
+    if let Some(model) = shell
+        .sessions
+        .get(session_id)
+        .and_then(|session| session.config.get("model"))
+        && !model.is_empty()
+    {
+        return Some(model.clone());
+    }
+    shell.default_model.clone()
+}
+
+fn prompt_sandbox(shell: &Shell, session_id: &str) -> Sandbox {
+    let candidate = match shell
+        .sessions
+        .get(session_id)
+        .and_then(|session| session.config.get("mode"))
+        .map(String::as_str)
+    {
+        Some(mode) => sandbox_for_mode(mode, shell.default_sandbox),
+        None => shell.default_sandbox,
+    };
+    if candidate.is_within(shell.default_sandbox) {
+        candidate
+    } else {
+        shell.default_sandbox
+    }
+}
+
+fn sandbox_for_mode(mode: &str, default_sandbox: Sandbox) -> Sandbox {
+    match mode {
+        "ask" | "plan" | "architect" => Sandbox::ReadOnly,
+        "code" => {
+            if default_sandbox == Sandbox::Full {
+                Sandbox::Full
+            } else {
+                Sandbox::Write
+            }
+        }
+        _ => default_sandbox,
+    }
+}
+
+fn default_mode_for_sandbox(sandbox: Sandbox) -> &'static str {
+    match sandbox {
+        Sandbox::ReadOnly => "ask",
+        Sandbox::Write | Sandbox::Full => "code",
+    }
+}
+
+fn prompt_effort(shell: &Shell, session_id: &str) -> Option<Effort> {
+    match shell
+        .sessions
+        .get(session_id)
+        .and_then(|session| session.config.get("thought_level"))
+        .map(String::as_str)
+    {
+        Some("low") => Some(Effort::Low),
+        Some("medium") => Some(Effort::Medium),
+        Some("high") => Some(Effort::High),
+        _ => None,
+    }
+}
+
+fn prompt_resume(shell: &Shell, session_id: &str) -> Option<String> {
+    let native_id = shell
+        .sessions
+        .get(session_id)
+        .and_then(|session| session.native_session_id.as_ref())?;
+    if let Some(kind) = &shell.harness_kind
+        && !kind.capabilities().native_resume
+    {
+        return None;
+    }
+    Some(native_id.clone())
 }
 
 async fn drive_stub_turn(
@@ -1138,35 +1511,54 @@ fn stub_frames(session_id: &str, text: &str) -> Vec<Value> {
     frames
 }
 
-async fn read_message<R>(reader: &mut R) -> io::Result<Option<String>>
+/// Read one newline-delimited frame with bounded memory.
+///
+/// Any single frame longer than [`MAX_MESSAGE_BYTES`] is drained in constant
+/// memory up to its newline delimiter (or EOF) and returned as
+/// [`InboundFrame::Oversized`] so the stdio server loop can emit a JSON-RPC
+/// error and continue serving later frames instead of crashing or OOMing.
+async fn read_frame<R>(reader: &mut R) -> io::Result<InboundFrame>
 where
     R: AsyncBufRead + Unpin,
 {
     let mut buf = Vec::new();
+    let mut oversized = false;
     loop {
         let available = reader.fill_buf().await?;
         if available.is_empty() {
+            if oversized {
+                return Ok(InboundFrame::Oversized);
+            }
             if buf.is_empty() {
-                return Ok(None);
+                return Ok(InboundFrame::Eof);
             }
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "unterminated ACP message",
             ));
         }
-        let take = available
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(available.len(), |index| index + 1);
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(available.len(), |index| index + 1);
+        if oversized {
+            reader.consume(take);
+            if newline.is_some() {
+                return Ok(InboundFrame::Oversized);
+            }
+            continue;
+        }
         if buf.len().saturating_add(take) > MAX_MESSAGE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "ACP message exceeds 1 MiB",
-            ));
+            buf.clear();
+            buf.shrink_to(0);
+            oversized = true;
+            reader.consume(take);
+            if newline.is_some() {
+                return Ok(InboundFrame::Oversized);
+            }
+            continue;
         }
         buf.extend_from_slice(&available[..take]);
         reader.consume(take);
-        if buf.last() == Some(&b'\n') {
+        if newline.is_some() {
             break;
         }
     }
@@ -1176,9 +1568,29 @@ where
     if buf.last() == Some(&b'\r') {
         buf.pop();
     }
-    String::from_utf8(buf)
-        .map(Some)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "ACP message is not UTF-8"))
+    match String::from_utf8(buf) {
+        Ok(line) => Ok(InboundFrame::Line(line)),
+        Err(_) => Ok(InboundFrame::InvalidUtf8),
+    }
+}
+
+#[cfg(test)]
+async fn read_message<R>(reader: &mut R) -> io::Result<Option<String>>
+where
+    R: AsyncBufRead + Unpin,
+{
+    match read_frame(reader).await? {
+        InboundFrame::Line(line) => Ok(Some(line)),
+        InboundFrame::Eof => Ok(None),
+        InboundFrame::Oversized => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ACP message exceeds 1 MiB",
+        )),
+        InboundFrame::InvalidUtf8 => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ACP message is not UTF-8",
+        )),
+    }
 }
 
 fn step(shell: &mut Shell, line: &str) -> Step {
@@ -1280,22 +1692,36 @@ fn on_initialize(shell: &mut Shell, params: &Value) -> Result<Value, Fail> {
         return Err(Fail::params("invalid params"));
     }
     shell.initialized = true;
-    Ok(initialize_result(shell.mcp_http, shell.load_session))
+    Ok(initialize_result(
+        shell.mcp_http,
+        shell.load_session,
+        shell.harness_kind.as_ref(),
+    ))
 }
 
-fn initialize_result(mcp_http: bool, load_session: bool) -> Value {
-    // The advertised bit is the gate: true only when HTTP MCP is enabled, and
-    // false whenever it is not. SSE stays off either way. `loadSession` is
-    // true only when the real backend can reattach a session.
-    let mcp = AcpMcpCapabilities::with_http(mcp_http).to_json();
-    debug_assert_eq!(mcp["http"], json!(mcp_http));
+fn initialize_result(
+    mcp_http: bool,
+    load_session: bool,
+    harness_kind: Option<&HarnessKind>,
+) -> Value {
+    // The advertised bits match real capabilities honestly. When an explicit
+    // harness is active, `promptCapabilities.image` and `mcpCapabilities.http`
+    // are bounded by that harness's declarative `HarnessCapabilities`.
+    let caps = harness_kind.map(HarnessKind::capabilities);
+    let effective_mcp_http = match caps {
+        Some(harness_caps) => mcp_http && harness_caps.mcp_http,
+        None => mcp_http,
+    };
+    let image_input = caps.is_some_and(|harness_caps| harness_caps.image_input);
+    let mcp = AcpMcpCapabilities::with_http(effective_mcp_http).to_json();
+    debug_assert_eq!(mcp["http"], json!(effective_mcp_http));
     debug_assert_eq!(mcp["sse"], json!(false));
-    json!({
+    let mut result = json!({
         "protocolVersion": PROTOCOL_VERSION,
         "agentCapabilities": {
             "loadSession": load_session,
             "promptCapabilities": {
-                "image": false,
+                "image": image_input,
                 "audio": false,
                 "embeddedContext": false
             },
@@ -1307,7 +1733,24 @@ fn initialize_result(mcp_http: bool, load_session: bool) -> Value {
             "name": "vyane",
             "version": env!("CARGO_PKG_VERSION")
         }
-    })
+    });
+    if let (Some(kind), Some(harness_caps)) = (harness_kind, caps) {
+        let sandboxes: Vec<&str> = harness_caps
+            .supported_sandboxes
+            .iter()
+            .map(|sandbox| sandbox.as_str())
+            .collect();
+        result["_meta"] = json!({
+            "vyane": {
+                "harness": kind.as_str(),
+                "streaming": harness_caps.streaming,
+                "nativeResume": harness_caps.native_resume,
+                "supportedSandboxes": sandboxes,
+                "reasoningEffort": harness_caps.reasoning_effort
+            }
+        });
+    }
+    result
 }
 
 fn prepare_new_session(shell: &mut Shell, id: Value, params: &Value) -> Step {
@@ -1389,6 +1832,17 @@ fn admit_session(
     if let Err(fail) = open_warm(shell, &session_id) {
         let _ = shell.sessions.remove(&session_id);
         return Err(fail);
+    }
+    if shell.config_enabled {
+        let options = shell
+            .sessions
+            .get(&session_id)
+            .map(|session| session_config_options(shell, session))
+            .unwrap_or_default();
+        return Ok(json!({
+            "sessionId": session_id,
+            "configOptions": options
+        }));
     }
     Ok(json!({ "sessionId": session_id }))
 }
@@ -1529,9 +1983,9 @@ fn on_set_config(shell: &mut Shell, params: &Value) -> Result<Value, Fail> {
         .get("sessionId")
         .and_then(Value::as_str)
         .ok_or(Fail::params("invalid params"))?;
-    let Some(session) = shell.sessions.get_mut(session_id) else {
+    if !shell.sessions.contains_key(session_id) {
         return Err(Fail::params("unknown session"));
-    };
+    }
     let config_id = params
         .get("configId")
         .and_then(Value::as_str)
@@ -1540,14 +1994,40 @@ fn on_set_config(shell: &mut Shell, params: &Value) -> Result<Value, Fail> {
         .get("value")
         .and_then(Value::as_str)
         .ok_or(Fail::params("invalid config value"))?;
-    validate_config_value(config_id, value)?;
+    validate_config_value_for_shell(shell, config_id, value)?;
+    let Some(session) = shell.sessions.get_mut(session_id) else {
+        return Err(Fail::params("unknown session"));
+    };
     session
         .config
         .insert(config_id.to_string(), value.to_string());
-    Ok(stored_config(&session.config))
+    if shell.structured_config {
+        let session = &shell.sessions[session_id];
+        return Ok(json!({ "configOptions": session_config_options(shell, session) }));
+    }
+    Ok(stored_config(&shell.sessions[session_id].config))
 }
 
-fn validate_config_value(config_id: &str, value: &str) -> Result<(), Fail> {
+fn mode_allowed_for_shell(shell: &Shell, mode: &str) -> bool {
+    if !matches!(mode, "ask" | "code" | "plan" | "architect") {
+        return false;
+    }
+    let target_sandbox = sandbox_for_mode(mode, shell.default_sandbox);
+    if !target_sandbox.is_within(shell.default_sandbox) {
+        return false;
+    }
+    shell
+        .harness_kind
+        .as_ref()
+        .is_none_or(|kind| kind.capabilities().supports_sandbox(target_sandbox))
+}
+
+fn validate_config_value_for_shell(
+    shell: &Shell,
+    config_id: &str,
+    value: &str,
+) -> Result<(), Fail> {
+    let caps = shell.harness_kind.as_ref().map(HarnessKind::capabilities);
     let accepted = match config_id {
         "model" => {
             !value.is_empty()
@@ -1555,8 +2035,15 @@ fn validate_config_value(config_id: &str, value: &str) -> Result<(), Fail> {
                 && value.trim() == value
                 && !value.chars().any(char::is_control)
         }
-        "thought_level" => matches!(value, "low" | "medium" | "high"),
-        "mode" => matches!(value, "ask" | "code" | "plan" | "architect"),
+        "thought_level" => {
+            if let Some(harness_caps) = caps
+                && !harness_caps.reasoning_effort
+            {
+                return Err(Fail::params("unknown config option"));
+            }
+            matches!(value, "low" | "medium" | "high")
+        }
+        "mode" => mode_allowed_for_shell(shell, value),
         _ => return Err(Fail::params("unknown config option")),
     };
     if accepted {
@@ -1564,6 +2051,82 @@ fn validate_config_value(config_id: &str, value: &str) -> Result<(), Fail> {
     } else {
         Err(Fail::params("invalid config value"))
     }
+}
+
+fn session_config_options(shell: &Shell, session: &SessionState) -> Vec<Value> {
+    let caps = shell.harness_kind.as_ref().map(HarnessKind::capabilities);
+    let current_mode = session
+        .config
+        .get("mode")
+        .map(String::as_str)
+        .unwrap_or_else(|| default_mode_for_sandbox(shell.default_sandbox));
+    let mut mode_choices = Vec::new();
+    for (mode_id, label) in [
+        ("ask", "Ask (read-only)"),
+        ("code", "Code (edit workspace)"),
+        ("plan", "Plan (read-only)"),
+        ("architect", "Architect (read-only)"),
+    ] {
+        if mode_allowed_for_shell(shell, mode_id) {
+            mode_choices.push(json!({ "value": mode_id, "name": label }));
+        }
+    }
+
+    let current_model = session
+        .config
+        .get("model")
+        .cloned()
+        .or_else(|| shell.default_model.clone())
+        .unwrap_or_default();
+    let model_choices = if current_model.is_empty() {
+        Vec::new()
+    } else {
+        vec![json!({ "value": current_model, "name": current_model })]
+    };
+
+    let mut options = vec![
+        json!({
+            "id": "mode",
+            "name": "Mode",
+            "category": "mode",
+            "type": "select",
+            "currentValue": current_mode,
+            "value": current_mode,
+            "options": mode_choices,
+        }),
+        json!({
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": current_model,
+            "value": current_model,
+            "options": model_choices,
+        }),
+    ];
+
+    if caps.is_none_or(|harness_caps| harness_caps.reasoning_effort) {
+        let current_thought = session
+            .config
+            .get("thought_level")
+            .map(String::as_str)
+            .unwrap_or("medium");
+        options.push(json!({
+            "id": "thought_level",
+            "name": "Thought Level",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": current_thought,
+            "value": current_thought,
+            "options": [
+                { "value": "low", "name": "Low" },
+                { "value": "medium", "name": "Medium" },
+                { "value": "high", "name": "High" }
+            ],
+        }));
+    }
+
+    options
 }
 
 fn stored_config(config: &BTreeMap<String, String>) -> Value {
@@ -1613,7 +2176,7 @@ fn flag_enabled(value: Option<&str>) -> bool {
     mcp_http_enabled_from_env_value(value)
 }
 
-fn execution_from_env() -> Result<ExecutionMode> {
+fn execution_from_env(config_path: Option<PathBuf>) -> Result<ExecutionMode> {
     let real = std::env::var(REAL_ENV).ok();
     let backend = std::env::var(BACKEND_ENV).ok();
     let real_on = parse_real_flag(real.as_deref()).map_err(|error| anyhow::anyhow!(error))?;
@@ -1629,9 +2192,10 @@ fn execution_from_env() -> Result<ExecutionMode> {
     let catalog = flag_enabled(std::env::var(SESSION_STORE_ENV).ok().as_deref())
         .then(|| Arc::new(ServiceCatalog) as Arc<dyn SessionCatalog>);
     Ok(ExecutionMode::Real {
-        runner: Arc::new(ServiceRunner),
+        runner: Arc::new(ServiceRunner::new(config_path)),
         catalog,
         target,
+        harness: None,
     })
 }
 
@@ -3697,7 +4261,9 @@ mod tests {
             if self.fail {
                 super::PromptEnd::Failed
             } else {
-                super::PromptEnd::Completed
+                super::PromptEnd::Completed {
+                    native_session_id: None,
+                }
             }
         }
     }
@@ -3719,6 +4285,682 @@ mod tests {
         async fn find(&self, session_id: String) -> Option<String> {
             let ids = self.ids.lock().ok()?;
             ids.get(&session_id).cloned()
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct RecordedPrompt {
+        cwd: String,
+        prompt: String,
+        harness: Option<vyane_core::HarnessKind>,
+        model: Option<String>,
+        sandbox: vyane_core::Sandbox,
+        effort: Option<vyane_core::Effort>,
+        resume: Option<String>,
+    }
+
+    struct RecordingRunner {
+        seen: std::sync::Arc<std::sync::Mutex<Vec<RecordedPrompt>>>,
+        native_ids: std::sync::Mutex<std::collections::VecDeque<Option<String>>>,
+        events: Vec<vyane_core::HarnessStreamEvent>,
+    }
+
+    impl RecordingRunner {
+        fn new(
+            native_ids: impl IntoIterator<Item = Option<&'static str>>,
+            events: Vec<vyane_core::HarnessStreamEvent>,
+        ) -> (Self, std::sync::Arc<std::sync::Mutex<Vec<RecordedPrompt>>>) {
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let runner = Self {
+                seen: std::sync::Arc::clone(&seen),
+                native_ids: std::sync::Mutex::new(
+                    native_ids
+                        .into_iter()
+                        .map(|id| id.map(str::to_string))
+                        .collect(),
+                ),
+                events,
+            };
+            (runner, seen)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl super::PromptRunner for RecordingRunner {
+        async fn execute(&self, job: super::PromptJob, sink: super::EventSink) -> super::PromptEnd {
+            self.seen.lock().unwrap().push(RecordedPrompt {
+                cwd: job.cwd,
+                prompt: job.prompt,
+                harness: job.harness,
+                model: job.model,
+                sandbox: job.sandbox,
+                effort: job.effort,
+                resume: job.resume,
+            });
+            for event in &self.events {
+                if !sink.emit(event.clone()) {
+                    return super::PromptEnd::Cancelled;
+                }
+            }
+            let native_session_id = self.native_ids.lock().unwrap().pop_front().flatten();
+            super::PromptEnd::Completed { native_session_id }
+        }
+    }
+
+    async fn with_gates(
+        gates: super::Gates,
+    ) -> (Client, tokio::task::JoinHandle<std::io::Result<()>>) {
+        let (agent, client) = tokio::io::duplex(64 * 1024);
+        let (agent_read, agent_write) = tokio::io::split(agent);
+        let server = tokio::spawn(async move {
+            super::serve_with(BufReader::new(agent_read), agent_write, gates).await
+        });
+        let (client_read, client_write) = tokio::io::split(client);
+        (
+            Client {
+                writer: client_write,
+                reader: BufReader::new(client_read),
+            },
+            server,
+        )
+    }
+
+    #[tokio::test]
+    async fn multi_turn_native_session_id_propagates_and_respects_sandbox_and_config() {
+        let (runner, seen) = RecordingRunner::new(
+            [Some("native-turn-1"), Some("native-turn-2"), None],
+            vec![
+                vyane_core::HarnessStreamEvent::ToolUse {
+                    name: "Read".into(),
+                    summary: r#"{"file_path":"src/lib.rs","line":12}"#.into(),
+                },
+                vyane_core::HarnessStreamEvent::ToolResult {
+                    name: "Read".into(),
+                    summary: "ok".into(),
+                    is_error: false,
+                },
+                vyane_core::HarnessStreamEvent::Delta("answer".into()),
+            ],
+        );
+        let gates = super::Gates::real_harness(
+            vyane_core::HarnessKind::ClaudeCode,
+            Some("default-m".into()),
+            vyane_core::Sandbox::Write,
+            std::sync::Arc::new(runner),
+        );
+        let (mut client, server) = with_gates(gates).await;
+
+        send(
+            &mut client,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": 1 }
+            }),
+        )
+        .await;
+        let init = read_json(&mut client.reader).await;
+        assert_eq!(init["result"]["agentCapabilities"]["loadSession"], true);
+        assert_eq!(
+            init["result"]["agentCapabilities"]["promptCapabilities"]["image"],
+            false
+        );
+        assert_eq!(
+            init["result"]["agentCapabilities"]["mcpCapabilities"],
+            json!({ "http": false, "sse": false })
+        );
+        assert_eq!(init["result"]["_meta"]["vyane"]["harness"], "claude-code");
+        assert_eq!(init["result"]["_meta"]["vyane"]["streaming"], true);
+        assert_eq!(init["result"]["_meta"]["vyane"]["nativeResume"], true);
+        assert_eq!(init["result"]["_meta"]["vyane"]["reasoningEffort"], true);
+
+        send(
+            &mut client,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": { "cwd": "/repo", "mcpServers": [] }
+            }),
+        )
+        .await;
+        let created = read_json(&mut client.reader).await;
+        let session_id = created["result"]["sessionId"]
+            .as_str()
+            .expect("sessionId")
+            .to_string();
+        let config_options = created["result"]["configOptions"]
+            .as_array()
+            .expect("configOptions");
+        let option_ids: Vec<&str> = config_options
+            .iter()
+            .map(|opt| opt["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(option_ids, vec!["mode", "model", "thought_level"]);
+        assert_eq!(config_options[0]["currentValue"], "code");
+        assert_eq!(config_options[1]["currentValue"], "default-m");
+
+        // Turn 1: Write sandbox from CLI default, no prior resume handle.
+        send(
+            &mut client,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": session_id,
+                    "prompt": [{ "type": "text", "text": "turn 1" }]
+                }
+            }),
+        )
+        .await;
+        let (updates, done) = read_until_id(&mut client, 3).await;
+        assert_eq!(done["result"]["stopReason"], "end_turn");
+        let tool_call = &updates[0]["params"]["update"];
+        assert_eq!(tool_call["sessionUpdate"], "tool_call");
+        assert_eq!(tool_call["kind"], "read");
+        assert_eq!(tool_call["rawInput"]["file_path"], "src/lib.rs");
+        assert_eq!(
+            tool_call["locations"],
+            json!([{ "path": "src/lib.rs", "line": 12 }])
+        );
+
+        // Switch mode -> plan (read-only), model -> next-m, thought_level -> high.
+        for (req_id, cfg_id, val) in [
+            (4, "mode", "plan"),
+            (5, "model", "next-m"),
+            (6, "thought_level", "high"),
+        ] {
+            send(
+                &mut client,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "session/set_config_option",
+                    "params": {
+                        "sessionId": session_id,
+                        "configId": cfg_id,
+                        "value": val
+                    }
+                }),
+            )
+            .await;
+            let resp = read_json(&mut client.reader).await;
+            assert!(resp.get("error").is_none(), "{resp}");
+        }
+
+        // Turn 2: resumes native-turn-1 with ReadOnly sandbox + updated model/effort.
+        send(
+            &mut client,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": session_id,
+                    "prompt": [{ "type": "text", "text": "turn 2" }]
+                }
+            }),
+        )
+        .await;
+        let (_, done) = read_until_id(&mut client, 7).await;
+        assert_eq!(done["result"]["stopReason"], "end_turn");
+
+        // Switch back to code mode (Write sandbox).
+        send(
+            &mut client,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "session/set_config_option",
+                "params": {
+                    "sessionId": session_id,
+                    "configId": "mode",
+                    "value": "code"
+                }
+            }),
+        )
+        .await;
+        let mode_resp = read_json(&mut client.reader).await;
+        assert!(mode_resp.get("error").is_none(), "{mode_resp}");
+
+        // Turn 3: resumes native-turn-2 with Write sandbox.
+        send(
+            &mut client,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": session_id,
+                    "prompt": [{ "type": "text", "text": "turn 3" }]
+                }
+            }),
+        )
+        .await;
+        let (_, done) = read_until_id(&mut client, 9).await;
+        assert_eq!(done["result"]["stopReason"], "end_turn");
+
+        drop(client);
+        server.await.expect("server").expect("serve");
+
+        let recorded = seen.lock().unwrap();
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[0].cwd, "/repo");
+        assert_eq!(recorded[0].prompt, "turn 1");
+        assert_eq!(
+            recorded[0].harness,
+            Some(vyane_core::HarnessKind::ClaudeCode)
+        );
+        assert_eq!(recorded[0].sandbox, vyane_core::Sandbox::Write);
+        assert_eq!(recorded[0].model.as_deref(), Some("default-m"));
+        assert_eq!(recorded[0].effort, None);
+        assert_eq!(recorded[0].resume, None);
+
+        assert_eq!(recorded[1].prompt, "turn 2");
+        assert_eq!(recorded[1].sandbox, vyane_core::Sandbox::ReadOnly);
+        assert_eq!(recorded[1].model.as_deref(), Some("next-m"));
+        assert_eq!(recorded[1].effort, Some(vyane_core::Effort::High));
+        assert_eq!(recorded[1].resume.as_deref(), Some("native-turn-1"));
+
+        assert_eq!(recorded[2].prompt, "turn 3");
+        assert_eq!(recorded[2].sandbox, vyane_core::Sandbox::Write);
+        assert_eq!(recorded[2].resume.as_deref(), Some("native-turn-2"));
+    }
+
+    #[test]
+    fn harness_capabilities_shape_config_options_and_reject_unsupported_changes() {
+        let dummy: std::sync::Arc<dyn super::PromptRunner> =
+            std::sync::Arc::new(ScriptedRunner::new(Vec::new()));
+
+        // Cursor CLI: no reasoning_effort, no Sandbox::Write.
+        let mut cursor = Shell::from_gates(super::Gates::real_harness(
+            vyane_core::HarnessKind::Other("cursor-cli".into()),
+            None,
+            vyane_core::Sandbox::ReadOnly,
+            std::sync::Arc::clone(&dummy),
+        ));
+        initialize(&mut cursor);
+        let created = messages(
+            &mut cursor,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": { "cwd": "/work", "mcpServers": [] }
+            }),
+        );
+        let sid = created[0]["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let ids: Vec<&str> = created[0]["result"]["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|opt| opt["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["mode", "model"]);
+        // Setting thought_level on cursor-cli is rejected.
+        let no_thought = messages(
+            &mut cursor,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/set_config_option",
+                "params": { "sessionId": sid, "configId": "thought_level", "value": "high" }
+            }),
+        );
+        assert_eq!(no_thought[0]["error"]["code"], -32602);
+        // Switching mode=code when started with ReadOnly must not escalate to Full.
+        let no_write = messages(
+            &mut cursor,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "session/set_config_option",
+                "params": { "sessionId": sid, "configId": "mode", "value": "code" }
+            }),
+        );
+        assert_eq!(no_write[0]["error"]["code"], -32602);
+
+        // Grok Build: Write/Full only, has reasoning_effort.
+        let mut grok = Shell::from_gates(super::Gates::real_harness(
+            vyane_core::HarnessKind::Other("grok-build".into()),
+            None,
+            vyane_core::Sandbox::Write,
+            dummy,
+        ));
+        initialize(&mut grok);
+        let created = messages(
+            &mut grok,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": { "cwd": "/work", "mcpServers": [] }
+            }),
+        );
+        let sid = created[0]["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mode_opts: Vec<&str> = created[0]["result"]["configOptions"][0]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|opt| opt["value"].as_str().unwrap())
+            .collect();
+        assert_eq!(mode_opts, vec!["code"]);
+        let no_ask = messages(
+            &mut grok,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/set_config_option",
+                "params": { "sessionId": sid, "configId": "mode", "value": "ask" }
+            }),
+        );
+        assert_eq!(no_ask[0]["error"]["code"], -32602);
+    }
+
+    #[tokio::test]
+    async fn oversized_single_frame_returns_jsonrpc_error_and_keeps_server_alive() {
+        let (mut client, server) = with_server().await;
+
+        // Send a single > 1 MiB line, followed immediately by a valid initialize request.
+        let mut oversized = vec![b'x'; MAX_MESSAGE_BYTES + 256];
+        oversized.push(b'\n');
+        client
+            .writer
+            .write_all(&oversized)
+            .await
+            .expect("write oversized");
+        client.writer.flush().await.expect("flush oversized");
+
+        let error_reply = read_json(&mut client.reader).await;
+        assert_eq!(error_reply["id"], serde_json::Value::Null);
+        assert_eq!(error_reply["error"]["code"], -32600);
+        assert_eq!(
+            error_reply["error"]["message"],
+            "ACP message exceeds maximum frame size"
+        );
+
+        // The stdio server loop is still alive and serves subsequent requests normally.
+        let session_id = open_session(&mut client).await;
+        assert!(!session_id.is_empty());
+
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("server timed out")
+            .expect("server task")
+            .expect("serve exited cleanly");
+    }
+
+    #[test]
+    fn gates_from_args_validates_harness_sandbox_and_model() {
+        let valid_claude = super::AcpArgs {
+            harness: Some("claude-code".into()),
+            model: Some("demo-model".into()),
+            sandbox: Some(crate::cli::SandboxArg::Write),
+            permission: Some(crate::cli::AcpPermissionArg::Auto),
+            stub: false,
+        };
+        let gates = super::Gates::from_args_and_env(None, &valid_claude).expect("valid");
+        assert!(gates.config);
+        assert!(gates.structured_config);
+        assert_eq!(gates.default_sandbox, vyane_core::Sandbox::Write);
+        assert_eq!(gates.default_model.as_deref(), Some("demo-model"));
+        assert!(gates.permission.is_auto());
+
+        let unknown = super::AcpArgs {
+            harness: Some("unknown-cli".into()),
+            ..Default::default()
+        };
+        let err = super::Gates::from_args_and_env(None, &unknown)
+            .err()
+            .expect("unknown harness must fail");
+        assert!(err.to_string().contains("unknown --harness"));
+
+        let grok_readonly = super::AcpArgs {
+            harness: Some("grok-build".into()),
+            ..Default::default()
+        };
+        let err = super::Gates::from_args_and_env(None, &grok_readonly)
+            .err()
+            .expect("grok-build rejects read-only");
+        assert!(err.to_string().contains("does not support `read-only`"));
+
+        let grok_write = super::AcpArgs {
+            harness: Some("grok-build".into()),
+            sandbox: Some(crate::cli::SandboxArg::Write),
+            ..Default::default()
+        };
+        assert!(super::Gates::from_args_and_env(None, &grok_write).is_ok());
+
+        let cursor_write = super::AcpArgs {
+            harness: Some("cursor-cli".into()),
+            sandbox: Some(crate::cli::SandboxArg::Write),
+            ..Default::default()
+        };
+        assert!(super::Gates::from_args_and_env(None, &cursor_write).is_err());
+
+        let agy_write = super::AcpArgs {
+            harness: Some("agy".into()),
+            sandbox: Some(crate::cli::SandboxArg::Write),
+            ..Default::default()
+        };
+        assert!(super::Gates::from_args_and_env(None, &agy_write).is_err());
+
+        let auto_full = super::AcpArgs {
+            harness: Some("auto".into()),
+            sandbox: Some(crate::cli::SandboxArg::Full),
+            ..Default::default()
+        };
+        let gates = super::Gates::from_args_and_env(None, &auto_full).expect("auto");
+        assert_eq!(gates.default_sandbox, vyane_core::Sandbox::Full);
+    }
+
+    #[test]
+    fn readonly_sandbox_ceiling_blocks_mode_code_escalation_for_claude_code_and_auto() {
+        let dummy: std::sync::Arc<dyn super::PromptRunner> =
+            std::sync::Arc::new(ScriptedRunner::new(Vec::new()));
+
+        // 1. Explicit `claude-code` started with ReadOnly ceiling:
+        //    `claude-code` supports Write, so only the process ceiling blocks `code`.
+        let mut claude = Shell::from_gates(super::Gates::real_harness(
+            vyane_core::HarnessKind::ClaudeCode,
+            None,
+            vyane_core::Sandbox::ReadOnly,
+            std::sync::Arc::clone(&dummy),
+        ));
+        let init = messages(
+            &mut claude,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": 1 }
+            }),
+        );
+        // Must not advertise unenforced permission policy in `_meta.vyane`.
+        assert!(
+            init[0]["result"]["_meta"]["vyane"]
+                .get("permission")
+                .is_none()
+        );
+
+        let created = messages(
+            &mut claude,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": { "cwd": "/work", "mcpServers": [] }
+            }),
+        );
+        let sid = created[0]["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let claude_modes: Vec<&str> = created[0]["result"]["configOptions"][0]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|opt| opt["value"].as_str().unwrap())
+            .collect();
+        assert_eq!(claude_modes, vec!["ask", "plan", "architect"]);
+        let escalate = messages(
+            &mut claude,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/set_config_option",
+                "params": { "sessionId": sid, "configId": "mode", "value": "code" }
+            }),
+        );
+        assert_eq!(escalate[0]["error"]["code"], -32602);
+        assert_eq!(
+            super::prompt_sandbox(&claude, &sid),
+            vyane_core::Sandbox::ReadOnly
+        );
+
+        // 2. `--harness auto` (no fixed HarnessKind) with ReadOnly ceiling:
+        let mut auto_gates = super::Gates::real(std::sync::Arc::clone(&dummy), None);
+        auto_gates.config = true;
+        auto_gates.structured_config = true;
+        let mut auto_shell = Shell::from_gates(auto_gates);
+        initialize(&mut auto_shell);
+        let created = messages(
+            &mut auto_shell,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "session/new",
+                "params": { "cwd": "/work", "mcpServers": [] }
+            }),
+        );
+        let sid = created[0]["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let auto_modes: Vec<&str> = created[0]["result"]["configOptions"][0]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|opt| opt["value"].as_str().unwrap())
+            .collect();
+        assert_eq!(auto_modes, vec!["ask", "plan", "architect"]);
+        let escalate = messages(
+            &mut auto_shell,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/set_config_option",
+                "params": { "sessionId": sid, "configId": "mode", "value": "code" }
+            }),
+        );
+        assert_eq!(escalate[0]["error"]["code"], -32602);
+        assert_eq!(
+            super::prompt_sandbox(&auto_shell, &sid),
+            vyane_core::Sandbox::ReadOnly
+        );
+
+        // 3. Legacy `VYANE_ACP_REAL=1 VYANE_ACP_CONFIG=1` (structured_config=false, ReadOnly):
+        let mut legacy_gates = super::Gates::real(dummy, None);
+        legacy_gates.config = true;
+        let mut legacy = Shell::from_gates(legacy_gates);
+        initialize(&mut legacy);
+        let sid = new_session(&mut legacy);
+        let escalate = messages(
+            &mut legacy,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/set_config_option",
+                "params": { "sessionId": sid, "configId": "mode", "value": "code" }
+            }),
+        );
+        assert_eq!(escalate[0]["error"]["code"], -32602);
+        assert_eq!(
+            super::prompt_sandbox(&legacy, &sid),
+            vyane_core::Sandbox::ReadOnly
+        );
+    }
+
+    #[test]
+    fn real_harness_rejects_unenforced_permission_policies() {
+        for (harness, sandbox, permission, needle) in [
+            (
+                "claude-code",
+                None,
+                crate::cli::AcpPermissionArg::Ask,
+                "--permission ask",
+            ),
+            (
+                "claude-code",
+                Some(crate::cli::SandboxArg::Write),
+                crate::cli::AcpPermissionArg::Ask,
+                "--permission ask",
+            ),
+            (
+                "claude-code",
+                Some(crate::cli::SandboxArg::Write),
+                crate::cli::AcpPermissionArg::Deny,
+                "--permission deny",
+            ),
+            (
+                "claude-code",
+                Some(crate::cli::SandboxArg::ReadOnly),
+                crate::cli::AcpPermissionArg::Deny,
+                "--permission deny",
+            ),
+            (
+                "auto",
+                None,
+                crate::cli::AcpPermissionArg::Ask,
+                "--permission ask",
+            ),
+            (
+                "auto",
+                Some(crate::cli::SandboxArg::Write),
+                crate::cli::AcpPermissionArg::Deny,
+                "--permission deny",
+            ),
+        ] {
+            let args = super::AcpArgs {
+                harness: Some(harness.into()),
+                sandbox,
+                permission: Some(permission),
+                ..Default::default()
+            };
+            let err = super::Gates::from_args_and_env(None, &args)
+                .err()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected failure for harness={harness} sandbox={sandbox:?} permission={permission:?}"
+                    )
+                });
+            assert!(
+                err.to_string().contains(needle),
+                "unexpected error for harness={harness}: {err}"
+            );
+        }
+
+        // Stub mode still allows ask and deny explicitly.
+        for permission in [
+            crate::cli::AcpPermissionArg::Ask,
+            crate::cli::AcpPermissionArg::Deny,
+            crate::cli::AcpPermissionArg::Auto,
+        ] {
+            let stub_args = super::AcpArgs {
+                stub: true,
+                permission: Some(permission),
+                ..Default::default()
+            };
+            assert!(super::Gates::from_args_and_env(None, &stub_args).is_ok());
         }
     }
 }
