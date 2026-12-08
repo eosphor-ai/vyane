@@ -49,6 +49,11 @@ pub enum Command {
         long_about = "Split one task into subtasks and run them layer by layer through the service decomposition runner. Without --plan-json or --plan-file, one planner step on --planner (or --target) proposes the plan. With a plan, no planner step runs. Every plan is checked strictly before any subtask runs: malformed JSON, an empty plan, an empty, duplicated, or disallowed subtask name, an unknown or cyclic dependency, and a plan over --max-subtasks (1 through 16) or --max-layers (1 through 8) are rejected. Subtasks in one layer run concurrently up to --max-concurrency (1 through 8). When a subtask fails, later layers do not start. With --synthesizer, one merge step combines the subtask results after every layer succeeds. By default each subtask prompt includes the output of its direct dependencies. --no-dependency-context keeps every subtask prompt to its own instructions. --dry-run checks a supplied plan and prints its layers without reading configuration, opening runtime storage, or calling a model; it requires --plan-json or --plan-file. Rejected input exits 2 and does not open runtime storage. A run that finishes with a failed subtask or merge step exits 1. --json prints one vyane-decompose.v1 document. The task and subtask instructions are not included in the output."
     )]
     Decompose(DecomposeArgs),
+    /// Run an opt-in bounded review, consensus, or debate collaboration.
+    #[command(
+        long_about = "Run one task through a bounded collaboration session. Each round calls every --participant in the order given, and each reply must end with a VERDICT line of continue, consensus, or stopped. review converges on the first consensus verdict and accepts one participant. consensus and debate need at least two participants and converge only when every participant returns consensus in the same round. A stopped verdict ends the session at once and no later participant is called. Participants are provider/model pairs (or target:provider/model) resolved from configuration to one direct HTTP target; a profile name, a harness-backed target, an unknown provider, or a duplicated participant is rejected before any model call. At most four participants are accepted. --max-rounds is from 1 through 16 and defaults to 4. By default later rounds include bounded summaries of earlier replies; --no-round-context keeps every prompt to the task. Every turn runs with a read-only sandbox. --dry-run checks the task, limits, and participants and builds the session in memory: it reads configuration but calls no model and opens no runtime storage. Rejected input exits 2. A run that converges exits 0. A run that ends stopped, reaches the round limit, or fails exits 1. Ctrl-C cancels the run and exits 130. --json prints one vyane-collaborate.v1 document. The task and prompts are not included in the output."
+    )]
+    Collaborate(CollaborateArgs),
     /// Show recent run ledger records.
     History(HistoryArgs),
     /// Export the live run ledger as CSV, JSON, or Markdown.
@@ -1824,6 +1829,50 @@ pub struct DecomposeArgs {
     pub max_concurrency: Option<usize>,
 
     /// Emit one vyane-decompose.v1 JSON document.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Collaboration pattern accepted by `vyane collaborate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CollaboratePattern {
+    /// Converge on the first consensus verdict. One participant is enough.
+    Review,
+    /// Converge when every participant agrees in the same round.
+    Consensus,
+    /// Like consensus, framed as an exchange of positions.
+    Debate,
+}
+
+/// Arguments for `vyane collaborate`.
+#[derive(Debug, Args)]
+pub struct CollaborateArgs {
+    /// Task sent to every participant. It is not printed.
+    #[arg(value_name = "TASK")]
+    pub task: String,
+
+    /// Collaboration pattern.
+    #[arg(long, value_enum, default_value = "review")]
+    pub pattern: CollaboratePattern,
+
+    /// Participant as provider/model. Repeatable, called in the order given.
+    #[arg(long = "participant", value_name = "TARGET", required = true)]
+    pub participants: Vec<String>,
+
+    /// Rounds to allow, from 1 through 16.
+    #[arg(long, value_name = "N", default_value_t = 4)]
+    pub max_rounds: u32,
+
+    /// Keep every prompt to the task.
+    /// When omitted, later rounds include bounded summaries of earlier replies.
+    #[arg(long)]
+    pub no_round_context: bool,
+
+    /// Check the task, limits, and participants. Calls no model and opens no storage.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Emit one vyane-collaborate.v1 JSON document.
     #[arg(long)]
     pub json: bool,
 }
