@@ -44,6 +44,11 @@ pub enum Command {
         long_about = "Ask two to eight participants for bounded stances and print the consensus verdict. The service roundtable runner checks the topic, participant ids, round count, and quorum. A topic that is empty or not allowed, fewer than two participants, more than eight, a duplicated id, or a round count outside 1 through 8 is rejected. Quorum must be from 1 through the participant count; omit it to require every participant. --threshold is an alias of --quorum. Rejected input exits 2 and does not open runtime storage. Without --ballot, each turn is dispatched through the configured runtime. With --ballot, stances are read from id=stance:reason in order, configuration is not read, and runtime storage is not opened. --json prints one vyane-roundtable.v1 document. The topic is not included in the output."
     )]
     Roundtable(RoundtableArgs),
+    /// Split one task into a layered plan and run it (opt-in).
+    #[command(
+        long_about = "Split one task into subtasks and run them layer by layer through the service decomposition runner. Without --plan-json or --plan-file, one planner step on --planner (or --target) proposes the plan. With a plan, no planner step runs. Every plan is checked strictly before any subtask runs: malformed JSON, an empty plan, an empty, duplicated, or disallowed subtask name, an unknown or cyclic dependency, and a plan over --max-subtasks (1 through 16) or --max-layers (1 through 8) are rejected. Subtasks in one layer run concurrently up to --max-concurrency (1 through 8). When a subtask fails, later layers do not start. With --synthesizer, one merge step combines the subtask results after every layer succeeds. --dry-run checks a supplied plan and prints its layers without reading configuration, opening runtime storage, or calling a model; it requires --plan-json or --plan-file. Rejected input exits 2 and does not open runtime storage. A run that finishes with a failed subtask or merge step exits 1. --json prints one vyane-decompose.v1 document. The task and subtask instructions are not included in the output."
+    )]
+    Decompose(DecomposeArgs),
     /// Show recent run ledger records.
     History(HistoryArgs),
     /// Export the live run ledger as CSV, JSON, or Markdown.
@@ -1766,6 +1771,54 @@ pub struct RoundtableArgs {
     pub ballot: Vec<String>,
 
     /// Emit one vyane-roundtable.v1 JSON document.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `vyane decompose`.
+#[derive(Debug, Args)]
+pub struct DecomposeArgs {
+    /// Task to decompose. Required unless a plan is supplied. It is not printed.
+    #[arg(value_name = "TASK")]
+    pub task: Option<String>,
+
+    /// Target that runs each subtask: a profile, provider/model, or auto.
+    #[arg(long, value_name = "TARGET", required_unless_present = "dry_run")]
+    pub target: Option<String>,
+
+    /// Target that proposes the plan. Defaults to --target.
+    #[arg(long, value_name = "TARGET")]
+    pub planner: Option<String>,
+
+    /// Target that merges the subtask results. Omitted means no merge step.
+    #[arg(long, value_name = "TARGET")]
+    pub synthesizer: Option<String>,
+
+    /// Decomposition plan as JSON. Skips the planner step.
+    #[arg(long, value_name = "JSON", conflicts_with = "plan_file")]
+    pub plan_json: Option<String>,
+
+    /// File holding a decomposition plan as JSON. Skips the planner step.
+    #[arg(long, value_name = "PATH")]
+    pub plan_file: Option<PathBuf>,
+
+    /// Check a supplied plan and print its layers. Calls no model and opens no storage.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Most subtasks a plan may have, from 1 through 16.
+    #[arg(long, value_name = "N")]
+    pub max_subtasks: Option<usize>,
+
+    /// Most execution layers a plan may have, from 1 through 8.
+    #[arg(long, value_name = "N")]
+    pub max_layers: Option<usize>,
+
+    /// Subtasks run at once within one layer, from 1 through 8.
+    #[arg(long, value_name = "N")]
+    pub max_concurrency: Option<usize>,
+
+    /// Emit one vyane-decompose.v1 JSON document.
     #[arg(long)]
     pub json: bool,
 }

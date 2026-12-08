@@ -23,6 +23,7 @@ mod daemon_agent;
 mod daemon_client;
 mod daemon_goal;
 mod daemon_workflow;
+mod decompose_cmd;
 mod dispatch_events;
 mod export;
 mod factory;
