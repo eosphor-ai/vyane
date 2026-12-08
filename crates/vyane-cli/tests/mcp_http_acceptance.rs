@@ -179,7 +179,7 @@ fn mcp_http_loopback_end_to_end_initialize_tools_origin_and_body_cap() {
     assert_eq!(status, 200, "body={body}");
     let parsed: Value = serde_json::from_str(&body).unwrap();
     let tools = parsed["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 14, "{parsed}");
+    assert_eq!(tools.len(), 15, "{parsed}");
     assert!(
         tools.iter().any(|tool| tool["name"] == "vyane_roundtable"),
         "{parsed}"

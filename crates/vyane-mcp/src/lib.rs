@@ -4,18 +4,22 @@
 //! consensus, history, session, and static diagnostic operations as callable tools.
 //!
 //! The server is transport-agnostic: it wraps a [`vyane_service::VyaneService`]
-//! and registers eleven base tools (`vyane_dispatch`, `vyane_broadcast`,
-//! `vyane_roundtable`, `vyane_history`, `vyane_sessions`, `vyane_session_inspect`,
-//! `vyane_route`, `vyane_check`, `vyane_workflow_plan`, `vyane_feedback`, and
-//! `vyane_outcomes`). `vyane_roundtable` runs the service roundtable runner over
-//! two to eight `id=provider/model` targets. It does not accept a workdir, a
-//! host path, or a caller-supplied stance prompt. `vyane_check` accepts an
+//! and registers twelve base tools (`vyane_dispatch`, `vyane_broadcast`,
+//! `vyane_roundtable`, `vyane_decompose`, `vyane_history`, `vyane_sessions`,
+//! `vyane_session_inspect`, `vyane_route`, `vyane_check`, `vyane_workflow_plan`,
+//! `vyane_feedback`, and `vyane_outcomes`). `vyane_roundtable` runs the service
+//! roundtable runner over two to eight `id=provider/model` targets. It does not
+//! accept a workdir, a host path, or a caller-supplied stance prompt.
+//! `vyane_decompose` runs the service decomposition runner over a supplied plan
+//! or a planner target. Arguments and a supplied plan are checked before any
+//! step runs, `dry_run` returns the layer preview without calling a model, and
+//! the result never contains the task or subtask instructions. `vyane_check` accepts an
 //! optional `include_capabilities` flag that appends a path-free runtime
 //! capability summary (host sandbox backends, rules-manifest counts and digest,
 //! per-profile transport identity) to the static report. An embedding process
 //! may inject an authenticated [`WorkflowControl`] port to add workflow
 //! submit/status/cancel without giving this crate daemon discovery or
-//! credentials. The `vyane mcp` CLI injects that port and exposes fourteen tools.
+//! credentials. The `vyane mcp` CLI injects that port and exposes fifteen tools.
 //!
 //! ## Tool result contract
 //!
@@ -64,14 +68,19 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use vyane_core::{ErrorKind, RunStatus, VyaneError};
+use vyane_router::{DecompositionLimits, DecompositionPlan, Subtask};
 use vyane_service::{
-    BroadcastParams, DEFAULT_OUTCOME_GROUP_BY, DIAGNOSTIC_MAX_OUTPUT_BYTES, DiagnosticError,
-    DiagnosticErrorKind, DispatchParams, HistoryFilter, MAX_ROUNDTABLE_TOPIC_BYTES,
+    BroadcastParams, DEFAULT_DECOMPOSE_CONCURRENCY, DEFAULT_OUTCOME_GROUP_BY,
+    DIAGNOSTIC_MAX_OUTPUT_BYTES, DecomposeError, DecomposePlanSource, DecomposeReport,
+    DecomposeRequest, DecomposeRequestError, DecomposeRunner, DecomposeStatus, DecomposeStepFault,
+    DecomposeTarget, DiagnosticError, DiagnosticErrorKind, DispatchParams, HistoryFilter,
+    MAX_DECOMPOSE_CONCURRENCY, MAX_DECOMPOSE_TASK_BYTES, MAX_ROUNDTABLE_TOPIC_BYTES,
     MAX_SERVICE_ROUNDTABLE_PARTICIPANTS, MAX_SERVICE_ROUNDTABLE_ROUNDS, ParticipantStatus,
     RoundTranscript, RoundtableConsensusState, RoundtableError, RoundtableOutcome,
     RoundtableParticipant, RoundtableRequest, RoundtableRequestError, RoundtableRunError,
-    RoundtableRunner, RoutePreviewParams, RunView, ServiceRoundtableExecutor, SessionView,
-    VyaneService, parse_outcome_group_by,
+    RoundtableRunner, RoutePreviewParams, RunView, ServiceDecomposeExecutor,
+    ServiceRoundtableExecutor, SessionView, SubtaskOutcome, SubtaskStatus, VyaneService,
+    parse_outcome_group_by,
 };
 use vyane_workflow::{
     WORKFLOW_PLAN_MAX_PROMPT_BYTES, WORKFLOW_PLAN_MAX_ROUTE_VALUES, WORKFLOW_PLAN_MAX_SYSTEM_BYTES,
@@ -84,7 +93,7 @@ use vyane_workflow::{
 const BASE_SERVER_INSTRUCTIONS: &str = "Vyane multi-model dispatch server. \
     Use vyane_dispatch to run a task against a configured target (profile name, provider/model, or auto), \
     vyane_broadcast to fan one task out to several targets concurrently, \
-    vyane_roundtable to collect bounded stances from two to eight id=provider/model targets and return a consensus verdict without the topic, \
+    vyane_roundtable to collect bounded stances from two to eight id=provider/model targets and return a consensus verdict without the topic,     vyane_decompose to run a supplied or planner-produced plan in dependency layers (dry_run=true validates a plan and previews its layers without calling a model; the task and subtask instructions are never returned), \
     vyane_history to query the run ledger, vyane_sessions to list saved sessions, \
     vyane_session_inspect to inspect one saved session without transcript or native binding details, \
     vyane_route to preview deterministic routing, and vyane_check for a static-only redacted config check (include_capabilities=true adds path-free sandbox, rules-manifest, and transport capability summaries). \
@@ -93,7 +102,7 @@ const BASE_SERVER_INSTRUCTIONS: &str = "Vyane multi-model dispatch server. \
     A result with operation_status=completed is final even when detail_omitted=true; use its run receipt and never retry it as an execution failure.";
 
 const WORKFLOW_SERVER_INSTRUCTIONS: &str = "Vyane multi-model dispatch and durable workflow server. \
-    The execution, history, session, route, check, feedback, outcomes, and roundtable tools retain their base contracts. \
+    The execution, history, session, route, check, feedback, outcomes, roundtable, and decompose tools retain their base contracts. \
     Use vyane_workflow_plan for static compilation without execution; it returns supplied prompts, system text, and workdirs. \
     Use vyane_workflow_submit with a caller-owned canonical UUIDv7 and bounded source bundle; \
     use workflow status before retrying an outcome_unknown submission, and workflow cancel for idempotent cancellation. \
@@ -402,6 +411,89 @@ pub struct RoundtableArgs {
     #[serde(default)]
     #[schemars(range(min = 1, max = 8))]
     pub converge_threshold: Option<u32>,
+}
+
+/// Arguments for `vyane_decompose`.
+///
+/// Host paths, workdirs, sandbox levels, and a caller-supplied system prompt
+/// are not fields of this object. Every step runs read-only.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecomposeArgs {
+    /// Original task. Required unless `plan` is set. It is used in the planner
+    /// and merge prompts and is never returned. At most 65536 UTF-8 bytes.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 65536))]
+    pub task: Option<String>,
+    /// Worker target for every subtask: a profile name or `provider/model`.
+    /// Required unless `dry_run` is true. At most 128 bytes, no whitespace.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 128))]
+    pub target: Option<String>,
+    /// Planner target when no `plan` is supplied. Omitted means `target`.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 128))]
+    pub planner: Option<String>,
+    /// Target for one merge step after every subtask succeeds.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 128))]
+    pub synthesizer: Option<String>,
+    /// Caller-supplied plan. When set, no planner step runs.
+    #[serde(default)]
+    pub plan: Option<DecomposePlanArgs>,
+    /// Validate `plan` and return the layer preview without running any step.
+    /// Requires `plan`.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Subtask cap, from 1 through 16. Omitted means 16.
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 16))]
+    pub max_subtasks: Option<usize>,
+    /// Dependency layer cap, from 1 through 8. Omitted means 8.
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 8))]
+    pub max_layers: Option<usize>,
+    /// Subtasks in flight at once within one layer, from 1 through 8.
+    /// Omitted means 4.
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 8))]
+    pub max_concurrency: Option<usize>,
+}
+
+/// A decomposition plan supplied by the caller.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecomposePlanArgs {
+    /// Accepted so a saved plan can be passed back; ignored.
+    #[serde(default)]
+    pub should_decompose: Option<bool>,
+    /// Subtasks, run in dependency layers.
+    #[schemars(length(min = 1, max = 16))]
+    pub subtasks: Vec<DecomposeSubtaskArgs>,
+    /// Accepted so a saved plan can be passed back; ignored and never returned.
+    #[serde(default)]
+    #[schemars(length(max = 65536))]
+    pub raw_response: Option<String>,
+}
+
+/// One subtask of a supplied plan.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecomposeSubtaskArgs {
+    /// Short unique name used by `depends_on`. At most 128 UTF-8 bytes.
+    #[schemars(length(min = 1, max = 128))]
+    pub name: String,
+    /// Instructions for this subtask. Never returned. At most 16384 UTF-8 bytes.
+    #[schemars(length(min = 1, max = 16384))]
+    pub task: String,
+    /// Provider hint. Omitted means `auto`. Every subtask runs on `target`.
+    #[serde(default)]
+    #[schemars(length(max = 128))]
+    pub provider: Option<String>,
+    /// Names that must finish first. At most 16 entries.
+    #[serde(default)]
+    #[schemars(length(max = 16), inner(length(min = 1, max = 128)))]
+    pub depends_on: Vec<String>,
 }
 
 /// Arguments for `vyane_history`.
@@ -780,6 +872,60 @@ struct RoundtableReceipt {
 }
 
 #[derive(Serialize)]
+struct DecomposePreviewOutput {
+    schema: &'static str,
+    mode: &'static str,
+    status: &'static str,
+    plan_source: DecomposePlanSource,
+    subtask_count: usize,
+    layer_count: usize,
+    layers: Vec<Vec<String>>,
+    subtasks: Vec<DecomposePreviewEntry>,
+}
+
+#[derive(Serialize)]
+struct DecomposePreviewEntry {
+    name: String,
+    layer: usize,
+    provider: String,
+    depends_on: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct DecomposeToolOutput<'a> {
+    schema: &'static str,
+    mode: &'static str,
+    operation_status: &'static str,
+    status: DecomposeStatus,
+    plan_source: DecomposePlanSource,
+    layer_count: usize,
+    completed_layers: usize,
+    layers: &'a [Vec<String>],
+    subtasks: &'a [SubtaskOutcome],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    synthesis_fault: Option<DecomposeStepFault>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    merged_output: Option<&'a str>,
+    detail_omitted: bool,
+}
+
+#[derive(Serialize)]
+struct DecomposeReceipt {
+    schema: &'static str,
+    mode: &'static str,
+    operation_status: &'static str,
+    status: DecomposeStatus,
+    plan_source: DecomposePlanSource,
+    layer_count: usize,
+    completed_layers: usize,
+    subtask_count: usize,
+    failed_subtask_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    synthesis_fault: Option<DecomposeStepFault>,
+    detail_omitted: bool,
+}
+
+#[derive(Serialize)]
 struct ToolErrorEnvelope {
     status: &'static str,
     error: SafeToolError,
@@ -1099,6 +1245,36 @@ impl VyaneMcpServer {
         match RoundtableRunner::new(executor).run(request, cancel).await {
             Ok(outcome) => Ok(roundtable_success_json(&outcome)),
             Err(error) => Ok(error_json(roundtable_public_error(error))),
+        }
+    }
+
+    /// Split one task into dependency layers and run them.
+    ///
+    /// Every argument and a supplied plan are checked before any step runs.
+    /// `dry_run` stops after that check and never calls a model. The task,
+    /// subtask instructions, and planner reply are not part of the result.
+    #[tool(
+        description = "Run an opt-in layered decomposition. Supply a plan (subtasks with name, task, optional provider hint and depends_on) or a task for a planner target; every subtask runs read-only on target, layer by layer, and a synthesizer may merge the results. dry_run=true with a plan validates it and returns the layer preview without calling any model. Invalid, cyclic, or oversized plans are rejected before any step. The task and subtask instructions are never returned. Returns operation_status=completed with status completed, subtask_failed, synthesis_failed, or cancelled, or a receipt with detail_omitted=true when outputs exceed the tool budget. Never retry a completed receipt.",
+        input_schema = rmcp::handler::server::tool::schema_for_type::<DecomposeArgs>()
+    )]
+    async fn vyane_decompose(
+        &self,
+        arguments: JsonObject,
+        cancel: CancellationToken,
+    ) -> Result<CallToolResult, McpError> {
+        let args: DecomposeArgs = match parse_arguments(arguments) {
+            Ok(args) => args,
+            Err(error) => return Ok(error_json(error)),
+        };
+        let (request, source) = match decompose_check(args) {
+            Ok(DecomposeChecked::Preview(preview)) => return Ok(success_json(&preview)),
+            Ok(DecomposeChecked::Run { request, source }) => (request, source),
+            Err(error) => return Ok(error_json(error)),
+        };
+        let executor = ServiceDecomposeExecutor::new(&self.service, cancel.clone());
+        match DecomposeRunner::new(executor).run(*request, cancel).await {
+            Ok(report) => Ok(decompose_success_json(&report)),
+            Err(error) => Ok(error_json(decompose_public_error(error, source))),
         }
     }
 
@@ -1902,6 +2078,287 @@ fn roundtable_success_json(outcome: &RoundtableOutcome) -> CallToolResult {
     execution_success_json(&payload, &receipt)
 }
 
+const DECOMPOSE_SCHEMA: &str = "vyane-decompose.v1";
+
+/// Task used in the merge prompt when a plan is supplied without a task.
+const SUPPLIED_PLAN_TASK: &str = "Combine the results of the supplied decomposition plan.";
+
+enum DecomposeChecked {
+    Preview(DecomposePreviewOutput),
+    Run {
+        request: Box<DecomposeRequest>,
+        source: DecomposePlanSource,
+    },
+}
+
+/// Check every argument and a supplied plan. Nothing here calls the service.
+fn decompose_check(args: DecomposeArgs) -> std::result::Result<DecomposeChecked, SafeToolError> {
+    let max_subtasks = decompose_bound(
+        args.max_subtasks,
+        DecompositionLimits::DEFAULT_MAX_SUBTASKS,
+        DecompositionLimits::DEFAULT_MAX_SUBTASKS,
+        "max_subtasks must be from 1 through 16",
+    )?;
+    let max_layers = decompose_bound(
+        args.max_layers,
+        DecompositionLimits::DEFAULT_MAX_LAYERS,
+        DecompositionLimits::DEFAULT_MAX_LAYERS,
+        "max_layers must be from 1 through 8",
+    )?;
+    let max_concurrency = decompose_bound(
+        args.max_concurrency,
+        DEFAULT_DECOMPOSE_CONCURRENCY,
+        MAX_DECOMPOSE_CONCURRENCY,
+        "max_concurrency must be from 1 through 8",
+    )?;
+    let limits = DecompositionLimits::default()
+        .with_max_subtasks(max_subtasks)
+        .with_max_layers(max_layers);
+    let target = decompose_target(args.target)?;
+    let planner = decompose_target(args.planner)?;
+    let synthesizer = decompose_target(args.synthesizer)?;
+    if let Some(task) = &args.task {
+        if task.trim().is_empty() {
+            return Err(decompose_request_error(DecomposeRequestError::EmptyTask));
+        }
+        if task.len() > MAX_DECOMPOSE_TASK_BYTES {
+            return Err(decompose_request_error(DecomposeRequestError::TaskTooLong));
+        }
+    }
+    let plan = args.plan.map(decomposition_plan);
+    let layers = plan
+        .as_ref()
+        .map(|plan| decompose_layers(plan, &limits))
+        .transpose()?;
+
+    if args.dry_run {
+        let Some(layers) = layers else {
+            return Err(SafeToolError::invalid_argument("dry_run requires a plan"));
+        };
+        return Ok(DecomposeChecked::Preview(decompose_preview(layers)));
+    }
+
+    let Some(worker) = target else {
+        return Err(SafeToolError::invalid_argument(
+            "decompose requires a target unless dry_run is true",
+        ));
+    };
+    let (request, source) = match plan {
+        Some(plan) => {
+            let task = args.task.unwrap_or_else(|| SUPPLIED_PLAN_TASK.to_owned());
+            (
+                DecomposeRequest::with_plan(task, plan, worker),
+                DecomposePlanSource::Provided,
+            )
+        }
+        None => {
+            let Some(task) = args.task else {
+                return Err(SafeToolError::invalid_argument(
+                    "decompose requires a task unless a plan is supplied",
+                ));
+            };
+            let planner = planner.unwrap_or_else(|| worker.clone());
+            (
+                DecomposeRequest::with_planner(task, planner, worker)
+                    .with_planner_max_subtasks(max_subtasks),
+                DecomposePlanSource::Planner,
+            )
+        }
+    };
+    let mut request = request
+        .with_limits(limits)
+        .with_max_concurrency(max_concurrency);
+    if let Some(synthesizer) = synthesizer {
+        request = request.with_synthesizer(synthesizer);
+    }
+    Ok(DecomposeChecked::Run {
+        request: Box::new(request),
+        source,
+    })
+}
+
+/// `None` means `default`. Zero and values above `max` are rejected.
+fn decompose_bound(
+    value: Option<usize>,
+    default: usize,
+    max: usize,
+    message: &'static str,
+) -> std::result::Result<usize, SafeToolError> {
+    match value {
+        None => Ok(default),
+        Some(value) if (1..=max).contains(&value) => Ok(value),
+        Some(_) => Err(SafeToolError::invalid_argument(message)),
+    }
+}
+
+fn decompose_target(
+    selector: Option<String>,
+) -> std::result::Result<Option<DecomposeTarget>, SafeToolError> {
+    selector
+        .map(|selector| DecomposeTarget::new(selector).map_err(decompose_request_error))
+        .transpose()
+}
+
+fn decomposition_plan(args: DecomposePlanArgs) -> DecompositionPlan {
+    DecompositionPlan {
+        should_decompose: true,
+        subtasks: args
+            .subtasks
+            .into_iter()
+            .map(|subtask| {
+                let mut converted = Subtask::new(subtask.name, subtask.task);
+                if let Some(provider) = subtask.provider {
+                    converted.provider = provider;
+                }
+                converted.depends_on = subtask.depends_on;
+                converted
+            })
+            .collect(),
+        raw_response: String::new(),
+    }
+}
+
+/// Strict validation with in-layer name order, matching the runner.
+fn decompose_layers(
+    plan: &DecompositionPlan,
+    limits: &DecompositionLimits,
+) -> std::result::Result<Vec<Vec<Subtask>>, SafeToolError> {
+    let layers = plan
+        .validate_with_limits(limits)
+        .map_err(|error| decompose_invalid_plan(error.as_str()))?;
+    Ok(layers
+        .into_iter()
+        .map(|mut layer| {
+            layer.sort_by(|left, right| left.name.cmp(&right.name));
+            layer
+        })
+        .collect())
+}
+
+fn decompose_preview(layers: Vec<Vec<Subtask>>) -> DecomposePreviewOutput {
+    let layer_count = layers.len();
+    let names = layers
+        .iter()
+        .map(|layer| layer.iter().map(|subtask| subtask.name.clone()).collect())
+        .collect();
+    let subtasks: Vec<DecomposePreviewEntry> = layers
+        .into_iter()
+        .enumerate()
+        .flat_map(|(index, layer)| {
+            layer.into_iter().map(move |subtask| {
+                let mut depends_on = subtask.depends_on;
+                depends_on.sort();
+                depends_on.dedup();
+                DecomposePreviewEntry {
+                    name: subtask.name,
+                    layer: index,
+                    provider: subtask.provider,
+                    depends_on,
+                }
+            })
+        })
+        .collect();
+    DecomposePreviewOutput {
+        schema: DECOMPOSE_SCHEMA,
+        mode: "dry_run",
+        status: "valid",
+        plan_source: DecomposePlanSource::Provided,
+        subtask_count: subtasks.len(),
+        layer_count,
+        layers: names,
+        subtasks,
+    }
+}
+
+/// Static message per validation category. The rejected plan is never quoted.
+fn decompose_invalid_plan(code: &str) -> SafeToolError {
+    let message = match code {
+        "empty_plan" => "decomposition plan is invalid (empty_plan)",
+        "too_many_subtasks" => "decomposition plan is invalid (too_many_subtasks)",
+        "too_many_layers" => "decomposition plan is invalid (too_many_layers)",
+        "empty_subtask_name" => "decomposition plan is invalid (empty_subtask_name)",
+        "subtask_name_too_long" => "decomposition plan is invalid (subtask_name_too_long)",
+        "subtask_name_control_char" => "decomposition plan is invalid (subtask_name_control_char)",
+        "duplicate_subtask_name" => "decomposition plan is invalid (duplicate_subtask_name)",
+        "empty_subtask_task" => "decomposition plan is invalid (empty_subtask_task)",
+        "subtask_task_too_long" => "decomposition plan is invalid (subtask_task_too_long)",
+        "self_dependency" => "decomposition plan is invalid (self_dependency)",
+        "too_many_dependencies" => "decomposition plan is invalid (too_many_dependencies)",
+        "unknown_dependency" => "decomposition plan is invalid (unknown_dependency)",
+        "cyclic_dependency" => "decomposition plan is invalid (cyclic_dependency)",
+        _ => "decomposition plan is invalid",
+    };
+    SafeToolError::invalid_argument(message)
+}
+
+fn decompose_request_error(error: DecomposeRequestError) -> SafeToolError {
+    let message = match error {
+        DecomposeRequestError::EmptyTask => "decomposition task is empty",
+        DecomposeRequestError::TaskTooLong => "decomposition task is too long",
+        DecomposeRequestError::InvalidTarget => "decomposition target is empty or not allowed",
+        DecomposeRequestError::InvalidConcurrency => "max_concurrency must be from 1 through 8",
+        DecomposeRequestError::InvalidMaxSubtasks => "max_subtasks must be from 1 through 16",
+        _ => "decomposition request is invalid",
+    };
+    SafeToolError::invalid_argument(message)
+}
+
+fn decompose_public_error(error: DecomposeError, source: DecomposePlanSource) -> SafeToolError {
+    match error {
+        DecomposeError::Request(error) => decompose_request_error(error),
+        DecomposeError::InvalidPlan { code } => match source {
+            DecomposePlanSource::Provided => decompose_invalid_plan(code),
+            _ => SafeToolError {
+                code: PublicErrorCode::Internal,
+                message: "decomposition planner returned an invalid plan",
+            },
+        },
+        DecomposeError::Planner(DecomposeStepFault::Cancelled) | DecomposeError::Cancelled => {
+            SafeToolError::from_kind(ErrorKind::Cancelled)
+        }
+        DecomposeError::Planner(_) => SafeToolError {
+            code: PublicErrorCode::Internal,
+            message: "decomposition planner failed",
+        },
+        _ => SafeToolError::from_kind(ErrorKind::Other),
+    }
+}
+
+fn decompose_success_json(report: &DecomposeReport) -> CallToolResult {
+    let payload = DecomposeToolOutput {
+        schema: DECOMPOSE_SCHEMA,
+        mode: "run",
+        operation_status: "completed",
+        status: report.status,
+        plan_source: report.plan_source,
+        layer_count: report.layers.len(),
+        completed_layers: report.completed_layers,
+        layers: &report.layers,
+        subtasks: &report.subtasks,
+        synthesis_fault: report.synthesis_fault,
+        merged_output: report.merged_output.as_deref(),
+        detail_omitted: false,
+    };
+    let receipt = DecomposeReceipt {
+        schema: DECOMPOSE_SCHEMA,
+        mode: "run",
+        operation_status: "completed",
+        status: report.status,
+        plan_source: report.plan_source,
+        layer_count: report.layers.len(),
+        completed_layers: report.completed_layers,
+        subtask_count: report.subtasks.len(),
+        failed_subtask_count: report
+            .subtasks
+            .iter()
+            .filter(|outcome| matches!(outcome.status, SubtaskStatus::Failed(_)))
+            .count(),
+        synthesis_fault: report.synthesis_fault,
+        detail_omitted: true,
+    };
+    execution_success_json(&payload, &receipt)
+}
+
 fn validate_broadcast_targets(raw: &str) -> std::result::Result<(), SafeToolError> {
     if raw.len() > MAX_BROADCAST_TARGETS_BYTES {
         return Err(SafeToolError::invalid_argument(
@@ -2458,6 +2915,17 @@ mod tests {
         assert!(serde_json::from_str::<HistoryArgs>(r#"{"surprise":true}"#).is_err());
         assert!(serde_json::from_str::<RouteArgs>(r#"{"task":"hi","surprise":true}"#).is_err());
         assert!(serde_json::from_str::<CheckArgs>(r#"{"surprise":true}"#).is_err());
+        assert!(serde_json::from_str::<DecomposeArgs>(r#"{"surprise":true}"#).is_err());
+        assert!(
+            serde_json::from_str::<DecomposeArgs>(
+                r#"{"plan":{"subtasks":[{"name":"a","task":"t","workdir":"x"}]}}"#,
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<DecomposeArgs>(r#"{"plan":{"subtasks":[],"extra":1}}"#,)
+                .is_err()
+        );
     }
 
     #[test]
@@ -3107,7 +3575,7 @@ mod tests {
             <() as rmcp::ServiceExt<rmcp::RoleClient>>::serve((), client_transport).await?;
 
         let tools = client.list_all_tools().await?;
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
         for tool in &tools {
             let expected = match tool.name.as_ref() {
                 "vyane_dispatch" => rmcp::handler::server::tool::schema_for_type::<
@@ -3130,6 +3598,9 @@ mod tests {
                 >(),
                 "vyane_roundtable" => rmcp::handler::server::tool::schema_for_type::<
                     rmcp::handler::server::wrapper::Parameters<RoundtableArgs>,
+                >(),
+                "vyane_decompose" => rmcp::handler::server::tool::schema_for_type::<
+                    rmcp::handler::server::wrapper::Parameters<DecomposeArgs>,
                 >(),
                 "vyane_check" => rmcp::handler::server::tool::schema_for_type::<
                     rmcp::handler::server::wrapper::Parameters<CheckArgs>,

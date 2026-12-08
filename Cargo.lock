@@ -2608,6 +2608,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "vyane-core",
+ "vyane-router",
  "vyane-service",
  "vyane-workflow",
 ]
