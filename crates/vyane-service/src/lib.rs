@@ -52,6 +52,14 @@
 //! 12. **Opt-in durable wake service** — [`DurableWakeService`] composes wake
 //!     policy persistence, bounded retries, and crash-safe dead-letter replay
 //!     without running background tasks during ordinary dispatch.
+//! 13. **Opt-in collaboration runner** — [`CollaborationRunner`] drives
+//!     review, consensus, and debate through [`CollaborationExecutor`].
+//!     The task and the participant list are checked before any turn.
+//!     Later rounds can include a bounded summary of earlier replies unless
+//!     [`CollaborationRequest::round_context`] turns that off.
+//!     [`ServiceCollaborationExecutor`] sends each turn through
+//!     [`VyaneService::dispatch`] in a read-only sandbox and accepts only a
+//!     closed final verdict line. Ordinary dispatch does not collaborate.
 //!
 //! The CLI is now a thin assembler: it parses arguments, calls into this crate,
 //! and formats output. The REST API and MCP server will do the same, sharing
@@ -66,6 +74,7 @@ mod agent_supervisor;
 mod approval_fsm;
 mod broadcast_compare;
 mod codex_sandbox_orphans;
+mod collab;
 mod config;
 mod decompose;
 mod diagnostics;
@@ -139,6 +148,14 @@ pub use codex_sandbox_orphans::{
     DEFAULT_WARN_AFTER_SECONDS as SANDBOX_ORPHAN_WARN_AFTER_SECONDS,
     SCHEMA as CODEX_SANDBOX_ORPHANS_SCHEMA, SubjectUid, render_sandbox_orphan_report,
     scan_codex_sandbox_orphans,
+};
+pub use collab::{
+    CollaborationExecutor, CollaborationRequest, CollaborationResult, CollaborationRunError,
+    CollaborationRunner, CollaborationStepInput, CollaborationStepOutput, CollaborationTurnOutput,
+    DEFAULT_COLLABORATION_STEP_TIMEOUT_SECS, MAX_COLLABORATION_PRIOR_ENTRY_BYTES,
+    MAX_COLLABORATION_RESPONSE_BYTES, MAX_COLLABORATION_ROUND_CONTEXT_BYTES,
+    MAX_COLLABORATION_STEP_TIMEOUT_SECS, MAX_COLLABORATION_TASK_BYTES,
+    ServiceCollaborationExecutor, parse_round_outcome,
 };
 pub use config::{LoadedConfig, Runtime, StoragePaths, load_config};
 pub use decompose::{
