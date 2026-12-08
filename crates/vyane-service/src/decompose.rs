@@ -9,9 +9,10 @@
 //! subtask steps.
 //!
 //! Subtasks run layer by layer. Subtasks in one layer run concurrently up to a
-//! bounded limit and are reported in subtask-name order. A subtask prompt is
-//! exactly that subtask's own instructions unless the request opts into
-//! bounded upstream dependency context. When any subtask in a layer fails,
+//! bounded limit and are reported in subtask-name order. A subtask prompt
+//! includes bounded output from each direct dependency. Call
+//! [`DecomposeRequest::with_dependency_context`] with `false` to keep every
+//! subtask on its own instructions. When any subtask in a layer fails,
 //! later layers do not start and their subtasks are reported as skipped. When
 //! every layer succeeds and a synthesizer target is set, one more step sends
 //! [`build_merge_prompt`] and its reply becomes
@@ -327,7 +328,7 @@ impl DecomposeRequest {
             synthesizer: None,
             limits: DecompositionLimits::default(),
             max_concurrency: DEFAULT_DECOMPOSE_CONCURRENCY,
-            dependency_context: false,
+            dependency_context: true,
         }
     }
 
@@ -365,9 +366,10 @@ impl DecomposeRequest {
 
     /// Append direct dependency outputs to each subtask prompt when `enabled`.
     ///
-    /// The default is `false`. A root subtask, a subtask with no `depends_on`,
-    /// and every subtask while this stays off receive exactly their own
-    /// instructions. The synthesizer prompt is not affected.
+    /// The default is `true`. Pass `false` to give every subtask exactly its
+    /// own instructions. A root subtask and a subtask with no `depends_on`
+    /// receive exactly their own instructions either way. The synthesizer
+    /// prompt is not affected.
     ///
     /// Declared dependency names are deduplicated and ordered by bytewise
     /// name (`left` before `right` even when declared in the other order).
@@ -376,7 +378,9 @@ impl DecomposeRequest {
     /// [`MAX_DECOMPOSE_DEPENDENCY_OUTPUT_BYTES`] on a UTF-8 character
     /// boundary, and the appended section is cut to
     /// [`MAX_DECOMPOSE_DEPENDENCY_CONTEXT_BYTES`]. Earlier names are kept
-    /// first. A shortened output is marked `[truncated]`.
+    /// first. A shortened output is marked `[truncated]`. A dependency is
+    /// omitted when the remaining budget cannot hold any of its text, so the
+    /// section never gains a truncation marker with an empty body.
     #[must_use]
     pub fn with_dependency_context(mut self, enabled: bool) -> Self {
         self.dependency_context = enabled;
@@ -924,8 +928,10 @@ fn skipped<'a>(
 ///
 /// Dependencies are deduplicated and ordered by bytewise name. Each output
 /// and the appended section are cut on a UTF-8 character boundary. Earlier
-/// names are kept when the context budget runs out. With the switch off, or
-/// with no dependencies, the result is exactly `subtask.task`.
+/// names are kept when the context budget runs out. A dependency whose text
+/// does not fit in the remaining budget is left out, including when the only
+/// bytes that fit are the truncation marker. With the switch off, or with no
+/// dependencies, the result is exactly `subtask.task`.
 fn subtask_prompt(
     subtask: &Subtask,
     outputs: &BTreeMap<String, String>,
@@ -994,6 +1000,10 @@ fn dependency_block(name: &str, output: &str, budget: usize) -> Option<String> {
         output,
         body_budget.min(MAX_DECOMPOSE_DEPENDENCY_OUTPUT_BYTES),
     );
+    // Header plus a truncation marker, with no copied text, is not a result.
+    if body.is_empty() {
+        return None;
+    }
     let truncated = body.len() < output.len();
     let trailer = if truncated {
         DEPENDENCY_TRUNCATED_TRAILER
@@ -1182,6 +1192,77 @@ mod tests {
         assert!(!prompt.contains('\u{FFFD}'));
         assert!(prompt.contains("\n### a\n"));
         assert!(!prompt.contains("\n### f\n"));
+    }
+
+    /// Fill `a` and `b` to the per-output cap, then size `c` so `reserve_for_d`
+    /// bytes remain under the context budget.
+    fn budget_edge_fixture(reserve_for_d: usize) -> (Subtask, BTreeMap<String, String>, usize) {
+        let max_out = super::MAX_DECOMPOSE_DEPENDENCY_OUTPUT_BYTES;
+        let mut used = super::DEPENDENCY_SECTION_HEADER.len();
+        let mut subtask = Subtask::new("join", "join");
+        let mut outputs = BTreeMap::new();
+        for name in ["a", "b"] {
+            subtask.depends_on.push((*name).to_owned());
+            outputs.insert((*name).to_owned(), "Z".repeat(max_out));
+            used +=
+                format!("\n### {name}\n").len() + max_out + super::DEPENDENCY_FULL_TRAILER.len();
+        }
+        let c_overhead = "\n### c\n".len() + super::DEPENDENCY_FULL_TRAILER.len();
+        let c_room = super::MAX_DECOMPOSE_DEPENDENCY_CONTEXT_BYTES
+            .checked_sub(used + reserve_for_d)
+            .expect("reserve fits in the context budget");
+        let c_body = c_room.checked_sub(c_overhead).expect("c fits in one block");
+        assert!(c_body >= 1 && c_body <= max_out);
+        subtask.depends_on.push("c".to_owned());
+        outputs.insert("c".to_owned(), "C".repeat(c_body));
+        subtask.depends_on.push("d".to_owned());
+        (subtask, outputs, c_body)
+    }
+
+    #[test]
+    fn dependency_context_omits_a_marker_only_entry_at_the_budget_edge() {
+        let header_d = "\n### d\n".len();
+        let marker = super::DEPENDENCY_TRUNCATED_TRAILER.len();
+
+        let (subtask, mut outputs, c_body) = budget_edge_fixture(header_d + marker);
+        outputs.insert("d".to_owned(), "D".repeat(64));
+        let prompt = subtask_prompt(&subtask, &outputs, true);
+        assert!(prompt.contains("\n### a\n") && prompt.contains("\n### c\n"));
+        assert!(prompt.contains(&"C".repeat(c_body)));
+        assert!(!prompt.contains("\n### d\n"));
+        assert!(!prompt.contains("[truncated]"));
+        assert!(!prompt.contains(&"D".repeat(64)));
+        assert_eq!(
+            prompt.len() - "join".len() + header_d + marker,
+            super::MAX_DECOMPOSE_DEPENDENCY_CONTEXT_BYTES
+        );
+
+        // Two spare bytes cannot hold the next scalar.
+        let (subtask, mut outputs, _) = budget_edge_fixture(header_d + marker + 2);
+        outputs.insert("d".to_owned(), "你".repeat(8));
+        let prompt = subtask_prompt(&subtask, &outputs, true);
+        assert!(!prompt.contains("\n### d\n"));
+        assert!(!prompt.contains("[truncated]"));
+        assert!(!prompt.contains('你'));
+        assert!(!prompt.contains('\u{FFFD}'));
+        assert_eq!(
+            prompt.len() - "join".len() + header_d + marker + 2,
+            super::MAX_DECOMPOSE_DEPENDENCY_CONTEXT_BYTES
+        );
+
+        // One full scalar still produces a shortened entry.
+        let (subtask, mut outputs, _) = budget_edge_fixture(header_d + marker + "你".len());
+        outputs.insert("d".to_owned(), "你".repeat(8));
+        let prompt = subtask_prompt(&subtask, &outputs, true);
+        let header = "\n### d\n";
+        let start = prompt.find(header).expect("d header") + header.len();
+        let marker_at = prompt[start..].find("\n[truncated]\n").expect("marker");
+        assert_eq!(&prompt[start..start + marker_at], "你");
+        assert!(!prompt.contains('\u{FFFD}'));
+        assert_eq!(
+            prompt.len() - "join".len(),
+            super::MAX_DECOMPOSE_DEPENDENCY_CONTEXT_BYTES
+        );
     }
 
     #[test]

@@ -45,8 +45,8 @@
 //!     supplied or planner-produced decomposition plan before any subtask
 //!     runs, executes it layer by layer through [`DecomposeStepExecutor`],
 //!     and can merge the results with one synthesizer step. Subtask prompts
-//!     stay equal to each subtask's own instructions unless the request opts
-//!     into bounded upstream dependency context.
+//!     include bounded output from each direct dependency unless
+//!     [`DecomposeRequest::with_dependency_context`] turns that off.
 //!     [`ServiceDecomposeExecutor`] sends each step through
 //!     [`VyaneService::dispatch`]. Ordinary dispatch never decomposes.
 //! 12. **Opt-in durable wake service** — [`DurableWakeService`] composes wake

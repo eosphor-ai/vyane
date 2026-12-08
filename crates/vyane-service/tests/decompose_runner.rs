@@ -872,7 +872,7 @@ async fn dependency_context_feeds_direct_upstream_outputs_in_name_order() {
 }
 
 #[tokio::test]
-async fn dependency_context_defaults_to_the_subtask_text_only() {
+async fn dependency_context_defaults_to_forwarding_upstream_outputs() {
     let executor = Scripted::default();
     let report = run(
         &executor,
@@ -881,6 +881,40 @@ async fn dependency_context_defaults_to_the_subtask_text_only() {
             diamond_with_side(),
             target("stub/worker"),
         ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.status, DecomposeStatus::Completed);
+    let steps = executor.steps();
+    assert_eq!(prompt_of(&steps, "root"), "survey the problem");
+    assert_eq!(
+        prompt_of(&steps, "left"),
+        "write the left half\n\n## Results from earlier subtasks\n\n### root\nresult of root\n"
+    );
+    assert_eq!(
+        prompt_of(&steps, "side"),
+        "unrelated notes\n\n## Results from earlier subtasks\n\n### root\nresult of root\n"
+    );
+    let merge = prompt_of(&steps, "merge");
+    assert_eq!(
+        merge,
+        "combine both halves\n\n## Results from earlier subtasks\n\n### left\nresult of left\n\n### right\nresult of right\n"
+    );
+    assert!(!merge.contains("result of side"));
+    assert!(!merge.contains("result of root"));
+}
+
+#[tokio::test]
+async fn dependency_context_off_keeps_each_subtask_to_its_own_text() {
+    let executor = Scripted::default();
+    let report = run(
+        &executor,
+        DecomposeRequest::with_plan(
+            "build the widget",
+            diamond_with_side(),
+            target("stub/worker"),
+        )
+        .with_dependency_context(false),
     )
     .await
     .unwrap();
@@ -1027,6 +1061,92 @@ async fn dependency_context_stops_at_the_total_context_budget() {
         let own = prompt_of(&steps, name);
         assert_eq!(own, "produce a part", "{name}");
     }
+}
+
+#[tokio::test]
+async fn dependency_context_omits_a_marker_only_entry_at_the_total_budget() {
+    const SECTION_HEADER: &str = "\n\n## Results from earlier subtasks\n";
+    const FULL_TRAILER: &str = "\n";
+    const TRUNCATED_TRAILER: &str = "\n[truncated]\n";
+    let task = "combine the parts";
+    let header = |name: &str| format!("\n### {name}\n");
+    let max_out = MAX_DECOMPOSE_DEPENDENCY_OUTPUT_BYTES;
+    let mut used = SECTION_HEADER.len();
+    for name in ["a", "b"] {
+        used += header(name).len() + max_out + FULL_TRAILER.len();
+    }
+    let reserve = header("d").len() + TRUNCATED_TRAILER.len();
+    let c_body = MAX_DECOMPOSE_DEPENDENCY_CONTEXT_BYTES
+        - used
+        - reserve
+        - header("c").len()
+        - FULL_TRAILER.len();
+    assert!(c_body >= 1 && c_body <= max_out);
+
+    let outputs = BTreeMap::from([
+        ("a".to_owned(), "A".repeat(max_out)),
+        ("b".to_owned(), "B".repeat(max_out)),
+        ("c".to_owned(), "C".repeat(c_body)),
+        ("d".to_owned(), "D-should-not-appear".to_owned()),
+    ]);
+
+    struct SizedUpstream {
+        outputs: BTreeMap<String, String>,
+        steps: Arc<Mutex<Vec<DecomposeStep>>>,
+    }
+
+    #[async_trait]
+    impl DecomposeStepExecutor for SizedUpstream {
+        async fn execute_step(&self, step: &DecomposeStep) -> Result<String, DecomposeStepFault> {
+            self.steps.lock().unwrap().push(step.clone());
+            match step.subtask.as_deref() {
+                Some("join") => Ok("joined".to_owned()),
+                Some(name) => Ok(self.outputs.get(name).cloned().unwrap_or_default()),
+                None => Ok("unused".to_owned()),
+            }
+        }
+    }
+
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let report = DecomposeRunner::new(SizedUpstream {
+        outputs,
+        steps: Arc::clone(&steps),
+    })
+    .run(
+        DecomposeRequest::with_plan(
+            "build the widget",
+            plan(
+                ["a", "b", "c", "d"]
+                    .into_iter()
+                    .map(|name| subtask(name, "produce a part", &[]))
+                    .chain(std::iter::once(subtask(
+                        "join",
+                        task,
+                        &["a", "b", "c", "d"],
+                    )))
+                    .collect(),
+            ),
+            target("stub/worker"),
+        ),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.status, DecomposeStatus::Completed);
+
+    let steps = steps.lock().unwrap();
+    let join = prompt_of(&steps, "join");
+    assert!(join.starts_with(task));
+    assert!(join.contains("\n### a\n") && join.contains(&"A".repeat(max_out)));
+    assert!(join.contains("\n### b\n") && join.contains(&"B".repeat(max_out)));
+    assert!(join.contains("\n### c\n") && join.contains(&"C".repeat(c_body)));
+    assert!(!join.contains("\n### d\n"));
+    assert!(!join.contains("D-should-not-appear"));
+    assert!(!join.contains("[truncated]"));
+    assert_eq!(
+        join.len() - task.len() + reserve,
+        MAX_DECOMPOSE_DEPENDENCY_CONTEXT_BYTES
+    );
 }
 
 #[tokio::test]
