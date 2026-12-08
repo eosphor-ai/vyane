@@ -1224,6 +1224,176 @@ fn list_schedules_readonly_rejects_schema_mismatch_and_damage() {
     assert!(error.to_string().contains("not a dispatch database"));
 }
 
+fn sidecar(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let mut value = path.as_os_str().to_os_string();
+    value.push(suffix);
+    std::path::PathBuf::from(value)
+}
+
+fn assert_no_sidecars(path: &std::path::Path) {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let file = sidecar(path, suffix);
+        assert!(
+            std::fs::symlink_metadata(&file).is_err(),
+            "read-only list must not leave {suffix} next to a rejected database"
+        );
+    }
+}
+
+fn remove_sidecars(path: &std::path::Path) {
+    for suffix in ["-wal", "-shm"] {
+        match std::fs::remove_file(sidecar(path, suffix)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("remove {suffix}: {error}"),
+        }
+    }
+}
+
+/// Bytes `offset..offset + 4` of the main-file header as a big-endian i32.
+fn header_field(path: &std::path::Path, offset: usize) -> i32 {
+    let bytes = std::fs::read(path).unwrap();
+    i32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+#[test]
+fn store_open_checkpoints_the_header_into_the_main_file() {
+    let directory = common::private_tempdir();
+    let dispatch = directory.path().join("dispatch.sqlite3");
+    let tasks = directory.path().join("tasks.sqlite3");
+    drop(SqliteDispatchStore::open(&dispatch).unwrap());
+    drop(SqliteTaskStore::open(&tasks).unwrap());
+
+    for path in [&dispatch, &tasks] {
+        let bytes = std::fs::read(path).unwrap();
+        assert!(bytes.len() >= 100);
+        assert_eq!(&bytes[..16], b"SQLite format 3\0");
+        // File format read/write versions 2 mean WAL journal mode.
+        assert_eq!((bytes[18], bytes[19]), (2, 2));
+    }
+    assert_eq!(header_field(&dispatch, 60), DISPATCH_SCHEMA_VERSION as i32);
+    assert_eq!(header_field(&dispatch, 68), 0x5659_444C);
+    assert_eq!(header_field(&tasks, 60), SCHEMA_VERSION as i32);
+    assert_eq!(header_field(&tasks, 68), 0);
+}
+
+#[test]
+fn list_schedules_readonly_rejects_a_wal_task_database_before_sqlite_opens_it() {
+    let directory = common::private_tempdir();
+    let tasks = directory.path().join("tasks.sqlite3");
+    let store = SqliteTaskStore::open(&tasks).unwrap();
+    let record = store
+        .create(
+            OWNER,
+            NewTask {
+                id: "task-1".into(),
+                kind: TaskKind::Dispatch,
+                origin: TaskOrigin::RestAsync,
+                task_digest: "0123456789abcdef".into(),
+                target_key: "test/model".into(),
+                created_at: at(0),
+            },
+        )
+        .unwrap();
+    drop(store);
+    remove_sidecars(&tasks);
+    let before = std::fs::read(&tasks).unwrap();
+
+    for _ in 0..2 {
+        let error = SqliteDispatchStore::list_schedules_readonly(&tasks, OWNER).unwrap_err();
+        assert_eq!(error.as_str(), "corrupt_data");
+        assert!(error.to_string().contains("not a dispatch database"));
+        assert_no_sidecars(&tasks);
+    }
+    assert_eq!(std::fs::read(&tasks).unwrap(), before);
+    let store = SqliteTaskStore::open(&tasks).unwrap();
+    assert_eq!(store.get(OWNER, "task-1").unwrap().unwrap(), record);
+}
+
+#[test]
+fn list_schedules_readonly_rejects_a_newer_dispatch_header_before_sqlite_opens_it() {
+    let directory = common::private_tempdir();
+    let path = directory.path().join("dispatch.sqlite3");
+    drop(SqliteDispatchStore::open(&path).unwrap());
+    {
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .pragma_update(None, "user_version", DISPATCH_SCHEMA_VERSION + 1)
+            .unwrap();
+    }
+    remove_sidecars(&path);
+
+    let error = SqliteDispatchStore::list_schedules_readonly(&path, OWNER).unwrap_err();
+    assert!(
+        matches!(error, TaskStoreError::UnsupportedSchema { found, supported }
+        if found == DISPATCH_SCHEMA_VERSION + 1 && supported == DISPATCH_SCHEMA_VERSION),
+        "{error}"
+    );
+    assert_no_sidecars(&path);
+}
+
+#[test]
+fn list_schedules_readonly_rejects_non_sqlite_files_without_sidecars() {
+    let directory = common::private_tempdir();
+    let mut header = vec![0_u8; 4096];
+    header[..16].copy_from_slice(b"SQLite format 2\0");
+    let cases: [(&str, Vec<u8>); 4] = [
+        ("empty.sqlite3", Vec::new()),
+        ("short.sqlite3", b"SQLite format 3\0".to_vec()),
+        ("garbage.sqlite3", vec![0x5a; 4096]),
+        ("wrong-magic.sqlite3", header),
+    ];
+    for (name, contents) in cases {
+        let path = directory.path().join(name);
+        std::fs::write(&path, &contents).unwrap();
+        make_database_owner_only(&path);
+
+        let error = SqliteDispatchStore::list_schedules_readonly(&path, OWNER).unwrap_err();
+        assert_eq!(error.as_str(), "corrupt_data", "{name}: {error}");
+        assert_eq!(std::fs::read(&path).unwrap(), contents, "{name}");
+        assert_no_sidecars(&path);
+    }
+}
+
+#[test]
+fn list_schedules_readonly_reads_a_dispatch_database_whose_header_is_not_checkpointed() {
+    let directory = common::private_tempdir();
+    let path = directory.path().join("dispatch.sqlite3");
+    // Hold a WAL read snapshot taken before store creation. No checkpoint can
+    // copy frames past an open reader's snapshot, so the migration that stamps
+    // application_id and user_version stays in the WAL and the main-file
+    // header still reads zero for both.
+    let holder = Connection::open(&path).unwrap();
+    make_database_owner_only(&path);
+    let mode: String = holder
+        .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode.to_ascii_lowercase(), "wal");
+    holder.execute_batch("BEGIN DEFERRED").unwrap();
+    let objects: i64 = holder
+        .query_row("SELECT COUNT(*) FROM sqlite_schema", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(objects, 0);
+
+    let store = SqliteDispatchStore::open(&path).unwrap();
+    let created = store
+        .create_schedule(OWNER, ScheduleSpec::new("pending", 60, at(0)), at(1))
+        .unwrap();
+    drop(store);
+
+    assert!(std::fs::metadata(&path).unwrap().len() >= 100);
+    assert_eq!(header_field(&path, 60), 0, "header must still lag the WAL");
+    assert_eq!(header_field(&path, 68), 0, "header must still lag the WAL");
+    assert!(std::fs::metadata(sidecar(&path, "-wal")).unwrap().len() > 0);
+
+    assert_eq!(
+        SqliteDispatchStore::list_schedules_readonly(&path, OWNER).unwrap(),
+        vec![created]
+    );
+    holder.execute_batch("COMMIT").unwrap();
+    drop(holder);
+}
+
 #[cfg(unix)]
 #[test]
 fn list_schedules_readonly_rejects_symlinks() {

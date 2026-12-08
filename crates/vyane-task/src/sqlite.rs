@@ -1286,7 +1286,26 @@ pub(crate) fn regular_database_file_exists(path: &Path) -> Result<bool> {
 /// and Windows uses [`validate_database_files_strict`] so a read-only open
 /// never tightens ACLs. Validating again after open would either reject
 /// SQLite's new `-shm` or, on Windows, write to it.
-pub(crate) fn open_readonly_database(path: &Path) -> Result<Connection> {
+///
+/// After those checks and before SQLite sees the path, the first 100 bytes of
+/// the main file are read as a plain file and handed to `precheck`. A file
+/// that is too short, lacks the SQLite magic, or whose header the caller
+/// rejects (for example another store's `application_id`) fails closed without
+/// SQLite ever opening it. SQLite would otherwise attach to a foreign WAL
+/// database and leave `-wal`/`-shm` sidecars next to it before any `PRAGMA`
+/// check could run. In WAL mode the main-file header can lag a committed but
+/// not yet checkpointed WAL, so `precheck` must only reject values that no
+/// valid database of the expected kind could carry; the post-open schema
+/// checks stay authoritative.
+///
+/// Callers must hold the per-path process lock. On Unix, closing any extra
+/// descriptor drops every POSIX lock the process holds on the file; the
+/// process lock guarantees no SQLite connection to this path is live in this
+/// process while the header is read.
+pub(crate) fn open_readonly_database(
+    path: &Path,
+    precheck: impl FnOnce(&DatabaseHeader) -> Result<()>,
+) -> Result<Connection> {
     #[cfg(unix)]
     {
         reject_symlink_components(path)?;
@@ -1299,10 +1318,140 @@ pub(crate) fn open_readonly_database(path: &Path) -> Result<Connection> {
         reject_existing_sidecar_symlinks(path)?;
         validate_database_files_strict(path)?;
     }
+    precheck(&read_database_header(path)?)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     Ok(Connection::open_with_flags(path, flags)?)
+}
+
+/// Length of the SQLite database file header.
+const SQLITE_HEADER_LEN: usize = 100;
+/// Magic string at the start of every SQLite 3 database file.
+const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+
+/// Fields read from the main-file SQLite header without opening SQLite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DatabaseHeader {
+    /// `PRAGMA user_version`, header bytes 60..64.
+    pub(crate) user_version: u32,
+    /// `PRAGMA application_id`, header bytes 68..72.
+    pub(crate) application_id: i64,
+}
+
+/// Read and parse the 100-byte SQLite header of the main database file.
+///
+/// The file is opened read-only as a plain file and is never created. The
+/// final component must be a regular file, not a symlink or reparse point.
+fn read_database_header(path: &Path) -> Result<DatabaseHeader> {
+    use std::io::Read as _;
+
+    let file = open_header_reader(path)?;
+    let mut header = Vec::with_capacity(SQLITE_HEADER_LEN);
+    file.take(SQLITE_HEADER_LEN as u64)
+        .read_to_end(&mut header)?;
+    parse_database_header(&header)
+}
+
+fn parse_database_header(header: &[u8]) -> Result<DatabaseHeader> {
+    if header.len() < SQLITE_HEADER_LEN {
+        return Err(TaskStoreError::CorruptData(
+            "database file is too short to be a SQLite database".into(),
+        ));
+    }
+    if &header[..SQLITE_HEADER_MAGIC.len()] != SQLITE_HEADER_MAGIC {
+        return Err(TaskStoreError::CorruptData(
+            "database file is not a SQLite database".into(),
+        ));
+    }
+    let field = |offset: usize| {
+        i32::from_be_bytes([
+            header[offset],
+            header[offset + 1],
+            header[offset + 2],
+            header[offset + 3],
+        ])
+    };
+    let user_version = field(60);
+    let user_version = u32::try_from(user_version).map_err(|_| {
+        TaskStoreError::CorruptData(format!(
+            "invalid negative or oversized user_version {user_version}"
+        ))
+    })?;
+    Ok(DatabaseHeader {
+        user_version,
+        application_id: i64::from(field(68)),
+    })
+}
+
+fn header_symlink_error() -> TaskStoreError {
+    TaskStoreError::InvalidInput("task database path must not traverse a symlink".into())
+}
+
+fn header_not_file_error() -> TaskStoreError {
+    TaskStoreError::InvalidInput("task database files must be regular files".into())
+}
+
+/// `lstat` the final component and require a regular file before opening it.
+fn regular_file_metadata(path: &Path) -> Result<std::fs::Metadata> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(header_symlink_error());
+    }
+    if !metadata.is_file() {
+        return Err(header_not_file_error());
+    }
+    Ok(metadata)
+}
+
+#[cfg(unix)]
+fn open_header_reader(path: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    // `std` exposes no portable `O_NOFOLLOW`, so pin the inode instead: the
+    // descriptor must refer to the same regular file that `lstat` saw. A
+    // symlink swapped in between resolves to a different inode and fails.
+    let before = regular_file_metadata(path)?;
+    let file = std::fs::File::open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() || opened.dev() != before.dev() || opened.ino() != before.ino() {
+        return Err(header_symlink_error());
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn open_header_reader(path: &Path) -> Result<std::fs::File> {
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+    regular_file_metadata(path)?;
+    // Open a reparse point swapped in since that check as itself rather than
+    // its target, then refuse it.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let opened = file.metadata()?;
+    if opened.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || opened.is_symlink() {
+        return Err(header_symlink_error());
+    }
+    if !opened.is_file() {
+        return Err(header_not_file_error());
+    }
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_header_reader(path: &Path) -> Result<std::fs::File> {
+    regular_file_metadata(path)?;
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(header_not_file_error());
+    }
+    Ok(file)
 }
 
 pub(crate) fn process_connection_lock(path: &Path) -> Result<Arc<Mutex<()>>> {
@@ -3083,6 +3232,82 @@ mod tests {
     use vyane_core::ErrorKind;
 
     use super::*;
+
+    fn sqlite_header(user_version: i32, application_id: i32) -> Vec<u8> {
+        let mut header = vec![0_u8; SQLITE_HEADER_LEN];
+        header[..16].copy_from_slice(SQLITE_HEADER_MAGIC);
+        header[60..64].copy_from_slice(&user_version.to_be_bytes());
+        header[68..72].copy_from_slice(&application_id.to_be_bytes());
+        header
+    }
+
+    #[test]
+    fn parse_database_header_reads_big_endian_fields_and_fails_closed() {
+        assert_eq!(
+            parse_database_header(&sqlite_header(3, 0x5659_444C)).expect("header test step"),
+            DatabaseHeader {
+                user_version: 3,
+                application_id: 0x5659_444C,
+            }
+        );
+        assert_eq!(
+            parse_database_header(&sqlite_header(0, -1))
+                .expect("header test step")
+                .application_id,
+            -1
+        );
+
+        let error = parse_database_header(&sqlite_header(0, 0)[..SQLITE_HEADER_LEN - 1])
+            .expect_err("header check must fail");
+        assert_eq!(error.as_str(), "corrupt_data");
+        assert!(error.to_string().contains("too short"));
+        assert!(parse_database_header(&[]).is_err());
+
+        let mut wrong_magic = sqlite_header(0, 0);
+        wrong_magic[15] = b'x';
+        let error = parse_database_header(&wrong_magic).expect_err("header check must fail");
+        assert_eq!(error.as_str(), "corrupt_data");
+        assert!(error.to_string().contains("not a SQLite database"));
+
+        let error =
+            parse_database_header(&sqlite_header(-1, 0)).expect_err("header check must fail");
+        assert_eq!(error.as_str(), "corrupt_data");
+        assert!(error.to_string().contains("user_version"));
+    }
+
+    #[test]
+    fn read_database_header_reads_only_the_prefix_and_rejects_non_files() {
+        let directory = crate::test_support::private_tempdir();
+        let path = directory.path().join("header.sqlite3");
+        let mut contents = sqlite_header(1, 7);
+        contents.extend_from_slice(&[0xa5; 4096]);
+        std::fs::write(&path, &contents).expect("header test step");
+        assert_eq!(
+            read_database_header(&path).expect("header test step"),
+            DatabaseHeader {
+                user_version: 1,
+                application_id: 7,
+            }
+        );
+        assert_eq!(std::fs::read(&path).expect("header test step"), contents);
+
+        let error = read_database_header(directory.path()).expect_err("header check must fail");
+        assert_eq!(error.as_str(), "invalid_input");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_database_header_rejects_a_symlinked_file() {
+        let directory = crate::test_support::private_tempdir();
+        let target = directory.path().join("target.sqlite3");
+        std::fs::write(&target, sqlite_header(1, 7)).expect("header test step");
+        let link = directory.path().join("link.sqlite3");
+        std::os::unix::fs::symlink(&target, &link).expect("header test step");
+
+        let error = read_database_header(&link).expect_err("header check must fail");
+        assert_eq!(error.as_str(), "invalid_input");
+        assert!(error.to_string().contains("symlink"));
+    }
 
     #[cfg(unix)]
     const LOCK_PROBE_DATABASE: &str = "VYANE_TASK_LOCK_PROBE_DATABASE";
