@@ -25,7 +25,10 @@ targets (`task`, `targets`, optional `max_rounds` 1–8, optional `converge_thre
 accepts no workdir, host path, or custom stance prompt, and omits the topic from
 its response. `vyane_decompose` runs `DecomposeRunner` over a supplied `plan` or a
 planner target (`task`, `target`, optional `planner`, `synthesizer`, `plan`,
-`dry_run`, `max_subtasks` 1–16, `max_layers` 1–8, `max_concurrency` 1–8), validates
+`dry_run`, `max_subtasks` 1–16, `max_layers` 1–8, `max_concurrency` 1–8,
+`dependency_context` boolean defaulting to `true` when omitted—`false` omits
+upstream subtask outputs from downstream prompts while keeping layer order
+unchanged), validates
 every argument and supplied plan before any step runs (`dry_run=true` returns the
 layer preview without calling a model), runs every step read-only with no workdir,
 host path, sandbox, or custom system prompt fields, and returns `vyane-decompose.v1`
@@ -201,6 +204,10 @@ Flags:
 - `--dry-run`: validate a supplied plan and print its deterministic layer preview
   without reading config, opening runtime storage, or calling a model; requires
   `--plan-json` or `--plan-file`.
+- `--no-dependency-context`: omit upstream direct-dependency outputs from
+  downstream subtask prompts so each subtask receives only its own instructions
+  (layer order is unchanged). Off by default, so downstream subtasks receive
+  bounded direct-dependency outputs unless this flag is passed.
 - `--max-subtasks <N>`: subtask cap, from `1` through `16` (default `16`).
 - `--max-layers <N>`: execution layer cap, from `1` through `8` (default `8`).
 - `--max-concurrency <N>`: subtasks run concurrently within one layer, from `1`
