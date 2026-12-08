@@ -4,12 +4,11 @@
 //! directory, or `--db`). That file is not the detached-run task database.
 //! Schedule listing goes through [`SqliteDispatchStore::list_schedules_readonly`],
 //! which never creates a missing database, refuses symlinks and foreign
-//! schemas, and shares the store's per-path process lock with its writers. An
-//! existing file is first validated through [`SqliteDispatchStore::open`] so a
-//! foreign database is refused before any read-only connection touches it.
+//! schemas, and shares the store's per-path process lock with its writers.
+//! Listing does not open the database for writing.
 
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
@@ -187,12 +186,6 @@ fn list_schedules_cmd(args: TaskScheduleListArgs) -> Result<Rendered, Failure> {
     // `--now` is accepted so every dispatch command shares one clock flag.
     let _now = resolve_now(args.common.now.as_deref())?;
     let path = dispatch_path(args.common.db)?;
-    // An existing file is validated by the regular store open first: it
-    // refuses foreign or damaged databases before a read-only connection could
-    // leave journal sidecars next to them. A missing file stays missing.
-    if database_file_present(&path) {
-        SqliteDispatchStore::open(&path)?;
-    }
     let schedules = SqliteDispatchStore::list_schedules_readonly(&path, &args.common.owner)?;
     let db = path.to_string_lossy().into_owned();
     Ok(schedule_list_rendered(
@@ -228,15 +221,6 @@ fn finish_schedule(args: TaskScheduleFinishArgs) -> Result<Rendered, Failure> {
     let (store, db) = open_store(args.common.db)?;
     let record = store.finish_run(&args.common.owner, &args.id, now)?;
     Ok(schedule_rendered("finished", &record, &db))
-}
-
-/// True when something exists at `path` (a symlink counts, so the store can
-/// reject it). Any other lookup failure is left to the store to report.
-fn database_file_present(path: &Path) -> bool {
-    !matches!(
-        std::fs::symlink_metadata(path),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound
-    )
 }
 
 fn open_store(db: Option<PathBuf>) -> Result<(SqliteDispatchStore, String), Failure> {
