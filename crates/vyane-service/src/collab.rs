@@ -98,6 +98,15 @@ pub enum CollaborationRunError {
     /// The executor could not obtain a reply.
     #[error("collaboration step target is unavailable")]
     Unavailable,
+    /// The participant is not the exact direct target that would be dispatched.
+    ///
+    /// `code` is a static category such as `harness`, `protocol`, or `identity`.
+    /// The message never includes the task, a prompt, or a provider id.
+    #[error("collaboration participant cannot be dispatched ({code})")]
+    UnsupportedParticipant {
+        /// Static mismatch category.
+        code: &'static str,
+    },
     /// The reply was missing, empty, too long, or had no closed verdict line.
     #[error("collaboration step returned unusable output")]
     UnusableOutput,
@@ -121,6 +130,7 @@ impl CollaborationRunError {
             Self::Cancelled => "cancelled",
             Self::InvalidTimeout => "invalid_timeout",
             Self::Unavailable => "unavailable",
+            Self::UnsupportedParticipant { .. } => "unsupported_participant",
             Self::UnusableOutput => "unusable_output",
             Self::SessionRejected { .. } => "session_rejected",
         }
@@ -132,6 +142,7 @@ impl CollaborationRunError {
         match self {
             Self::InvalidLimits { code }
             | Self::InvalidParticipants { code }
+            | Self::UnsupportedParticipant { code }
             | Self::SessionRejected { code } => code,
             other => other.as_str(),
         }
@@ -623,6 +634,33 @@ fn participant_label(target: &Target) -> String {
     format!("{}/{}", target.provider.as_str(), target.model.as_str())
 }
 
+/// Force provider/model resolution, including a provider id that starts with
+/// `profile:`. A bare `provider/model` selector would take the profile branch.
+fn participant_selector(target: &Target) -> String {
+    format!(
+        "target:{}/{}",
+        target.provider.as_str(),
+        target.model.as_str()
+    )
+}
+
+/// Compare the participant with the target that dispatch would actually run.
+///
+/// Any harness is rejected. Direct HTTP is admitted only when provider,
+/// protocol, and model match exactly.
+fn participant_mismatch(participant: &Target, resolved: &Target) -> Option<CollaborationRunError> {
+    if participant.harness.is_some() || resolved.harness.is_some() {
+        return Some(CollaborationRunError::UnsupportedParticipant { code: "harness" });
+    }
+    if participant.protocol != resolved.protocol {
+        return Some(CollaborationRunError::UnsupportedParticipant { code: "protocol" });
+    }
+    if participant.provider != resolved.provider || participant.model != resolved.model {
+        return Some(CollaborationRunError::UnsupportedParticipant { code: "identity" });
+    }
+    None
+}
+
 /// Shorten `text` to at most `max_bytes` without splitting a UTF-8 scalar.
 fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
     if max_bytes >= text.len() {
@@ -637,9 +675,13 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
 
 /// Sends each turn through [`VyaneService::dispatch`] with a read-only sandbox.
 ///
-/// The adapter keeps only the run status and reply text. Dispatch errors are
-/// dropped as values and never become part of [`CollaborationRunError`].
-/// A reply counts only when its final line is a closed verdict.
+/// The selector is `target:<provider>/<model>`, so a provider id that begins
+/// with `profile:` stays a provider. A harness-backed participant is rejected
+/// before dispatch. A resolved direct target that differs in provider,
+/// protocol, harness, or model is also rejected before dispatch. Dispatch
+/// errors are dropped as values and never become part of
+/// [`CollaborationRunError`]. A reply counts only when its final line is a
+/// closed verdict.
 pub struct ServiceCollaborationExecutor<'a> {
     service: &'a VyaneService,
     cancel: CancellationToken,
@@ -692,9 +734,29 @@ impl CollaborationExecutor for ServiceCollaborationExecutor<'_> {
         if self.cancel.is_cancelled() {
             return Err(CollaborationRunError::Cancelled);
         }
+        if input.participant.harness.is_some() {
+            return Err(CollaborationRunError::UnsupportedParticipant { code: "harness" });
+        }
+        let selector = participant_selector(&input.participant);
+        let resolved = match self.service.resolve(&selector) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                drop(error);
+                return Err(CollaborationRunError::Unavailable);
+            }
+        };
+        let Some(primary) = resolved.chain.first() else {
+            return Err(CollaborationRunError::Unavailable);
+        };
+        if resolved.chain.len() != 1 {
+            return Err(CollaborationRunError::UnsupportedParticipant { code: "identity" });
+        }
+        if let Some(error) = participant_mismatch(&input.participant, &primary.target) {
+            return Err(error);
+        }
         let params = DispatchParams {
             task: input.prompt.clone(),
-            target: participant_label(&input.participant),
+            target: selector,
             workdir: None,
             sandbox: Sandbox::ReadOnly,
             session: None,
@@ -739,8 +801,12 @@ mod tests {
     use std::collections::BTreeMap;
     use std::future::Future;
 
-    use vyane_core::{CancellationToken, ModelId, Protocol, ProviderId, Target};
+    use vyane_config::{ProfilePatch, ResolvedConfig};
+    use vyane_core::{
+        AuthStyle, CancellationToken, HarnessKind, ModelId, Protocol, ProviderId, Target,
+    };
     use vyane_kernel::{CollaborationLimits, CollaborationPattern, RoundOutcome};
+    use vyane_provider::{Provider, ProviderRegistry};
 
     use super::{
         CollaborationExecutor, CollaborationRequest, CollaborationRunError, CollaborationRunner,
@@ -961,5 +1027,161 @@ mod tests {
                 .expect_err("zero timeout"),
             CollaborationRunError::InvalidTimeout
         );
+    }
+
+    fn offline_provider(protocol: Protocol) -> Provider {
+        Provider {
+            base_url: "http://127.0.0.1:1".into(),
+            api_key_env: None,
+            auth_style: AuthStyle::Bearer,
+            protocol,
+            default_model: Some(ModelId::new("model")),
+            extra: Default::default(),
+            env_inject: Default::default(),
+        }
+    }
+
+    fn service_from(config: ResolvedConfig) -> (tempfile::TempDir, VyaneService) {
+        let directory = tempfile::tempdir().expect("temp");
+        let service = VyaneService::from_loaded_with_paths(
+            LoadedConfig {
+                config,
+                files: Vec::new(),
+                secrets: BTreeMap::new(),
+            },
+            StoragePaths::from_data_dir(directory.path()),
+        )
+        .expect("service");
+        (directory, service)
+    }
+
+    async fn execute_step(
+        service: &VyaneService,
+        participant: Target,
+    ) -> Result<CollaborationStepOutput, CollaborationRunError> {
+        ServiceCollaborationExecutor::new(service, CancellationToken::new())
+            .with_timeout(1)
+            .expect("timeout")
+            .execute(&CollaborationStepInput {
+                round: 1,
+                pattern: CollaborationPattern::Review,
+                participant,
+                prompt: SECRET.to_owned(),
+            })
+            .await
+    }
+
+    fn assert_closed_without_dispatch(
+        error: &CollaborationRunError,
+        runs: &[vyane_core::RunRecord],
+    ) {
+        let rendered = format!("{error} {error:?}");
+        assert!(!rendered.contains(SECRET), "{rendered}");
+        assert!(runs.is_empty(), "dispatch must not run");
+    }
+
+    #[tokio::test]
+    async fn harness_participant_is_rejected_before_dispatch() {
+        let mut providers = ProviderRegistry::new();
+        providers.insert("stub", offline_provider(Protocol::OpenaiChat));
+        let (_directory, service) = service_from(ResolvedConfig {
+            providers,
+            ..ResolvedConfig::default()
+        });
+        let error = execute_step(
+            &service,
+            Target {
+                provider: ProviderId::new("stub"),
+                protocol: Protocol::OpenaiChat,
+                harness: Some(HarnessKind::CodexCli),
+                model: ModelId::new("m0"),
+            },
+        )
+        .await
+        .expect_err("harness");
+        assert_eq!(
+            error,
+            CollaborationRunError::UnsupportedParticipant { code: "harness" }
+        );
+        let runs = service
+            .history(crate::HistoryFilter::default())
+            .await
+            .expect("history");
+        assert_closed_without_dispatch(&error, &runs);
+    }
+
+    #[tokio::test]
+    async fn protocol_mismatch_is_rejected_before_dispatch() {
+        let mut providers = ProviderRegistry::new();
+        providers.insert("stub", offline_provider(Protocol::Gemini));
+        let (_directory, service) = service_from(ResolvedConfig {
+            providers,
+            ..ResolvedConfig::default()
+        });
+        let error = execute_step(
+            &service,
+            Target {
+                provider: ProviderId::new("stub"),
+                protocol: Protocol::OpenaiChat,
+                harness: None,
+                model: ModelId::new("m0"),
+            },
+        )
+        .await
+        .expect_err("protocol");
+        assert_eq!(
+            error,
+            CollaborationRunError::UnsupportedParticipant { code: "protocol" }
+        );
+        let runs = service
+            .history(crate::HistoryFilter::default())
+            .await
+            .expect("history");
+        assert_closed_without_dispatch(&error, &runs);
+    }
+
+    #[tokio::test]
+    async fn profile_prefixed_provider_is_not_routed_as_a_profile() {
+        let mut providers = ProviderRegistry::new();
+        providers.insert("profile:relay", offline_provider(Protocol::OpenaiChat));
+        providers.insert("decoy", offline_provider(Protocol::Gemini));
+        let (_directory, service) = service_from(ResolvedConfig {
+            providers,
+            profiles: BTreeMap::from([(
+                "relay/model".to_owned(),
+                ProfilePatch {
+                    provider: Some("decoy".to_owned()),
+                    protocol: Some(Protocol::Gemini),
+                    harness: Some("none".to_owned()),
+                    model: Some(ModelId::new("wrong")),
+                    ..ProfilePatch::default()
+                },
+            )]),
+            ..ResolvedConfig::default()
+        });
+        let error = execute_step(
+            &service,
+            Target {
+                provider: ProviderId::new("profile:relay"),
+                protocol: Protocol::OpenaiChat,
+                harness: None,
+                model: ModelId::new("model"),
+            },
+        )
+        .await
+        .expect_err("offline endpoint");
+        assert_eq!(error, CollaborationRunError::Unavailable);
+        assert!(!error.to_string().contains(SECRET));
+        assert!(!format!("{error:?}").contains(SECRET));
+        let runs = service
+            .history(crate::HistoryFilter::default())
+            .await
+            .expect("history");
+        assert_eq!(runs.len(), 1, "the direct target must be dispatched");
+        let target = &runs[0].target;
+        assert_eq!(target.provider.as_str(), "profile:relay");
+        assert_eq!(target.model.as_str(), "model");
+        assert_eq!(target.protocol, Protocol::OpenaiChat);
+        assert!(target.harness.is_none());
     }
 }

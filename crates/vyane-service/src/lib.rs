@@ -59,7 +59,10 @@
 //!     [`CollaborationRequest::round_context`] turns that off.
 //!     [`ServiceCollaborationExecutor`] sends each turn through
 //!     [`VyaneService::dispatch`] in a read-only sandbox and accepts only a
-//!     closed final verdict line. Ordinary dispatch does not collaborate.
+//!     closed final verdict line. It uses a `target:<provider>/<model>`
+//!     selector and refuses the turn before dispatch when the participant has
+//!     a harness or the resolved direct target differs in provider, protocol,
+//!     or model. Ordinary dispatch does not collaborate.
 //!
 //! The CLI is now a thin assembler: it parses arguments, calls into this crate,
 //! and formats output. The REST API and MCP server will do the same, sharing
