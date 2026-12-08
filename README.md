@@ -113,4 +113,4 @@ Try an example, report a reproducible problem, improve a translation, or tackle 
 
 ---
 
-Source baseline: `e543f0d3` · Workspace: `0.1.0` (18 crates, MSRV Rust 1.88) · Updated: 2026-12-08. English is authoritative; see [translation coverage and review status](docs/TRANSLATING.md). Roadmap milestones are not published releases.
+Source baseline: `9b4b4351` · Workspace: `0.1.0` (18 crates, MSRV Rust 1.88) · Updated: 2026-12-08. English is authoritative; see [translation coverage and review status](docs/TRANSLATING.md). Roadmap milestones are not published releases.
