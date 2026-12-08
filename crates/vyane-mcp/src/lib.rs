@@ -458,6 +458,11 @@ pub struct DecomposeArgs {
     #[serde(default)]
     #[schemars(range(min = 1, max = 8))]
     pub max_concurrency: Option<usize>,
+    /// Whether a subtask prompt includes the bounded outputs of the subtasks
+    /// it depends on. Omitted means true. False keeps every subtask prompt
+    /// independent of upstream outputs; the layer order is unchanged.
+    #[serde(default)]
+    pub dependency_context: Option<bool>,
 }
 
 /// A decomposition plan supplied by the caller.
@@ -2167,7 +2172,8 @@ fn decompose_check(args: DecomposeArgs) -> std::result::Result<DecomposeChecked,
     };
     let mut request = request
         .with_limits(limits)
-        .with_max_concurrency(max_concurrency);
+        .with_max_concurrency(max_concurrency)
+        .with_dependency_context(args.dependency_context.unwrap_or(true));
     if let Some(synthesizer) = synthesizer {
         request = request.with_synthesizer(synthesizer);
     }
