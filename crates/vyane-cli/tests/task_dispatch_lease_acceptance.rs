@@ -1416,6 +1416,59 @@ fn schedule_list_rejects_a_newer_schema_without_mutating_it() {
     assert_eq!(fs::read(&db).unwrap(), before);
 }
 
+#[test]
+fn schedule_list_rejects_a_task_database_without_creating_sidecars() {
+    let dir = common::private_tempdir();
+    let task_db = dir.path().join("tasks.sqlite3");
+    SqliteTaskStore::open(&task_db).unwrap();
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = sqlite_sidecar(&task_db, suffix);
+        match fs::remove_file(&sidecar) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("remove {suffix}: {error}"),
+        }
+        assert!(
+            fs::symlink_metadata(&sidecar).is_err(),
+            "fixture must start without {suffix}"
+        );
+    }
+    let before = fs::read(&task_db).unwrap();
+    // A read-write open of this WAL database creates `-wal` and, once the main
+    // file is read-only, cannot remove it. Listing must refuse the file
+    // without creating that sidecar. Unix mode checks require 0600, so the
+    // read-only bit is applied only where it does not change that mode.
+    #[cfg(windows)]
+    {
+        let mut permissions = fs::metadata(&task_db).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&task_db, permissions).unwrap();
+    }
+
+    for _ in 0..2 {
+        let error = json_err(
+            dir.path(),
+            &task_db,
+            &["task", "schedule", "list", "--now", &stamp(0), "--json"],
+        );
+        assert_eq!(error["error"]["code"], "corrupt_data");
+        assert_eq!(fs::read(&task_db).unwrap(), before);
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = sqlite_sidecar(&task_db, suffix);
+            assert!(
+                fs::symlink_metadata(&sidecar).is_err(),
+                "schedule list must not create {suffix}"
+            );
+        }
+    }
+}
+
+fn sqlite_sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
 #[cfg(unix)]
 #[test]
 fn schedule_list_rejects_a_symlinked_database() {
