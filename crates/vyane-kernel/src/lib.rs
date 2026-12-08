@@ -53,7 +53,12 @@ pub use capability::{
     CapabilityRejectionReason, CapabilityTargetSnapshot, ExecutionScope, FilesystemCapability,
     IsolationStrength,
 };
-pub use collab::{RoundOutcome, RoundRecord};
+pub use collab::{
+    COLLABORATION_MAX_PARTICIPANTS_CAP, COLLABORATION_MAX_ROUNDS_CAP, CollaborationError,
+    CollaborationLimits, CollaborationPattern, CollaborationSession, CollaborationStatus,
+    DEFAULT_COLLABORATION_MAX_PARTICIPANTS, DEFAULT_COLLABORATION_MAX_ROUNDS, RoundOutcome,
+    RoundRecord,
+};
 pub use digest::task_digest;
 pub use dispatch::{
     DispatchExecutionOptions, DispatchOutcome, DispatchPersistence, Dispatcher, PersistenceStep,
