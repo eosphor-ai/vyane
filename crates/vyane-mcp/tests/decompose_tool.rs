@@ -260,7 +260,7 @@ async fn tools_list_registers_decompose_without_path_or_prompt_fields() -> anyho
     let service = service_for(root.path(), "https://example.invalid/v1");
     let (client, handle) = connect(service).await?;
     let tools = client.list_all_tools().await?;
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 13);
     let tool = tools
         .iter()
         .find(|tool| tool.name == "vyane_decompose")

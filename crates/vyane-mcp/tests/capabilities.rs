@@ -375,6 +375,7 @@ async fn tools_list_keeps_names_and_adds_one_optional_check_flag() -> anyhow::Re
         [
             "vyane_broadcast",
             "vyane_check",
+            "vyane_collaborate",
             "vyane_decompose",
             "vyane_dispatch",
             "vyane_feedback",
