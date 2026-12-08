@@ -150,7 +150,8 @@ async fn check(args: &DecomposeArgs) -> Result<Checked, String> {
     };
     request = request
         .with_limits(limits)
-        .with_max_concurrency(max_concurrency);
+        .with_max_concurrency(max_concurrency)
+        .with_dependency_context(!args.no_dependency_context);
     if let Some(synthesizer) = synthesizer {
         request = request.with_synthesizer(synthesizer);
     }

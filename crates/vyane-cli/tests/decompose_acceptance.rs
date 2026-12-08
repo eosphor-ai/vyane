@@ -94,6 +94,7 @@ fn decompose_help_lists_every_option_without_storage() {
         "--plan-json",
         "--plan-file",
         "--dry-run",
+        "--no-dependency-context",
         "--max-subtasks",
         "--max-layers",
         "--max-concurrency",
@@ -700,4 +701,223 @@ async fn a_failed_layer_blocks_later_layers_and_the_merge() {
     assert_eq!(count(&bodies, "STEP-MERGE"), 0, "layer 2 must not start");
     assert_eq!(count(&bodies, "\"synth\""), 0, "merge step must not run");
     assert_eq!(bodies.len(), 4, "planner + root + left + right");
+}
+
+const STEP_A_TASK: &str = "STEP-A collect the source notes";
+const STEP_B_TASK: &str = "STEP-B write the summary";
+const STEP_A_OUTPUT: &str = "upstream-alpha-9c2e";
+const STEP_B_OUTPUT: &str = "summary-beta-4d1a";
+/// Header the runner appends when dependency context is on.
+const DEPENDENCY_SECTION: &str = "Results from earlier subtasks";
+
+fn two_layer_plan() -> String {
+    plan(&json!([
+        {"name": "step-a", "task": STEP_A_TASK},
+        {"name": "step-b", "task": STEP_B_TASK, "depends_on": ["step-a"]}
+    ]))
+}
+
+/// One worker model. Replies are chosen by the subtask instruction in the prompt.
+async fn worker_stub() -> Stub {
+    let server = MockServer::start().await;
+    for (marker, answer) in [(STEP_A_TASK, STEP_A_OUTPUT), (STEP_B_TASK, STEP_B_OUTPUT)] {
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_partial_json(json!({"model": "worker"})))
+            .and(body_string_contains(marker))
+            .respond_with(reply(answer))
+            .mount(&server)
+            .await;
+    }
+    let root = common::private_tempdir();
+    fs::write(
+        root.path().join("config.toml"),
+        format!(
+            r#"
+            [providers.fixture]
+            base_url = "{}"
+            api_key_env = "VYANE_CLI_TEST_KEY"
+            auth_style = "bearer"
+            protocol = "openai_chat"
+            default_model = "unused"
+            "#,
+            server.uri()
+        ),
+    )
+    .unwrap();
+    Stub { server, root }
+}
+
+fn body_with(bodies: &[String], needle: &str) -> String {
+    bodies
+        .iter()
+        .find(|body| body.contains(needle))
+        .unwrap_or_else(|| panic!("no request carried {needle}"))
+        .clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_dependency_context_omits_upstream_output_from_the_next_prompt() {
+    let plan_json = two_layer_plan();
+
+    let default_stub = worker_stub().await;
+    let default_run = default_stub
+        .command()
+        .args(["decompose", "--json", "--plan-json", &plan_json])
+        .args(["--target", "fixture/worker"])
+        .output()
+        .expect("default decompose");
+    let default_stdout = text(&default_run.stdout);
+    assert_eq!(
+        default_run.status.code(),
+        Some(0),
+        "stdout={default_stdout} stderr={}",
+        text(&default_run.stderr)
+    );
+    assert_report_hides_instructions(&default_stdout);
+
+    let default_bodies = default_stub.bodies().await;
+    assert_eq!(default_bodies.len(), 2, "step-a and step-b only");
+    let default_step_b = body_with(&default_bodies, STEP_B_TASK);
+    assert!(
+        default_step_b.contains(STEP_A_OUTPUT),
+        "default prompt must include the step-a output"
+    );
+    assert!(
+        default_step_b.contains(DEPENDENCY_SECTION),
+        "default prompt must include the dependency section"
+    );
+    assert!(
+        default_step_b.contains("### step-a"),
+        "default prompt must name step-a"
+    );
+    let default_step_a = body_with(&default_bodies, STEP_A_TASK);
+    assert!(!default_step_a.contains(STEP_A_OUTPUT));
+    assert!(!default_step_a.contains(DEPENDENCY_SECTION));
+
+    let opted_stub = worker_stub().await;
+    let opted_run = opted_stub
+        .command()
+        .args(["decompose", "--json", "--no-dependency-context"])
+        .args(["--plan-json", &plan_json, "--target", "fixture/worker"])
+        .output()
+        .expect("opt-out decompose");
+    let opted_stdout = text(&opted_run.stdout);
+    assert_eq!(
+        opted_run.status.code(),
+        Some(0),
+        "stdout={opted_stdout} stderr={}",
+        text(&opted_run.stderr)
+    );
+    assert_report_hides_instructions(&opted_stdout);
+    let default_document: Value = serde_json::from_str(&default_stdout).expect("default json");
+    let opted_document: Value = serde_json::from_str(&opted_stdout).expect("opt-out json");
+    assert_eq!(
+        opted_document, default_document,
+        "the flag must not change the report document"
+    );
+
+    let opted_bodies = opted_stub.bodies().await;
+    assert_eq!(opted_bodies.len(), 2, "step-a and step-b only");
+    let opted_step_b = body_with(&opted_bodies, STEP_B_TASK);
+    assert!(
+        !opted_step_b.contains(STEP_A_OUTPUT),
+        "opt-out prompt leaked the step-a output: {opted_step_b}"
+    );
+    assert!(
+        !opted_step_b.contains(DEPENDENCY_SECTION),
+        "opt-out prompt kept the dependency section: {opted_step_b}"
+    );
+    assert!(
+        !opted_step_b.contains("Dependency results:"),
+        "opt-out prompt kept a dependency-results section: {opted_step_b}"
+    );
+    assert!(opted_step_b.contains(STEP_B_TASK));
+    let opted_step_a = body_with(&opted_bodies, STEP_A_TASK);
+    assert!(
+        !opted_step_a.contains(DEPENDENCY_SECTION),
+        "step-a has no dependency"
+    );
+    assert!(!opted_step_a.contains("Dependency results:"));
+    assert!(!opted_step_a.contains(STEP_A_OUTPUT));
+}
+
+fn assert_report_hides_instructions(stdout: &str) {
+    let document: Value = serde_json::from_str(stdout).expect("run json");
+    assert_eq!(document["schema"], "vyane-decompose.v1");
+    assert_eq!(document["mode"], "run");
+    assert_eq!(document["status"], "completed");
+    assert_eq!(document["plan_source"], "provided");
+    assert_eq!(document["layer_count"], 2);
+    assert_eq!(document["completed_layers"], 2);
+    assert_eq!(document["layers"], json!([["step-a"], ["step-b"]]));
+    assert_eq!(document["subtasks"][0]["name"], "step-a");
+    assert_eq!(document["subtasks"][0]["output"], STEP_A_OUTPUT);
+    assert_eq!(document["subtasks"][0]["status"]["state"], "succeeded");
+    assert_eq!(document["subtasks"][1]["name"], "step-b");
+    assert_eq!(document["subtasks"][1]["output"], STEP_B_OUTPUT);
+    assert!(document["subtasks"][0].get("task").is_none());
+    assert!(document["subtasks"][1].get("task").is_none());
+    for hidden in [STEP_A_TASK, STEP_B_TASK, "collect the source notes"] {
+        assert!(!stdout.contains(hidden), "echoed {hidden}: {stdout}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_dependency_context_dry_run_makes_no_model_calls() {
+    let stub = worker_stub().await;
+    let plan_json = two_layer_plan();
+    let run = |extra: &[&str]| {
+        let mut command = stub.command();
+        command
+            .args([
+                "decompose",
+                "--dry-run",
+                "--json",
+                "--plan-json",
+                &plan_json,
+            ])
+            .args(["--target", "fixture/worker"])
+            .args(extra);
+        command.output().expect("dry run")
+    };
+
+    let opted = run(&["--no-dependency-context"]);
+    let default = run(&[]);
+    let stdout = text(&opted.stdout);
+    assert_eq!(
+        opted.status.code(),
+        Some(0),
+        "stdout={stdout} stderr={}",
+        text(&opted.stderr)
+    );
+    assert!(opted.stderr.is_empty(), "{}", text(&opted.stderr));
+    assert_eq!(
+        opted.stdout, default.stdout,
+        "dry-run output must stay the same when the flag is set"
+    );
+    for hidden in [
+        STEP_A_TASK,
+        STEP_B_TASK,
+        STEP_A_OUTPUT,
+        "collect the source notes",
+        "Dependency results:",
+        DEPENDENCY_SECTION,
+    ] {
+        assert!(!stdout.contains(hidden), "echoed {hidden}: {stdout}");
+    }
+    let document: Value = serde_json::from_str(&stdout).expect("preview json");
+    assert_eq!(document["schema"], "vyane-decompose.v1");
+    assert_eq!(document["mode"], "dry_run");
+    assert_eq!(document["status"], "valid");
+    assert_eq!(document["plan_source"], "provided");
+    assert_eq!(document["subtask_count"], 2);
+    assert_eq!(document["layer_count"], 2);
+    assert_eq!(document["layers"], json!([["step-a"], ["step-b"]]));
+    assert_eq!(document["subtasks"][0]["name"], "step-a");
+    assert_eq!(document["subtasks"][0]["depends_on"], json!([]));
+    assert_eq!(document["subtasks"][1]["name"], "step-b");
+    assert_eq!(document["subtasks"][1]["depends_on"], json!(["step-a"]));
+    assert!(document["subtasks"][0].get("task").is_none());
+    assert!(stub.bodies().await.is_empty(), "dry-run called the model");
 }
