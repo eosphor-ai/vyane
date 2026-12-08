@@ -1,18 +1,14 @@
-use std::collections::HashMap;
-use std::ops::{Deref, DerefMut};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
-#[cfg(any(unix, windows))]
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Utc};
 use rusqlite::types::{Type, Value};
 use rusqlite::{
-    Connection, ErrorCode, OpenFlags, OptionalExtension as _, Row, Transaction,
-    TransactionBehavior, params, params_from_iter,
+    Connection, ErrorCode, OptionalExtension as _, Row, Transaction, TransactionBehavior, params,
+    params_from_iter,
 };
+use vyane_store::{EngineConfig, SchemaSpec, SqliteEngine, StoreError};
 
 use crate::{
     ControllerRef, FailureCode, Lease, NewTask, Result, TaskCursor, TaskDispatchPersistence,
@@ -23,13 +19,7 @@ use crate::{
 
 pub const SCHEMA_VERSION: u32 = 3;
 const RECORD_SCHEMA: u32 = 1;
-pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
-#[cfg(any(unix, windows))]
-const DATABASE_CREATE_ATTEMPTS: usize = 128;
-#[cfg(any(unix, windows))]
-const DATABASE_CREATE_PREFIX: &str = ".vyane-task-db-create";
-#[cfg(any(unix, windows))]
-static DATABASE_CREATE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+const TASK_SCHEMA_TAG: &str = "vyane-task";
 const MIGRATION_0001: &str = include_str!("../migrations/0001_tasks.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_owner_scope.sql");
 const MIGRATION_0003: &str = include_str!("../migrations/0003_dispatch_persistence.sql");
@@ -71,53 +61,79 @@ const TASK_COLUMNS: &str = "\
     controller_started_at_ms, controller_birth_fingerprint, lease_owner, \
     lease_expires_at_ms, ledger_run_id, failure_code";
 
+#[cfg(test)]
+const SELECT_TASK_BY_ID_SQL: &str = "\
+    SELECT id, record_schema, owner, kind, origin, state, task_digest, target_key, \
+    created_at_ms, started_at_ms, updated_at_ms, finished_at_ms, revision, executor_epoch, \
+    controller_kind, controller_instance_id, controller_pid, controller_pgid, \
+    controller_started_at_ms, controller_birth_fingerprint, lease_owner, \
+    lease_expires_at_ms, ledger_run_id, failure_code \
+    FROM tasks WHERE owner = ?1 AND id = ?2";
+
+const SELECT_TASK_WITH_PERSISTENCE_SQL: &str = "\
+    SELECT t.id, t.record_schema, t.owner, t.kind, t.origin, t.state, t.task_digest, t.target_key, \
+    t.created_at_ms, t.started_at_ms, t.updated_at_ms, t.finished_at_ms, t.revision, t.executor_epoch, \
+    t.controller_kind, t.controller_instance_id, t.controller_pid, t.controller_pgid, \
+    t.controller_started_at_ms, t.controller_birth_fingerprint, t.lease_owner, \
+    t.lease_expires_at_ms, t.ledger_run_id, t.failure_code, \
+    p.task_id, p.ledger_state, p.ledger_kind, p.session_state, p.session_kind \
+    FROM tasks AS t \
+    LEFT JOIN task_dispatch_persistence AS p ON p.owner = t.owner AND p.task_id = t.id \
+    WHERE t.owner = ?1 AND t.id = ?2";
+
+#[cfg(test)]
+const SELECT_PERSISTENCE_BY_ID_SQL: &str = "\
+    SELECT ledger_state, ledger_kind, session_state, session_kind \
+    FROM task_dispatch_persistence WHERE owner = ?1 AND task_id = ?2";
+
+const SELECT_EVENTS_BY_TASK_SQL: &str = "\
+    SELECT sequence, owner, task_id, revision, occurred_at_ms, kind, from_state, \
+           to_state, actor_instance, executor_epoch \
+    FROM task_events WHERE owner = ?1 AND task_id = ?2 ORDER BY revision ASC";
+
+const INSERT_TASK_SQL: &str = "\
+    INSERT INTO tasks (\
+        id, record_schema, owner, kind, origin, state, task_digest, target_key, \
+        created_at_ms, started_at_ms, updated_at_ms, finished_at_ms, revision, executor_epoch, \
+        controller_kind, controller_instance_id, controller_pid, controller_pgid, \
+        controller_started_at_ms, controller_birth_fingerprint, lease_owner, \
+        lease_expires_at_ms, ledger_run_id, failure_code\
+    ) VALUES (\
+        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, \
+        ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24\
+    )";
+
+const UPDATE_TASK_SQL: &str = "\
+    UPDATE tasks SET \
+        state = ?1, started_at_ms = ?2, updated_at_ms = ?3, finished_at_ms = ?4, \
+        revision = ?5, executor_epoch = ?6, controller_kind = ?7, \
+        controller_instance_id = ?8, controller_pid = ?9, controller_pgid = ?10, \
+        controller_started_at_ms = ?11, controller_birth_fingerprint = ?12, \
+        lease_owner = ?13, lease_expires_at_ms = ?14, ledger_run_id = ?15, \
+        failure_code = ?16 \
+    WHERE owner = ?17 AND id = ?18 AND revision = ?19 AND executor_epoch = ?20";
+
+const INSERT_EVENT_SQL: &str = "\
+    INSERT INTO task_events (\
+        owner, task_id, revision, occurred_at_ms, kind, from_state, to_state, \
+        actor_instance, executor_epoch\
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)";
+
+const INSERT_PERSISTENCE_SQL: &str = "\
+    INSERT INTO task_dispatch_persistence (\
+        owner, task_id, ledger_state, ledger_kind, session_state, session_kind\
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+
 /// SQLite-backed durable task metadata.
 ///
-/// The store keeps only a path and opens a short-lived connection per
-/// operation. Same-process callers share a per-file mutex across the full
-/// connection lifetime so `SQLITE_OPEN_NO_MUTEX` handles never overlap inside
-/// SQLite's Unix VFS lock tables; SQLite serializes cross-process writers via
-/// IMMEDIATE transactions and revision/epoch compare-and-swap.
+/// Backed by a resident [`SqliteEngine`] shared across same-process handles via
+/// a canonical-path `Weak` registry. Writes run on the engine's dedicated writer
+/// connection with `PRAGMA synchronous = FULL` and automatic `SAVEPOINT` group
+/// commit; reads reuse pooled WAL connections with `prepare_cached`.
 #[derive(Clone)]
 pub struct SqliteTaskStore {
     path: PathBuf,
-    /// Serializes every same-process use of this database file.
-    ///
-    /// `SQLITE_OPEN_NO_MUTEX` plus a short-lived `Connection` per call can
-    /// deadlock SQLite's Unix VFS (`unixBigLock` vs `unixInodeInfo.pLockMutex`
-    /// when `sqlite3WalClose` overlaps `unixClose` or `findReusableFd`) past
-    /// the 5s busy timeout, wedging `unixBigLock` for the whole process.
-    op_lock: Arc<Mutex<()>>,
-}
-
-pub(crate) struct LockedConnection<'store> {
-    // `connection` must precede `_op` so Rust drops and closes the SQLite
-    // handle completely before releasing the per-file process mutex.
-    connection: Connection,
-    _op: MutexGuard<'store, ()>,
-}
-
-impl<'store> LockedConnection<'store> {
-    pub(crate) fn new(connection: Connection, op: MutexGuard<'store, ()>) -> Self {
-        Self {
-            connection,
-            _op: op,
-        }
-    }
-}
-
-impl Deref for LockedConnection<'_> {
-    type Target = Connection;
-
-    fn deref(&self) -> &Self::Target {
-        &self.connection
-    }
-}
-
-impl DerefMut for LockedConnection<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.connection
-    }
+    engine: Arc<SqliteEngine>,
 }
 
 impl std::fmt::Debug for SqliteTaskStore {
@@ -129,16 +145,161 @@ impl std::fmt::Debug for SqliteTaskStore {
     }
 }
 
+fn task_schema_spec() -> SchemaSpec {
+    SchemaSpec {
+        schema_tag: TASK_SCHEMA_TAG,
+        schema_mismatch_message: "database is not a task database",
+        pre_wal_check: |connection| {
+            let found = vyane_store::user_version(connection)?;
+            if found > SCHEMA_VERSION {
+                return Err(StoreError::UnsupportedSchema {
+                    found,
+                    supported: SCHEMA_VERSION,
+                });
+            }
+            Ok(())
+        },
+        migrate_and_validate: |connection| {
+            migrate_and_validate_task_schema(connection).map_err(to_store_error)
+        },
+        require_current_schema: |connection| {
+            require_current_schema(connection).map_err(to_store_error)
+        },
+    }
+}
+
+pub(crate) fn to_store_error(error: TaskStoreError) -> StoreError {
+    match error {
+        TaskStoreError::InvalidInput(msg) => StoreError::InvalidInput(msg),
+        TaskStoreError::UnsupportedSchema { found, supported } => {
+            StoreError::UnsupportedSchema { found, supported }
+        }
+        TaskStoreError::CorruptData(msg) => StoreError::CorruptData(msg),
+        TaskStoreError::Sqlite(err) => StoreError::Sqlite(err),
+        TaskStoreError::Io(err) => StoreError::Io(err),
+        other => StoreError::InvalidInput(other.to_string()),
+    }
+}
+
+fn migrate_and_validate_task_schema(connection: &mut Connection) -> Result<bool> {
+    let found = user_version(connection)?;
+    if found > SCHEMA_VERSION {
+        return Err(TaskStoreError::UnsupportedSchema {
+            found,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    if found == SCHEMA_VERSION {
+        // Already at the current schema: verify every table/index definition in
+        // one query against the pre-normalized v3 manifest without acquiring a
+        // write lock or running an O(N) full-table foreign-key scan.
+        validate_schema_v3_fast(connection)?;
+        return Ok(false);
+    }
+
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let found = user_version(&transaction)?;
+    if found > SCHEMA_VERSION {
+        return Err(TaskStoreError::UnsupportedSchema {
+            found,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    if found == SCHEMA_VERSION {
+        validate_schema_v3_fast(&transaction)?;
+        transaction.commit()?;
+        return Ok(false);
+    }
+    if found == 0 {
+        require_empty_schema(&transaction)?;
+        transaction.execute_batch(MIGRATION_0001)?;
+        transaction.pragma_update(None, "user_version", 1_u32)?;
+    }
+    let found = user_version(&transaction)?;
+    if found == 1 {
+        validate_schema_version(&transaction, 1)?;
+        migrate_v1_to_v2(&transaction)?;
+    }
+    let found = user_version(&transaction)?;
+    if found == 2 {
+        validate_schema_version(&transaction, 2)?;
+        migrate_v2_to_v3(&transaction)?;
+    }
+    validate_schema_version(&transaction, SCHEMA_VERSION)?;
+    transaction.commit()?;
+    Ok(true)
+}
+
+type ExpectedSchemaEntry = (&'static str, &'static str, &'static str, String);
+
+fn expected_schema_v3() -> &'static [ExpectedSchemaEntry] {
+    static MANIFEST: OnceLock<Vec<ExpectedSchemaEntry>> = OnceLock::new();
+    MANIFEST.get_or_init(|| {
+        let mut entries = SCHEMA_OBJECTS_V3
+            .iter()
+            .map(|&(object_type, name, table_name)| {
+                let raw = migration_schema_statement(SCHEMA_VERSION, object_type, name)
+                    .expect("bundled v3 schema statement must exist");
+                (object_type, name, table_name, normalize_schema_sql(&raw))
+            })
+            .collect::<Vec<_>>();
+        entries.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        entries
+    })
+}
+
+fn validate_schema_v3_fast(connection: &Connection) -> Result<()> {
+    let expected = expected_schema_v3();
+    let mut statement = connection.prepare_cached(
+        "SELECT type, name, tbl_name, sql FROM sqlite_schema \
+         WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+    )?;
+    let actual = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    if actual.len() != expected.len() {
+        return Err(TaskStoreError::CorruptData(
+            "task schema contains missing or unexpected objects".into(),
+        ));
+    }
+    for (
+        (actual_type, actual_name, actual_table, actual_sql),
+        (exp_type, exp_name, exp_table, exp_sql),
+    ) in actual.iter().zip(expected.iter())
+    {
+        if actual_type != exp_type || actual_name != exp_name || actual_table != exp_table {
+            return Err(TaskStoreError::CorruptData(
+                "task schema contains missing or unexpected objects".into(),
+            ));
+        }
+        let Some(actual_sql) = actual_sql else {
+            return Err(TaskStoreError::CorruptData(format!(
+                "task schema object `{actual_name}` has no defining SQL"
+            )));
+        };
+        if normalize_schema_sql(actual_sql) != *exp_sql {
+            return Err(TaskStoreError::CorruptData(format!(
+                "task schema object `{actual_name}` does not match schema version {SCHEMA_VERSION}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl SqliteTaskStore {
     /// Open or create a task database and apply supported migrations.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
-        let store = Self {
-            op_lock: process_connection_lock(&path)?,
-            path,
-        };
-        store.initialize()?;
-        Ok(store)
+        let engine = SqliteEngine::open(&path, task_schema_spec(), EngineConfig::default())?;
+        Ok(Self { path, engine })
     }
 
     #[must_use]
@@ -146,64 +307,9 @@ impl SqliteTaskStore {
         &self.path
     }
 
-    fn initialize(&self) -> Result<()> {
-        let _op = acquire_op_lock(&self.op_lock);
-        prepare_database_path(&self.path)?;
-
-        let mut connection = open_database(&self.path)?;
-        connection.busy_timeout(BUSY_TIMEOUT)?;
-
-        // Check before changing persistent PRAGMAs. A newer database is
-        // rejected without attempting a downgrade or schema write.
-        let found = user_version(&connection)?;
-        if found > SCHEMA_VERSION {
-            return Err(TaskStoreError::UnsupportedSchema {
-                found,
-                supported: SCHEMA_VERSION,
-            });
-        }
-
-        enable_wal(&connection)?;
-        configure_connection(&connection)?;
-        validate_database_files(&self.path)?;
-
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let found = user_version(&transaction)?;
-        if found > SCHEMA_VERSION {
-            return Err(TaskStoreError::UnsupportedSchema {
-                found,
-                supported: SCHEMA_VERSION,
-            });
-        }
-        if found == 0 {
-            require_empty_schema(&transaction)?;
-            transaction.execute_batch(MIGRATION_0001)?;
-            transaction.pragma_update(None, "user_version", 1_u32)?;
-        }
-        let found = user_version(&transaction)?;
-        if found == 1 {
-            validate_schema_version(&transaction, 1)?;
-            migrate_v1_to_v2(&transaction)?;
-        }
-        let found = user_version(&transaction)?;
-        if found == 2 {
-            validate_schema_version(&transaction, 2)?;
-            migrate_v2_to_v3(&transaction)?;
-        }
-        validate_schema_version(&transaction, SCHEMA_VERSION)?;
-        validate_database_files(&self.path)?;
-        transaction.commit()?;
-        validate_database_files(&self.path)
-    }
-
-    fn connection(&self) -> Result<LockedConnection<'_>> {
-        let op = acquire_op_lock(&self.op_lock);
-        let connection = open_database(&self.path)?;
-        connection.busy_timeout(BUSY_TIMEOUT)?;
-        require_current_schema(&connection)?;
-        configure_connection(&connection)?;
-        validate_database_files(&self.path)?;
-        Ok(LockedConnection::new(connection, op))
+    #[cfg(test)]
+    fn connection(&self) -> Result<vyane_store::ExclusiveConnectionGuard<'_>> {
+        Ok(self.engine.exclusive_connection()?)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -218,37 +324,39 @@ impl SqliteTaskStore {
         mutation: F,
     ) -> Result<TaskRecord>
     where
-        F: FnOnce(&TaskRecord, &mut TaskRecord, DateTime<Utc>) -> Result<Option<String>>,
+        F: FnOnce(&TaskRecord, &mut TaskRecord, DateTime<Utc>) -> Result<Option<String>>
+            + Send
+            + 'static,
     {
-        let mut connection = self.connection()?;
-        let transaction = write_transaction(&mut connection)?;
         validate_text("owner", owner, 256)?;
-        let before = get_in_transaction(&transaction, owner, id)?
-            .ok_or_else(|| TaskStoreError::NotFound { id: id.to_string() })?;
-        ensure_cas(&before, expected_revision, expected_executor_epoch)?;
-        let effective_at = std::cmp::max(occurred_at, before.updated_at);
+        let owner = owner.to_string();
+        let id = id.to_string();
+        self.engine.write(move |connection| {
+            let before = get_in_transaction(connection, &owner, &id)?
+                .ok_or_else(|| TaskStoreError::NotFound { id: id.clone() })?;
+            ensure_cas(&before, expected_revision, expected_executor_epoch)?;
+            let effective_at = std::cmp::max(occurred_at, before.updated_at);
 
-        let mut after = before.clone();
-        let actor = mutation(&before, &mut after, effective_at)?;
-        after.revision = next_counter(before.revision, "revision")?;
-        after.updated_at = effective_at;
+            let mut after = before.clone();
+            let actor = mutation(&before, &mut after, effective_at)?;
+            after.revision = next_counter(before.revision, "revision")?;
+            after.updated_at = effective_at;
 
-        update_snapshot(&transaction, &before, &after)?;
-        insert_event(
-            &transaction,
-            &after.owner,
-            &after.id,
-            after.revision,
-            effective_at,
-            event_kind,
-            Some(before.state),
-            after.state,
-            actor.as_deref(),
-            after.executor_epoch,
-        )?;
-        validate_database_files(&self.path)?;
-        transaction.commit()?;
-        Ok(after)
+            update_snapshot(connection, &before, &after)?;
+            insert_event(
+                connection,
+                &after.owner,
+                &after.id,
+                after.revision,
+                effective_at,
+                event_kind,
+                Some(before.state),
+                after.state,
+                actor.as_deref(),
+                after.executor_epoch,
+            )?;
+            Ok(after)
+        })
     }
 }
 
@@ -259,146 +367,147 @@ impl TaskStore for SqliteTaskStore {
         task.created_at = normalize_timestamp(task.created_at)?;
         task.validate()?;
         let record = TaskRecord::from_new(owner.to_string(), task);
-        let mut connection = self.connection()?;
-        let transaction = write_transaction(&mut connection)?;
-
-        if get_in_transaction(&transaction, owner, &record.id)?.is_some() {
-            return Err(TaskStoreError::AlreadyExists {
-                id: record.id.clone(),
-            });
-        }
-        insert_snapshot(&transaction, &record)?;
-        insert_event(
-            &transaction,
-            owner,
-            &record.id,
-            record.revision,
-            record.created_at,
-            TaskEventKind::Created,
-            None,
-            record.state,
-            None,
-            record.executor_epoch,
-        )?;
-        validate_database_files(&self.path)?;
-        transaction.commit()?;
-        Ok(record)
+        let owner = owner.to_string();
+        self.engine.write(move |connection| {
+            if get_in_transaction(connection, &owner, &record.id)?.is_some() {
+                return Err(TaskStoreError::AlreadyExists {
+                    id: record.id.clone(),
+                });
+            }
+            insert_snapshot(connection, &record)?;
+            insert_event(
+                connection,
+                &owner,
+                &record.id,
+                record.revision,
+                record.created_at,
+                TaskEventKind::Created,
+                None,
+                record.state,
+                None,
+                record.executor_epoch,
+            )?;
+            Ok(record)
+        })
     }
 
     fn get(&self, owner: &str, id: &str) -> Result<Option<TaskRecord>> {
         validate_text("owner", owner, 256)?;
-        let mut connection = self.connection()?;
-        get_in_connection(&mut connection, owner, id)
+        self.engine
+            .read(|connection| get_in_connection(connection, owner, id))
     }
 
     fn list(&self, owner: &str, query: &TaskQuery) -> Result<TaskPage> {
         validate_text("owner", owner, 256)?;
         query.validate()?;
-        let mut connection = self.connection()?;
-        let transaction = read_transaction(&mut connection)?;
-        let mut clauses = Vec::new();
-        let mut values = Vec::<Value>::new();
+        self.engine.read(|connection| {
+            let transaction = read_transaction(connection)?;
+            let mut clauses = Vec::new();
+            let mut values = Vec::<Value>::new();
 
-        clauses.push("owner = ?".to_string());
-        values.push(Value::Text(owner.to_string()));
-        if !query.kinds.is_empty() {
-            let placeholders = std::iter::repeat_n("?", query.kinds.len())
-                .collect::<Vec<_>>()
-                .join(", ");
-            clauses.push(format!("kind IN ({placeholders})"));
-            values.extend(
-                query
-                    .kinds
-                    .iter()
-                    .map(|kind| Value::Text(kind.as_str().to_string())),
+            clauses.push("owner = ?".to_string());
+            values.push(Value::Text(owner.to_string()));
+            if !query.kinds.is_empty() {
+                let placeholders = std::iter::repeat_n("?", query.kinds.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                clauses.push(format!("kind IN ({placeholders})"));
+                values.extend(
+                    query
+                        .kinds
+                        .iter()
+                        .map(|kind| Value::Text(kind.as_str().to_string())),
+                );
+            }
+            if !query.origins.is_empty() {
+                let placeholders = std::iter::repeat_n("?", query.origins.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                clauses.push(format!("origin IN ({placeholders})"));
+                values.extend(
+                    query
+                        .origins
+                        .iter()
+                        .map(|origin| Value::Text(origin.as_str().to_string())),
+                );
+            }
+            if !query.states.is_empty() {
+                let placeholders = std::iter::repeat_n("?", query.states.len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                clauses.push(format!("state IN ({placeholders})"));
+                values.extend(
+                    query
+                        .states
+                        .iter()
+                        .map(|state| Value::Text(state.as_str().to_string())),
+                );
+            }
+            if let Some(cursor) = &query.cursor {
+                clauses.push("(created_at_ms < ? OR (created_at_ms = ? AND id < ?))".to_string());
+                let timestamp = cursor.created_at.timestamp_millis();
+                values.push(Value::Integer(timestamp));
+                values.push(Value::Integer(timestamp));
+                values.push(Value::Text(cursor.id.clone()));
+            }
+
+            let where_clause = if clauses.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE {}", clauses.join(" AND "))
+            };
+            let fetch_limit = query.limit.saturating_add(1);
+            values.push(Value::Integer(usize_to_i64(fetch_limit, "query limit")?));
+            let sql = format!(
+                "SELECT {TASK_COLUMNS} FROM tasks{where_clause} \
+                 ORDER BY created_at_ms DESC, id DESC LIMIT ?"
             );
-        }
-        if !query.origins.is_empty() {
-            let placeholders = std::iter::repeat_n("?", query.origins.len())
-                .collect::<Vec<_>>()
-                .join(", ");
-            clauses.push(format!("origin IN ({placeholders})"));
-            values.extend(
-                query
-                    .origins
-                    .iter()
-                    .map(|origin| Value::Text(origin.as_str().to_string())),
-            );
-        }
-        if !query.states.is_empty() {
-            let placeholders = std::iter::repeat_n("?", query.states.len())
-                .collect::<Vec<_>>()
-                .join(", ");
-            clauses.push(format!("state IN ({placeholders})"));
-            values.extend(
-                query
-                    .states
-                    .iter()
-                    .map(|state| Value::Text(state.as_str().to_string())),
-            );
-        }
-        if let Some(cursor) = &query.cursor {
-            clauses.push("(created_at_ms < ? OR (created_at_ms = ? AND id < ?))".to_string());
-            let timestamp = cursor.created_at.timestamp_millis();
-            values.push(Value::Integer(timestamp));
-            values.push(Value::Integer(timestamp));
-            values.push(Value::Text(cursor.id.clone()));
-        }
+            let mut items = {
+                let mut statement = transaction.prepare_cached(&sql)?;
+                let rows = statement.query_map(params_from_iter(values), row_to_task)?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            // The task rows are already loaded. A settlement that commits before
+            // the persistence read must not be paired with those rows.
+            #[cfg(test)]
+            if !items.is_empty() {
+                pause_between_task_and_persistence_reads();
+            }
+            attach_persistence(&transaction, &mut items)?;
 
-        let where_clause = if clauses.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", clauses.join(" AND "))
-        };
-        let fetch_limit = query.limit.saturating_add(1);
-        values.push(Value::Integer(usize_to_i64(fetch_limit, "query limit")?));
-        let sql = format!(
-            "SELECT {TASK_COLUMNS} FROM tasks{where_clause} \
-             ORDER BY created_at_ms DESC, id DESC LIMIT ?"
-        );
-        let mut items = {
-            let mut statement = transaction.prepare(&sql)?;
-            let rows = statement.query_map(params_from_iter(values), row_to_task)?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()?
-        };
-        // The task rows are already loaded. A settlement that commits before
-        // the persistence read must not be paired with those rows.
-        #[cfg(test)]
-        if !items.is_empty() {
-            pause_between_task_and_persistence_reads();
-        }
-        attach_persistence(&transaction, &mut items)?;
+            let has_more = items.len() > query.limit;
+            if has_more {
+                items.pop();
+            }
+            let next_cursor = if has_more {
+                items.last().map(|last| TaskCursor {
+                    created_at: last.created_at,
+                    id: last.id.clone(),
+                })
+            } else {
+                None
+            };
 
-        let has_more = items.len() > query.limit;
-        if has_more {
-            items.pop();
-        }
-        let next_cursor = if has_more {
-            items.last().map(|last| TaskCursor {
-                created_at: last.created_at,
-                id: last.id.clone(),
-            })
-        } else {
-            None
-        };
-
-        transaction.commit()?;
-        Ok(TaskPage { items, next_cursor })
+            transaction.commit()?;
+            Ok(TaskPage { items, next_cursor })
+        })
     }
 
     fn events(&self, owner: &str, id: &str) -> Result<Vec<TaskEvent>> {
         validate_text("owner", owner, 256)?;
-        let mut connection = self.connection()?;
-        if get_in_connection(&mut connection, owner, id)?.is_none() {
-            return Err(TaskStoreError::NotFound { id: id.to_string() });
-        }
-        let mut statement = connection.prepare(
-            "SELECT sequence, owner, task_id, revision, occurred_at_ms, kind, from_state, \
-                    to_state, actor_instance, executor_epoch \
-             FROM task_events WHERE owner = ?1 AND task_id = ?2 ORDER BY revision ASC",
-        )?;
-        let rows = statement.query_map(params![owner, id], row_to_event)?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        self.engine.read(|connection| {
+            let transaction = read_transaction(connection)?;
+            if get_in_transaction(&transaction, owner, id)?.is_none() {
+                return Err(TaskStoreError::NotFound { id: id.to_string() });
+            }
+            let events = {
+                let mut statement = transaction.prepare_cached(SELECT_EVENTS_BY_TASK_SQL)?;
+                let rows = statement.query_map(params![owner, id], row_to_event)?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            transaction.commit()?;
+            Ok(events)
+        })
     }
 
     fn attach_controller(
@@ -486,79 +595,78 @@ impl TaskStore for SqliteTaskStore {
         let at = normalize_timestamp(at)?;
         settlement.validate()?;
         validate_text("owner", owner, 256)?;
-        let mut connection = self.connection()?;
-        let transaction = write_transaction(&mut connection)?;
-        let before = get_in_transaction(&transaction, owner, id)?
-            .ok_or_else(|| TaskStoreError::NotFound { id: id.to_string() })?;
-        if before.state.is_terminal() {
-            let (state, failure_code, ledger_run_id) = settlement.parts();
-            let exact_result = before.state == state
-                && before.failure_code == failure_code
-                && before.ledger_run_id.as_deref() == ledger_run_id
-                && before.persistence == settlement.persistence();
-            let current_or_commit_retry = expected_revision == before.revision
-                || expected_revision.checked_add(1) == Some(before.revision);
-            if exact_result
-                && expected_executor_epoch == before.executor_epoch
-                && current_or_commit_retry
-            {
-                transaction.commit()?;
-                return Ok(before);
+        let owner = owner.to_string();
+        let id = id.to_string();
+        self.engine.write(move |connection| {
+            let before = get_in_transaction(connection, &owner, &id)?
+                .ok_or_else(|| TaskStoreError::NotFound { id: id.clone() })?;
+            if before.state.is_terminal() {
+                let (state, failure_code, ledger_run_id) = settlement.parts();
+                let exact_result = before.state == state
+                    && before.failure_code == failure_code
+                    && before.ledger_run_id.as_deref() == ledger_run_id
+                    && before.persistence == settlement.persistence();
+                let current_or_commit_retry = expected_revision == before.revision
+                    || expected_revision.checked_add(1) == Some(before.revision);
+                if exact_result
+                    && expected_executor_epoch == before.executor_epoch
+                    && current_or_commit_retry
+                {
+                    return Ok(before);
+                }
+                ensure_cas(&before, expected_revision, expected_executor_epoch)?;
+                return Err(TaskStoreError::InvalidState {
+                    id: before.id,
+                    operation: "settle",
+                    state: before.state,
+                });
             }
             ensure_cas(&before, expected_revision, expected_executor_epoch)?;
-            return Err(TaskStoreError::InvalidState {
-                id: before.id,
-                operation: "settle",
-                state: before.state,
-            });
-        }
-        ensure_cas(&before, expected_revision, expected_executor_epoch)?;
-        let effective_at = std::cmp::max(at, before.updated_at);
-        let (state, failure_code, ledger_run_id) = settlement.parts();
-        let allowed = match before.state {
-            TaskState::Queued => matches!(state, TaskState::Failed | TaskState::Cancelled),
-            TaskState::Running | TaskState::Cancelling => true,
-            _ => false,
-        };
-        if !allowed {
-            return Err(TaskStoreError::InvalidState {
-                id: before.id,
-                operation: "settle",
-                state: before.state,
-            });
-        }
-        if let Some(run_id) = ledger_run_id {
-            validate_stored_text("ledger run id", run_id, 256)?;
-        }
-        let mut after = before.clone();
-        after.state = state;
-        after.finished_at = Some(effective_at);
-        after.failure_code = failure_code;
-        after.ledger_run_id = ledger_run_id.map(str::to_string);
-        after.lease = None;
-        after.persistence = settlement.persistence();
-        after.revision = next_counter(before.revision, "revision")?;
-        after.updated_at = effective_at;
-        update_snapshot(&transaction, &before, &after)?;
-        if let Some(persistence) = after.persistence {
-            insert_persistence(&transaction, &after.owner, &after.id, persistence)?;
-        }
-        let actor = before.controller.as_ref().map(ControllerRef::actor);
-        insert_event(
-            &transaction,
-            owner,
-            id,
-            after.revision,
-            effective_at,
-            TaskEventKind::Settled,
-            Some(before.state),
-            after.state,
-            actor.as_deref(),
-            after.executor_epoch,
-        )?;
-        validate_database_files(&self.path)?;
-        transaction.commit()?;
-        Ok(after)
+            let effective_at = std::cmp::max(at, before.updated_at);
+            let (state, failure_code, ledger_run_id) = settlement.parts();
+            let allowed = match before.state {
+                TaskState::Queued => matches!(state, TaskState::Failed | TaskState::Cancelled),
+                TaskState::Running | TaskState::Cancelling => true,
+                _ => false,
+            };
+            if !allowed {
+                return Err(TaskStoreError::InvalidState {
+                    id: before.id,
+                    operation: "settle",
+                    state: before.state,
+                });
+            }
+            if let Some(run_id) = ledger_run_id {
+                validate_stored_text("ledger run id", run_id, 256)?;
+            }
+            let mut after = before.clone();
+            after.state = state;
+            after.finished_at = Some(effective_at);
+            after.failure_code = failure_code;
+            after.ledger_run_id = ledger_run_id.map(str::to_string);
+            after.lease = None;
+            after.persistence = settlement.persistence();
+            after.revision = next_counter(before.revision, "revision")?;
+            after.updated_at = effective_at;
+            update_snapshot(connection, &before, &after)?;
+            if let Some(persistence) = after.persistence {
+                insert_persistence(connection, &after.owner, &after.id, persistence)?;
+            }
+            let actor = before.controller.as_ref().map(ControllerRef::actor);
+            insert_event(
+                connection,
+                &owner,
+                &id,
+                after.revision,
+                effective_at,
+                TaskEventKind::Settled,
+                Some(before.state),
+                after.state,
+                actor.as_deref(),
+                after.executor_epoch,
+            )?;
+            Ok(after)
+        })
     }
 
     fn interrupt(
@@ -656,8 +764,9 @@ impl TaskStore for SqliteTaskStore {
     ) -> Result<TaskRecord> {
         let now = normalize_timestamp(now)?;
         let expires_at = normalize_timestamp(expires_at)?;
+        let lease_owner = lease_owner.to_string();
         let replacement = Lease {
-            owner: lease_owner.to_string(),
+            owner: lease_owner.clone(),
             expires_at,
         };
         self.mutate(
@@ -676,14 +785,14 @@ impl TaskStore for SqliteTaskStore {
                 let Some(current) = &before.lease else {
                     return Err(TaskStoreError::LeaseOwnerMismatch {
                         id: before.id.clone(),
-                        expected: lease_owner.to_string(),
+                        expected: lease_owner,
                         actual: "<none>".to_string(),
                     });
                 };
                 if current.owner != lease_owner {
                     return Err(TaskStoreError::LeaseOwnerMismatch {
                         id: before.id.clone(),
-                        expected: lease_owner.to_string(),
+                        expected: lease_owner,
                         actual: current.owner.clone(),
                     });
                 }
@@ -699,57 +808,9 @@ impl TaskStore for SqliteTaskStore {
                     ));
                 }
                 after.lease = Some(replacement);
-                Ok(Some(lease_owner.to_string()))
+                Ok(Some(lease_owner))
             },
         )
-    }
-}
-
-pub(crate) fn configure_connection(connection: &Connection) -> Result<()> {
-    connection.pragma_update(None, "foreign_keys", "ON")?;
-    connection.pragma_update(None, "synchronous", "FULL")?;
-    Ok(())
-}
-
-pub(crate) fn enable_wal(connection: &Connection) -> Result<()> {
-    let deadline = std::time::Instant::now() + BUSY_TIMEOUT;
-    loop {
-        match connection.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0)) {
-            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
-            Ok(_) => {}
-            Err(rusqlite::Error::SqliteFailure(error, _))
-                if matches!(
-                    error.code,
-                    ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
-                ) && std::time::Instant::now() < deadline =>
-            {
-                std::thread::sleep(Duration::from_millis(10));
-                continue;
-            }
-            Err(error) => return Err(error.into()),
-        }
-        match connection
-            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0))
-        {
-            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
-            Ok(mode) => {
-                return Err(TaskStoreError::Io(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    format!(
-                        "failed to enable SQLite WAL journal mode: active journal_mode is `{mode}`"
-                    ),
-                )));
-            }
-            Err(rusqlite::Error::SqliteFailure(error, _))
-                if matches!(
-                    error.code,
-                    ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
-                ) && std::time::Instant::now() < deadline =>
-            {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => return Err(error.into()),
-        }
     }
 }
 
@@ -761,6 +822,7 @@ fn read_transaction(connection: &mut Connection) -> Result<Transaction<'_>> {
         .map_err(Into::into)
 }
 
+#[cfg(test)]
 fn write_transaction(connection: &mut Connection) -> Result<Transaction<'_>> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // The connection-level check happens before this process owns SQLite's
@@ -1233,1084 +1295,6 @@ fn normalize_schema_sql(sql: &str) -> String {
     normalized
 }
 
-pub(crate) fn open_database(path: &Path) -> Result<Connection> {
-    #[cfg(unix)]
-    {
-        reject_symlink_components(path)?;
-        reject_existing_sidecar_symlinks(path)?;
-        // Check before SQLite opens the files. SQLite may normalize a sidecar
-        // mode during open, which would hide an unsafe at-rest state.
-        validate_database_files(path)?;
-    }
-    #[cfg(windows)]
-    {
-        reject_symlink_components(path)?;
-        reject_existing_sidecar_symlinks(path)?;
-        validate_database_files_strict(path)?;
-    }
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    Ok(Connection::open_with_flags(path, flags)?)
-}
-
-/// `Ok(true)` when `path` is an existing regular file.
-///
-/// A missing path is `Ok(false)` and is not created. A symlink or any other
-/// non-file fails closed. The check uses `symlink_metadata`, so the final
-/// component is not followed.
-pub(crate) fn regular_database_file_exists(path: &Path) -> Result<bool> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(TaskStoreError::InvalidInput(
-            "task database path must not traverse a symlink".into(),
-        )),
-        Ok(metadata) if !metadata.is_file() => Err(TaskStoreError::InvalidInput(
-            "task database files must be regular files".into(),
-        )),
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// Open an existing database without creating it or its parent directory.
-///
-/// Callers must already have rejected a missing path. The flags match
-/// [`open_database`] except the connection is read-only, so SQLite cannot
-/// create the main database file.
-///
-/// Sidecar checks run before `open_with_flags`. A read-only WAL connection may
-/// create a missing `-shm` while opening, and SQLite can also rewrite an
-/// existing sidecar's mode during that open. Checking first sees the at-rest
-/// state. The check is metadata-only: Unix uses [`validate_database_files`],
-/// and Windows uses [`validate_database_files_strict`] so a read-only open
-/// never tightens ACLs. Validating again after open would either reject
-/// SQLite's new `-shm` or, on Windows, write to it.
-///
-/// After those checks and before SQLite sees the path, the first 100 bytes of
-/// the main file are read as a plain file and handed to `precheck`. A file
-/// that is too short, lacks the SQLite magic, or whose header the caller
-/// rejects (for example another store's `application_id`) fails closed without
-/// SQLite ever opening it. SQLite would otherwise attach to a foreign WAL
-/// database and leave `-wal`/`-shm` sidecars next to it before any `PRAGMA`
-/// check could run. In WAL mode the main-file header can lag a committed but
-/// not yet checkpointed WAL, so `precheck` must only reject values that no
-/// valid database of the expected kind could carry; the post-open schema
-/// checks stay authoritative.
-///
-/// Callers must hold the per-path process lock. On Unix, closing any extra
-/// descriptor drops every POSIX lock the process holds on the file; the
-/// process lock guarantees no SQLite connection to this path is live in this
-/// process while the header is read.
-pub(crate) fn open_readonly_database(
-    path: &Path,
-    precheck: impl FnOnce(&DatabaseHeader) -> Result<()>,
-) -> Result<Connection> {
-    #[cfg(unix)]
-    {
-        reject_symlink_components(path)?;
-        reject_existing_sidecar_symlinks(path)?;
-        validate_database_files(path)?;
-    }
-    #[cfg(windows)]
-    {
-        reject_symlink_components(path)?;
-        reject_existing_sidecar_symlinks(path)?;
-        validate_database_files_strict(path)?;
-    }
-    precheck(&read_database_header(path)?)?;
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    Ok(Connection::open_with_flags(path, flags)?)
-}
-
-/// Length of the SQLite database file header.
-const SQLITE_HEADER_LEN: usize = 100;
-/// Magic string at the start of every SQLite 3 database file.
-const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
-
-/// Fields read from the main-file SQLite header without opening SQLite.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DatabaseHeader {
-    /// `PRAGMA user_version`, header bytes 60..64.
-    pub(crate) user_version: u32,
-    /// `PRAGMA application_id`, header bytes 68..72.
-    pub(crate) application_id: i64,
-}
-
-/// Read and parse the 100-byte SQLite header of the main database file.
-///
-/// The file is opened read-only as a plain file and is never created. The
-/// final component must be a regular file, not a symlink or reparse point.
-fn read_database_header(path: &Path) -> Result<DatabaseHeader> {
-    use std::io::Read as _;
-
-    let file = open_header_reader(path)?;
-    let mut header = Vec::with_capacity(SQLITE_HEADER_LEN);
-    file.take(SQLITE_HEADER_LEN as u64)
-        .read_to_end(&mut header)?;
-    parse_database_header(&header)
-}
-
-fn parse_database_header(header: &[u8]) -> Result<DatabaseHeader> {
-    if header.len() < SQLITE_HEADER_LEN {
-        return Err(TaskStoreError::CorruptData(
-            "database file is too short to be a SQLite database".into(),
-        ));
-    }
-    if &header[..SQLITE_HEADER_MAGIC.len()] != SQLITE_HEADER_MAGIC {
-        return Err(TaskStoreError::CorruptData(
-            "database file is not a SQLite database".into(),
-        ));
-    }
-    let field = |offset: usize| {
-        i32::from_be_bytes([
-            header[offset],
-            header[offset + 1],
-            header[offset + 2],
-            header[offset + 3],
-        ])
-    };
-    let user_version = field(60);
-    let user_version = u32::try_from(user_version).map_err(|_| {
-        TaskStoreError::CorruptData(format!(
-            "invalid negative or oversized user_version {user_version}"
-        ))
-    })?;
-    Ok(DatabaseHeader {
-        user_version,
-        application_id: i64::from(field(68)),
-    })
-}
-
-fn header_symlink_error() -> TaskStoreError {
-    TaskStoreError::InvalidInput("task database path must not traverse a symlink".into())
-}
-
-fn header_not_file_error() -> TaskStoreError {
-    TaskStoreError::InvalidInput("task database files must be regular files".into())
-}
-
-/// `lstat` the final component and require a regular file before opening it.
-fn regular_file_metadata(path: &Path) -> Result<std::fs::Metadata> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() {
-        return Err(header_symlink_error());
-    }
-    if !metadata.is_file() {
-        return Err(header_not_file_error());
-    }
-    Ok(metadata)
-}
-
-#[cfg(unix)]
-fn open_header_reader(path: &Path) -> Result<std::fs::File> {
-    use std::os::unix::fs::MetadataExt as _;
-
-    // `std` exposes no portable `O_NOFOLLOW`, so pin the inode instead: the
-    // descriptor must refer to the same regular file that `lstat` saw. A
-    // symlink swapped in between resolves to a different inode and fails.
-    let before = regular_file_metadata(path)?;
-    let file = std::fs::File::open(path)?;
-    let opened = file.metadata()?;
-    if !opened.is_file() || opened.dev() != before.dev() || opened.ino() != before.ino() {
-        return Err(header_symlink_error());
-    }
-    Ok(file)
-}
-
-#[cfg(windows)]
-fn open_header_reader(path: &Path) -> Result<std::fs::File> {
-    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
-
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-
-    regular_file_metadata(path)?;
-    // Open a reparse point swapped in since that check as itself rather than
-    // its target, then refuse it.
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    let opened = file.metadata()?;
-    if opened.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || opened.is_symlink() {
-        return Err(header_symlink_error());
-    }
-    if !opened.is_file() {
-        return Err(header_not_file_error());
-    }
-    Ok(file)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn open_header_reader(path: &Path) -> Result<std::fs::File> {
-    regular_file_metadata(path)?;
-    let file = std::fs::File::open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(header_not_file_error());
-    }
-    Ok(file)
-}
-
-pub(crate) fn process_connection_lock(path: &Path) -> Result<Arc<Mutex<()>>> {
-    let key = connection_lock_key(path)?;
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
-    let mut locks = LOCKS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // The store holds the strong Arc; the registry only keeps Weak so the
-    // mutex dies with the last store handle. Sweep dead entries on lookup so
-    // transient database paths cannot accumulate.
-    locks.retain(|_, weak| weak.upgrade().is_some());
-    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
-        return Ok(lock);
-    }
-    let lock = Arc::new(Mutex::new(()));
-    locks.insert(key, Arc::downgrade(&lock));
-    Ok(lock)
-}
-
-pub(crate) fn acquire_op_lock(lock: &Mutex<()>) -> MutexGuard<'_, ()> {
-    lock.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-#[cfg(not(windows))]
-fn database_parent(path: &Path) -> &Path {
-    path.parent()
-        .filter(|value| !value.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-}
-
-fn ends_with_path_separator(path: &Path) -> bool {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    #[cfg(windows)]
-    {
-        bytes.ends_with(b"\\") || bytes.ends_with(b"/")
-    }
-    #[cfg(not(windows))]
-    {
-        bytes.ends_with(b"/")
-    }
-}
-
-/// Normalize a task database path into a stable per-file lock key without
-/// creating directories or files on disk.
-///
-/// Canonicalizes the deepest existing ancestor and replays any not-yet-created
-/// trailing components, so `open` (before parent or file creation) and later
-/// opens share one key. `.` and `..` collapse, including `..` through a missing
-/// directory. On Windows, `std::path::absolute` plus a non-verbatim trailing
-/// dot/space trim match Win32 and SQLite; verbatim paths keep those characters
-/// because they name a different file. On Windows and macOS the key is then
-/// case-folded. Linux keeps the exact spelling. Parent creation stays in
-/// `prepare_database_path`, which runs only on the write path after this lock
-/// is held.
-fn connection_lock_key(path: &Path) -> Result<PathBuf> {
-    if path.as_os_str().is_empty() || path.file_name().is_none() || ends_with_path_separator(path) {
-        return Err(TaskStoreError::InvalidInput(
-            "task database path must include a file name".into(),
-        ));
-    }
-    #[cfg(windows)]
-    let verbatim = is_windows_verbatim(path);
-    #[cfg(windows)]
-    if !verbatim && let Some(raw_name) = path.file_name() {
-        let _ = trim_windows_component(raw_name)?;
-    }
-    let absolute = std::path::absolute(path)?;
-    if absolute.file_name().is_none() || ends_with_path_separator(&absolute) {
-        return Err(TaskStoreError::InvalidInput(
-            "task database path must include a file name".into(),
-        ));
-    }
-    let mut cursor = absolute.as_path();
-    let mut tail = Vec::new();
-    let canonical_base = loop {
-        match std::fs::canonicalize(cursor) {
-            Ok(canonical) => break canonical,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                let Some(parent) = cursor.parent() else {
-                    return Err(error.into());
-                };
-                let component = cursor
-                    .components()
-                    .next_back()
-                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
-                if matches!(component, Component::RootDir | Component::Prefix(_)) {
-                    return Err(error.into());
-                }
-                tail.push(component);
-                cursor = parent;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    };
-    let mut resolved = canonical_base;
-    for component in tail.into_iter().rev() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            Component::Normal(name) => {
-                #[cfg(windows)]
-                if !verbatim {
-                    resolved.push(trim_windows_component(name)?);
-                    continue;
-                }
-                resolved.push(name);
-            }
-            Component::RootDir | Component::Prefix(_) => {}
-        }
-    }
-    if resolved.file_name().is_none() {
-        return Err(TaskStoreError::InvalidInput(
-            "task database path must include a file name".into(),
-        ));
-    }
-    Ok(fold_lock_key_case(resolved))
-}
-
-#[cfg(windows)]
-fn is_windows_verbatim(path: &Path) -> bool {
-    matches!(
-        path.components().next(),
-        Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim()
-    )
-}
-
-#[cfg(windows)]
-fn trim_windows_component(name: &std::ffi::OsStr) -> Result<std::ffi::OsString> {
-    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
-
-    let mut units: Vec<u16> = name.encode_wide().collect();
-    while matches!(units.last().copied(), Some(0x0020 | 0x002E)) {
-        units.pop();
-    }
-    if units.is_empty() {
-        return Err(TaskStoreError::InvalidInput(
-            "task database path must include a file name".into(),
-        ));
-    }
-    Ok(std::ffi::OsString::from_wide(&units))
-}
-
-/// Fold case for platforms whose default file systems are case-insensitive.
-///
-/// Uppercase and then lowercase merges aliases that either direction alone
-/// misses, including Greek final sigma and long s. Merging extra spellings
-/// only serializes more; merging too little lets two same-process connections
-/// overlap on one file.
-#[cfg(windows)]
-fn fold_lock_key_case(path: PathBuf) -> PathBuf {
-    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
-
-    if let Some(utf8) = path.to_str() {
-        return PathBuf::from(utf8.to_uppercase().to_lowercase());
-    }
-    let mut folded = Vec::new();
-    for unit in path.as_os_str().encode_wide() {
-        if let Some(ch) = char::from_u32(u32::from(unit)) {
-            let mut buf = [0_u16; 2];
-            for upper in ch.to_uppercase() {
-                for lower in upper.to_lowercase() {
-                    folded.extend_from_slice(lower.encode_utf16(&mut buf));
-                }
-            }
-        } else {
-            folded.push(unit);
-        }
-    }
-    PathBuf::from(std::ffi::OsString::from_wide(&folded))
-}
-
-/// Fold case for platforms whose default file systems are case-insensitive.
-///
-/// Uppercase and then lowercase merges aliases that either direction alone
-/// misses, including Greek final sigma and long s. Merging extra spellings
-/// only serializes more; merging too little lets two same-process connections
-/// overlap on one file.
-#[cfg(target_os = "macos")]
-fn fold_lock_key_case(path: PathBuf) -> PathBuf {
-    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-
-    if let Some(utf8) = path.to_str() {
-        return PathBuf::from(utf8.to_uppercase().to_lowercase());
-    }
-    let mut bytes = path.as_os_str().as_bytes().to_vec();
-    bytes.make_ascii_uppercase();
-    bytes.make_ascii_lowercase();
-    PathBuf::from(std::ffi::OsString::from_vec(bytes))
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn fold_lock_key_case(path: PathBuf) -> PathBuf {
-    path
-}
-
-#[cfg(unix)]
-fn ensure_parent_directory(parent: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    reject_symlink_components(parent)?;
-    if !parent.try_exists()? {
-        std::fs::create_dir_all(parent)?;
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-    }
-    validate_private_directory(parent)
-}
-
-#[cfg(unix)]
-pub(crate) fn prepare_database_path(path: &Path) -> Result<()> {
-    let parent = database_parent(path);
-    ensure_parent_directory(parent)?;
-    reject_symlink_components(path)?;
-    reject_existing_sidecar_symlinks(path)?;
-
-    // Never expose the final SQLite path while this process still owns a raw
-    // descriptor for its inode. Closing any descriptor for an inode discards
-    // this process's POSIX locks, including locks acquired by another SQLite
-    // connection after observing the final path.
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let candidate = create_closed_database_candidate(parent)?;
-            publish_database_candidate(&candidate, path)?;
-        }
-        Err(error) => return Err(error.into()),
-    }
-    validate_database_files(path)
-}
-
-#[cfg(unix)]
-fn create_closed_database_candidate(parent: &Path) -> Result<PathBuf> {
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-
-    for _ in 0..DATABASE_CREATE_ATTEMPTS {
-        let sequence = DATABASE_CREATE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(
-            "{DATABASE_CREATE_PREFIX}-{}-{sequence}",
-            std::process::id()
-        ));
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&candidate)
-        {
-            Ok(file) => {
-                let configured = (|| -> std::io::Result<()> {
-                    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-                    let metadata = file.metadata()?;
-                    if !metadata.is_file() || metadata.permissions().mode() & 0o7777 != 0o600 {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "new task database candidate is not a private regular file",
-                        ));
-                    }
-                    Ok(())
-                })();
-                drop(file);
-                if let Err(error) = configured {
-                    let _ = std::fs::remove_file(&candidate);
-                    return Err(error.into());
-                }
-                return Ok(candidate);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "could not reserve a unique task database candidate",
-    )
-    .into())
-}
-
-#[cfg(unix)]
-fn publish_database_candidate(candidate: &Path, path: &Path) -> Result<()> {
-    let published = std::fs::hard_link(candidate, path);
-    let _ = std::fs::remove_file(candidate);
-    match published {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            validate_database_files(path)
-        }
-        Err(error) => Err(error.into()),
-    }
-}
-
-#[cfg(windows)]
-fn map_securefile_error(error: vyane_core::securefile::SecureFileError) -> TaskStoreError {
-    match error {
-        vyane_core::securefile::SecureFileError::Io { message, source } => {
-            if message.contains("Too many levels of symbolic links")
-                || matches!(
-                    source.kind(),
-                    std::io::ErrorKind::IsADirectory | std::io::ErrorKind::NotADirectory
-                )
-            {
-                TaskStoreError::InvalidInput(message)
-            } else {
-                TaskStoreError::Io(source)
-            }
-        }
-        other => TaskStoreError::InvalidInput(other.to_string()),
-    }
-}
-
-#[cfg(windows)]
-fn ensure_parent_directory(parent: &Path) -> Result<()> {
-    let absolute_parent = std::path::absolute(parent)?;
-    let mut existing = absolute_parent.clone();
-    let mut missing = Vec::new();
-    loop {
-        match std::fs::symlink_metadata(&existing) {
-            Ok(_) => break,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let Some(name) = existing.file_name().map(std::ffi::OsStr::to_os_string) else {
-                    return Err(error.into());
-                };
-                missing.push(name);
-                if !existing.pop() {
-                    return Err(error.into());
-                }
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    let pinned = vyane_core::securefile::pin_directory(&existing).map_err(map_securefile_error)?;
-    drop(pinned);
-    for name in missing.into_iter().rev() {
-        existing.push(name);
-        match std::fs::create_dir(&existing) {
-            Ok(()) => {
-                vyane_core::securefile::make_private(
-                    &existing,
-                    Some(vyane_core::securefile::PRIVATE_DIR_MODE),
-                )
-                .map_err(map_securefile_error)?;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    let pinned =
-        vyane_core::securefile::pin_directory(&absolute_parent).map_err(map_securefile_error)?;
-    drop(pinned);
-    Ok(())
-}
-
-#[cfg(windows)]
-pub(crate) fn prepare_database_path(path: &Path) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|value| !value.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    ensure_parent_directory(parent)?;
-    reject_symlink_components(path)?;
-    reject_existing_sidecar_symlinks(path)?;
-
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let candidate = create_closed_database_candidate(parent)?;
-            publish_database_candidate(&candidate, path)?;
-        }
-        Err(error) => return Err(error.into()),
-    }
-    validate_database_files_strict(path)
-}
-
-#[cfg(windows)]
-fn create_closed_database_candidate(parent: &Path) -> Result<PathBuf> {
-    use vyane_core::securefile::{
-        OpenFlags as SecureOpenFlags, PRIVATE_FILE_MODE, SecureTarget, make_private_fd,
-        open_nofollow, private_problem,
-    };
-
-    for _ in 0..DATABASE_CREATE_ATTEMPTS {
-        let sequence = DATABASE_CREATE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(
-            "{DATABASE_CREATE_PREFIX}-{}-{sequence}",
-            std::process::id()
-        ));
-        match open_nofollow(
-            &candidate,
-            SecureOpenFlags::RDWR | SecureOpenFlags::CREAT | SecureOpenFlags::EXCL,
-            PRIVATE_FILE_MODE,
-        ) {
-            Ok(file) => {
-                let configured = (|| -> Result<()> {
-                    make_private_fd(&file, PRIVATE_FILE_MODE).map_err(map_securefile_error)?;
-                    if private_problem(SecureTarget::File(&file), None, false)
-                        .map_err(map_securefile_error)?
-                        .is_some()
-                    {
-                        return Err(TaskStoreError::InvalidInput(
-                            "new task database candidate is not a private regular file".into(),
-                        ));
-                    }
-                    Ok(())
-                })();
-                drop(file);
-                if let Err(error) = configured {
-                    let _ = std::fs::remove_file(&candidate);
-                    return Err(error);
-                }
-                return Ok(candidate);
-            }
-            Err(error) if error.io_kind() == Some(std::io::ErrorKind::AlreadyExists) => {}
-            Err(error) => return Err(map_securefile_error(error)),
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "could not reserve a unique task database candidate",
-    )
-    .into())
-}
-
-#[cfg(windows)]
-const WINDOWS_ERROR_ACCESS_DENIED: i32 = 5;
-#[cfg(windows)]
-const WINDOWS_ERROR_SHARING_VIOLATION: i32 = 32;
-#[cfg(windows)]
-const WINDOWS_TRANSIENT_RETRY_DELAYS: [Duration; 7] = [
-    Duration::from_millis(2),
-    Duration::from_millis(5),
-    Duration::from_millis(10),
-    Duration::from_millis(20),
-    Duration::from_millis(40),
-    Duration::from_millis(80),
-    Duration::from_millis(120),
-];
-
-#[cfg(windows)]
-fn is_transient_windows_io(error: &std::io::Error, allow_access_denied: bool) -> bool {
-    match error.raw_os_error() {
-        Some(WINDOWS_ERROR_SHARING_VIOLATION) => true,
-        Some(WINDOWS_ERROR_ACCESS_DENIED) => allow_access_denied,
-        _ => false,
-    }
-}
-
-#[cfg(windows)]
-fn is_transient_windows_securefile(
-    error: &vyane_core::securefile::SecureFileError,
-    allow_access_denied: bool,
-) -> bool {
-    match error {
-        vyane_core::securefile::SecureFileError::Io { source, .. } => {
-            is_transient_windows_io(source, allow_access_denied)
-        }
-        _ => false,
-    }
-}
-
-#[cfg(windows)]
-fn retry_windows_transient<T, E>(
-    mut operation: impl FnMut() -> std::result::Result<T, E>,
-    is_transient: impl Fn(&E) -> bool,
-) -> std::result::Result<T, E> {
-    for delay in WINDOWS_TRANSIENT_RETRY_DELAYS {
-        match operation() {
-            Ok(value) => return Ok(value),
-            Err(error) if is_transient(&error) => std::thread::sleep(delay),
-            Err(error) => return Err(error),
-        }
-    }
-    operation()
-}
-
-#[cfg(windows)]
-fn publish_database_candidate(candidate: &Path, path: &Path) -> Result<()> {
-    let published = retry_windows_transient(
-        || std::fs::hard_link(candidate, path),
-        |error| is_transient_windows_io(error, true),
-    );
-    let _ = retry_windows_transient(
-        || std::fs::remove_file(candidate),
-        |error| is_transient_windows_io(error, true),
-    );
-    match published {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            validate_database_files_strict(path)
-        }
-        Err(error) => Err(error.into()),
-    }
-}
-
-#[cfg(windows)]
-fn reject_symlink_components(path: &Path) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|value| !value.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let pinned = vyane_core::securefile::pin_directory(parent).map_err(map_securefile_error)?;
-    drop(pinned);
-    match retry_windows_transient(
-        || std::fs::symlink_metadata(path),
-        |error| is_transient_windows_io(error, false),
-    ) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(TaskStoreError::InvalidInput(
-            "task database path must not traverse a symlink".into(),
-        )),
-        Ok(metadata) if !metadata.is_file() => Err(TaskStoreError::InvalidInput(
-            "task database files must be regular files".into(),
-        )),
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
-
-#[cfg(windows)]
-fn reject_existing_sidecar_symlinks(path: &Path) -> Result<()> {
-    for candidate in [sqlite_sidecar(path, "-wal"), sqlite_sidecar(path, "-shm")] {
-        match retry_windows_transient(
-            || std::fs::symlink_metadata(&candidate),
-            |error| is_transient_windows_io(error, true),
-        ) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(TaskStoreError::InvalidInput(
-                    "task database sidecars must not be symlinks".into(),
-                ));
-            }
-            Ok(metadata) if !metadata.is_file() => {
-                return Err(TaskStoreError::InvalidInput(
-                    "task database files must be regular files".into(),
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SidecarModePolicy {
-    Strict,
-    AwaitInheritedTightening,
-    TightenInherited,
-}
-
-#[cfg(windows)]
-fn parent_has_non_private_mode(path: &Path) -> bool {
-    use vyane_core::securefile::{PrivateProblem, SecureTarget, private_problem};
-
-    let parent = path
-        .parent()
-        .filter(|value| !value.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    matches!(
-        retry_windows_transient(
-            || private_problem(SecureTarget::Path(parent), None, false),
-            |error| is_transient_windows_securefile(error, false),
-        ),
-        Ok(Some(PrivateProblem::Mode))
-    )
-}
-
-#[cfg(windows)]
-fn validate_database_files_strict(path: &Path) -> Result<()> {
-    validate_database_file(path, true, SidecarModePolicy::Strict)?;
-    let sidecar_policy = if parent_has_non_private_mode(path) {
-        SidecarModePolicy::AwaitInheritedTightening
-    } else {
-        SidecarModePolicy::Strict
-    };
-    validate_database_file(&sqlite_sidecar(path, "-wal"), false, sidecar_policy)?;
-    validate_database_file(&sqlite_sidecar(path, "-shm"), false, sidecar_policy)
-}
-
-#[cfg(windows)]
-pub(crate) fn validate_database_files(path: &Path) -> Result<()> {
-    validate_database_file(path, true, SidecarModePolicy::Strict)?;
-    let sidecar_policy = if parent_has_non_private_mode(path) {
-        SidecarModePolicy::TightenInherited
-    } else {
-        SidecarModePolicy::Strict
-    };
-    validate_database_file(&sqlite_sidecar(path, "-wal"), false, sidecar_policy)?;
-    validate_database_file(&sqlite_sidecar(path, "-shm"), false, sidecar_policy)
-}
-
-#[cfg(windows)]
-fn validate_database_file(
-    path: &Path,
-    required: bool,
-    sidecar_mode_policy: SidecarModePolicy,
-) -> Result<()> {
-    use vyane_core::securefile::{
-        PRIVATE_FILE_MODE, PrivateProblem, SecureTarget, make_private, private_problem,
-    };
-
-    // WAL and SHM sidecars are unlinked by SQLite whenever the last connection
-    // closes. On Windows NTFS, opening or stating a delete-pending file returns
-    // ERROR_ACCESS_DENIED (5) until the handle finishes closing, and concurrent
-    // opens can briefly hit ERROR_SHARING_VIOLATION (32). Bounded retries let
-    // transient teardown settle to NotFound or a live file while still failing
-    // closed on persistent permission errors.
-    let allow_access_denied = !required;
-
-    match retry_windows_transient(
-        || std::fs::symlink_metadata(path),
-        |error| is_transient_windows_io(error, allow_access_denied),
-    ) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(TaskStoreError::InvalidInput(
-                "task database files must not be symlinks".into(),
-            ));
-        }
-        Ok(metadata) if !metadata.is_file() => {
-            return Err(TaskStoreError::InvalidInput(
-                "task database files must be regular files".into(),
-            ));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !required => {
-            return Ok(());
-        }
-        Err(error) => return Err(error.into()),
-    }
-
-    let mut attempt = 0usize;
-    loop {
-        let problem = match private_problem(SecureTarget::Path(path), None, false) {
-            Ok(problem) => problem,
-            Err(error) if !required && error.io_kind() == Some(std::io::ErrorKind::NotFound) => {
-                return Ok(());
-            }
-            Err(error) if is_transient_windows_securefile(&error, allow_access_denied) => {
-                if let Some(&delay) = WINDOWS_TRANSIENT_RETRY_DELAYS.get(attempt) {
-                    attempt += 1;
-                    std::thread::sleep(delay);
-                    continue;
-                }
-                return Err(map_securefile_error(error));
-            }
-            Err(error) => return Err(map_securefile_error(error)),
-        };
-
-        match problem {
-            None => return Ok(()),
-            Some(PrivateProblem::Owner) => {
-                return Err(TaskStoreError::InvalidInput(
-                    "task database file must be owned by the current user and must not be a symlink or junction"
-                        .into(),
-                ));
-            }
-            Some(PrivateProblem::Mode) => match sidecar_mode_policy {
-                SidecarModePolicy::Strict => {
-                    return Err(TaskStoreError::InvalidInput(
-                        "task database file permissions must be private; repair them while the store is offline"
-                            .into(),
-                    ));
-                }
-                SidecarModePolicy::AwaitInheritedTightening => {
-                    if let Some(&delay) = WINDOWS_TRANSIENT_RETRY_DELAYS.get(attempt) {
-                        attempt += 1;
-                        std::thread::sleep(delay);
-                        continue;
-                    }
-                    return Err(TaskStoreError::InvalidInput(
-                        "task database file permissions must be private; repair them while the store is offline"
-                            .into(),
-                    ));
-                }
-                SidecarModePolicy::TightenInherited => {
-                    match make_private(path, Some(PRIVATE_FILE_MODE)) {
-                        Ok(()) => {
-                            if let Some(&delay) = WINDOWS_TRANSIENT_RETRY_DELAYS.get(attempt) {
-                                attempt += 1;
-                                if attempt > 1 {
-                                    std::thread::sleep(delay);
-                                }
-                                continue;
-                            }
-                            match private_problem(SecureTarget::Path(path), None, false) {
-                                Ok(None) => return Ok(()),
-                                Ok(Some(PrivateProblem::Owner)) => {
-                                    return Err(TaskStoreError::InvalidInput(
-                                        "task database file must be owned by the current user and must not be a symlink or junction"
-                                            .into(),
-                                    ));
-                                }
-                                Ok(Some(PrivateProblem::Mode)) => {
-                                    return Err(TaskStoreError::InvalidInput(
-                                        "task database file permissions must be private; repair them while the store is offline"
-                                            .into(),
-                                    ));
-                                }
-                                Err(error)
-                                    if !required
-                                        && error.io_kind()
-                                            == Some(std::io::ErrorKind::NotFound) =>
-                                {
-                                    return Ok(());
-                                }
-                                Err(error) => return Err(map_securefile_error(error)),
-                            }
-                        }
-                        Err(error)
-                            if !required
-                                && error.io_kind() == Some(std::io::ErrorKind::NotFound) =>
-                        {
-                            return Ok(());
-                        }
-                        Err(error)
-                            if is_transient_windows_securefile(&error, allow_access_denied) =>
-                        {
-                            if let Some(&delay) = WINDOWS_TRANSIENT_RETRY_DELAYS.get(attempt) {
-                                attempt += 1;
-                                std::thread::sleep(delay);
-                                continue;
-                            }
-                            return Err(map_securefile_error(error));
-                        }
-                        Err(error) => return Err(map_securefile_error(error)),
-                    }
-                }
-            },
-        }
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn ensure_parent_directory(parent: &Path) -> Result<()> {
-    if !parent.as_os_str().is_empty() {
-        std::fs::create_dir_all(parent)?;
-    }
-    Ok(())
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(crate) fn prepare_database_path(path: &Path) -> Result<()> {
-    ensure_parent_directory(database_parent(path))?;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
-    Ok(())
-}
-
-#[cfg(unix)]
-pub(crate) fn validate_database_files(path: &Path) -> Result<()> {
-    // Keep this metadata-only. SQLite owns the descriptors for these files;
-    // opening and dropping a second descriptor can silently destroy its
-    // process-wide POSIX locks while a connection or transaction is live.
-    validate_database_file(path, true)?;
-    validate_database_file(&sqlite_sidecar(path, "-wal"), false)?;
-    validate_database_file(&sqlite_sidecar(path, "-shm"), false)
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(crate) fn validate_database_files(_path: &Path) -> Result<()> {
-    Ok(())
-}
-
-#[cfg(any(unix, windows))]
-fn sqlite_sidecar(path: &Path, suffix: &str) -> PathBuf {
-    let mut value = path.as_os_str().to_os_string();
-    value.push(suffix);
-    PathBuf::from(value)
-}
-
-#[cfg(unix)]
-fn validate_private_directory(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let metadata = std::fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(TaskStoreError::InvalidInput(
-            "task database parent must be a real directory".into(),
-        ));
-    }
-    if metadata.permissions().mode() & 0o022 != 0 {
-        return Err(TaskStoreError::InvalidInput(
-            "task database parent must not be group- or world-writable".into(),
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn reject_symlink_components(path: &Path) -> Result<()> {
-    let mut current = PathBuf::new();
-    for component in path.components() {
-        current.push(component.as_os_str());
-        match std::fs::symlink_metadata(&current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(TaskStoreError::InvalidInput(
-                    "task database path must not traverse a symlink".into(),
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn reject_existing_sidecar_symlinks(path: &Path) -> Result<()> {
-    for candidate in [sqlite_sidecar(path, "-wal"), sqlite_sidecar(path, "-shm")] {
-        match std::fs::symlink_metadata(candidate) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(TaskStoreError::InvalidInput(
-                    "task database sidecars must not be symlinks".into(),
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn validate_database_file(path: &Path, required: bool) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(TaskStoreError::InvalidInput(
-            "task database files must not be symlinks".into(),
-        )),
-        Ok(metadata) if !metadata.is_file() => Err(TaskStoreError::InvalidInput(
-            "task database files must be regular files".into(),
-        )),
-        Ok(metadata) if metadata.permissions().mode() & 0o7777 != 0o600 => {
-            Err(TaskStoreError::InvalidInput(
-                "task database file permissions must be 0600; repair them while the store is offline"
-                    .into(),
-            ))
-        }
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !required => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
-
 pub(crate) fn normalize_timestamp(value: DateTime<Utc>) -> Result<DateTime<Utc>> {
     DateTime::<Utc>::from_timestamp_millis(value.timestamp_millis()).ok_or_else(|| {
         TaskStoreError::InvalidInput("timestamp is outside SQLite millisecond range".into())
@@ -2342,18 +1326,46 @@ fn normalize_lease(lease: Lease) -> Result<Lease> {
 }
 
 pub(crate) fn user_version(connection: &Connection) -> Result<u32> {
-    let value: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    u32::try_from(value).map_err(|_| {
-        TaskStoreError::CorruptData(format!(
-            "invalid negative or oversized user_version {value}"
-        ))
-    })
+    Ok(vyane_store::user_version(connection)?)
 }
 
+#[cfg(test)]
 fn task_row(connection: &Connection, owner: &str, id: &str) -> Result<Option<TaskRecord>> {
-    let sql = format!("SELECT {TASK_COLUMNS} FROM tasks WHERE owner = ?1 AND id = ?2");
-    Ok(connection
-        .query_row(&sql, params![owner, id], row_to_task)
+    let mut statement = connection.prepare_cached(SELECT_TASK_BY_ID_SQL)?;
+    Ok(statement
+        .query_row(params![owner, id], row_to_task)
+        .optional()?)
+}
+
+fn task_with_persistence_row(row: &Row<'_>) -> rusqlite::Result<TaskRecord> {
+    let mut record = row_to_task(row)?;
+    let has_persistence: Option<String> = row.get(24)?;
+    if has_persistence.is_some() {
+        let ledger_state: String = row.get(25)?;
+        let ledger_kind: Option<String> = row.get(26)?;
+        let session_state: String = row.get(27)?;
+        let session_kind: Option<String> = row.get(28)?;
+        let persistence = persistence_from_parts(
+            &ledger_state,
+            ledger_kind.as_deref(),
+            &session_state,
+            session_kind.as_deref(),
+        )
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(25, Type::Text, Box::new(error))
+        })?;
+        record.persistence = Some(persistence);
+    }
+    validate_recorded_persistence(&record).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(25, Type::Text, Box::new(error))
+    })?;
+    Ok(record)
+}
+
+fn get_joined(connection: &Connection, owner: &str, id: &str) -> Result<Option<TaskRecord>> {
+    let mut statement = connection.prepare_cached(SELECT_TASK_WITH_PERSISTENCE_SQL)?;
+    Ok(statement
+        .query_row(params![owner, id], task_with_persistence_row)
         .optional()?)
 }
 
@@ -2362,36 +1374,43 @@ fn get_in_connection(
     owner: &str,
     id: &str,
 ) -> Result<Option<TaskRecord>> {
-    let transaction = read_transaction(connection)?;
-    let record = task_row(&transaction, owner, id)?;
-    // The task row is already loaded. A settlement that commits before the
-    // persistence read must not be paired with that row.
     #[cfg(test)]
-    if record.is_some() {
-        pause_between_task_and_persistence_reads();
+    if has_task_persistence_read_gap_hook() {
+        let transaction = read_transaction(connection)?;
+        let record = task_row(&transaction, owner, id)?;
+        // The task row is already loaded. A settlement that commits before the
+        // persistence read must not be paired with that row.
+        if record.is_some() {
+            pause_between_task_and_persistence_reads();
+        }
+        let record = record
+            .map(|record| finish_task(&transaction, record))
+            .transpose()?;
+        transaction.commit()?;
+        return Ok(record);
     }
-    let record = record
-        .map(|record| finish_task(&transaction, record))
-        .transpose()?;
-    transaction.commit()?;
-    Ok(record)
+    // Single statement LEFT JOIN executes within one atomic WAL read snapshot
+    // and avoids BEGIN/COMMIT plus a second query on every point read.
+    get_joined(connection, owner, id)
 }
 
 fn get_in_transaction(
-    transaction: &Transaction<'_>,
+    connection: &Connection,
     owner: &str,
     id: &str,
 ) -> Result<Option<TaskRecord>> {
-    let record = task_row(transaction, owner, id)?;
-    record
-        .map(|record| finish_task(transaction, record))
-        .transpose()
+    get_joined(connection, owner, id)
 }
 
 #[cfg(test)]
 thread_local! {
     static TASK_PERSISTENCE_READ_GAP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn has_task_persistence_read_gap_hook() -> bool {
+    TASK_PERSISTENCE_READ_GAP.with(|slot| slot.borrow().is_some())
 }
 
 /// Test-only gap between the task-row read and the persistence read.
@@ -2420,6 +1439,7 @@ fn clear_task_persistence_read_gap_hook() {
     });
 }
 
+#[cfg(test)]
 fn finish_task(connection: &Connection, mut record: TaskRecord) -> Result<TaskRecord> {
     record.persistence = load_persistence(connection, &record.owner, &record.id)?;
     validate_recorded_persistence(&record)?;
@@ -2445,7 +1465,7 @@ fn attach_persistence(connection: &Connection, records: &mut [TaskRecord]) -> Re
     let mut values = Vec::with_capacity(records.len() + 1);
     values.push(Value::Text(owner));
     values.extend(records.iter().map(|record| Value::Text(record.id.clone())));
-    let mut statement = connection.prepare(&sql)?;
+    let mut statement = connection.prepare_cached(&sql)?;
     let rows = statement.query_map(params_from_iter(values), persistence_row)?;
     let mut by_id = std::collections::HashMap::new();
     for row in rows {
@@ -2463,24 +1483,21 @@ fn attach_persistence(connection: &Connection, records: &mut [TaskRecord]) -> Re
     Ok(())
 }
 
+#[cfg(test)]
 fn load_persistence(
     connection: &Connection,
     owner: &str,
     id: &str,
 ) -> Result<Option<TaskDispatchPersistence>> {
-    connection
-        .query_row(
-            "SELECT ledger_state, ledger_kind, session_state, session_kind \
-             FROM task_dispatch_persistence WHERE owner = ?1 AND task_id = ?2",
-            params![owner, id],
-            |row| {
-                let ledger_state: String = row.get(0)?;
-                let ledger_kind: Option<String> = row.get(1)?;
-                let session_state: String = row.get(2)?;
-                let session_kind: Option<String> = row.get(3)?;
-                Ok((ledger_state, ledger_kind, session_state, session_kind))
-            },
-        )
+    let mut statement = connection.prepare_cached(SELECT_PERSISTENCE_BY_ID_SQL)?;
+    statement
+        .query_row(params![owner, id], |row| {
+            let ledger_state: String = row.get(0)?;
+            let ledger_kind: Option<String> = row.get(1)?;
+            let session_state: String = row.get(2)?;
+            let session_kind: Option<String> = row.get(3)?;
+            Ok((ledger_state, ledger_kind, session_state, session_kind))
+        })
         .optional()?
         .map(|(ledger_state, ledger_kind, session_state, session_kind)| {
             persistence_from_parts(
@@ -2538,27 +1555,23 @@ fn validate_recorded_persistence(record: &TaskRecord) -> Result<()> {
 }
 
 fn insert_persistence(
-    transaction: &Transaction<'_>,
+    connection: &Connection,
     owner: &str,
     id: &str,
     persistence: TaskDispatchPersistence,
 ) -> Result<()> {
     let (ledger_state, ledger_kind) = persistence.ledger.stored_parts()?;
     let (session_state, session_kind) = persistence.session.stored_parts()?;
-    transaction
-        .execute(
-            "INSERT INTO task_dispatch_persistence (\
-            owner, task_id, ledger_state, ledger_kind, session_state, session_kind\
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                owner,
-                id,
-                ledger_state,
-                ledger_kind,
-                session_state,
-                session_kind
-            ],
-        )
+    let mut statement = connection.prepare_cached(INSERT_PERSISTENCE_SQL)?;
+    statement
+        .execute(params![
+            owner,
+            id,
+            ledger_state,
+            ledger_kind,
+            session_state,
+            session_kind
+        ])
         .map_err(persistence_write_error)?;
     Ok(())
 }
@@ -2574,93 +1587,69 @@ fn persistence_write_error(error: rusqlite::Error) -> TaskStoreError {
     }
 }
 
-fn insert_snapshot(transaction: &Transaction<'_>, record: &TaskRecord) -> Result<()> {
+fn insert_snapshot(connection: &Connection, record: &TaskRecord) -> Result<()> {
     let controller = ControllerColumns::from(record.controller.as_ref());
-    transaction.execute(
-        "INSERT INTO tasks (\
-            id, record_schema, owner, kind, origin, state, task_digest, target_key, \
-            created_at_ms, started_at_ms, updated_at_ms, finished_at_ms, revision, executor_epoch, \
-            controller_kind, controller_instance_id, controller_pid, controller_pgid, \
-            controller_started_at_ms, controller_birth_fingerprint, lease_owner, \
-            lease_expires_at_ms, ledger_run_id, failure_code\
-         ) VALUES (\
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, \
-            ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24\
-         )",
-        params![
-            record.id,
-            i64::from(RECORD_SCHEMA),
-            record.owner,
-            record.kind.as_str(),
-            record.origin.as_str(),
-            record.state.as_str(),
-            record.task_digest,
-            record.target_key,
-            record.created_at.timestamp_millis(),
-            record.started_at.map(|value| value.timestamp_millis()),
-            record.updated_at.timestamp_millis(),
-            record.finished_at.map(|value| value.timestamp_millis()),
-            u64_to_i64(record.revision, "revision")?,
-            u64_to_i64(record.executor_epoch, "executor epoch")?,
-            controller.kind,
-            controller.instance_id,
-            controller.pid,
-            controller.pgid,
-            controller.started_at_ms,
-            controller.birth_fingerprint,
-            record.lease.as_ref().map(|value| value.owner.as_str()),
-            record
-                .lease
-                .as_ref()
-                .map(|value| value.expires_at.timestamp_millis()),
-            record.ledger_run_id,
-            record.failure_code.map(FailureCode::as_str),
-        ],
-    )?;
+    let mut statement = connection.prepare_cached(INSERT_TASK_SQL)?;
+    statement.execute(params![
+        record.id,
+        i64::from(RECORD_SCHEMA),
+        record.owner,
+        record.kind.as_str(),
+        record.origin.as_str(),
+        record.state.as_str(),
+        record.task_digest,
+        record.target_key,
+        record.created_at.timestamp_millis(),
+        record.started_at.map(|value| value.timestamp_millis()),
+        record.updated_at.timestamp_millis(),
+        record.finished_at.map(|value| value.timestamp_millis()),
+        u64_to_i64(record.revision, "revision")?,
+        u64_to_i64(record.executor_epoch, "executor epoch")?,
+        controller.kind,
+        controller.instance_id,
+        controller.pid,
+        controller.pgid,
+        controller.started_at_ms,
+        controller.birth_fingerprint,
+        record.lease.as_ref().map(|value| value.owner.as_str()),
+        record
+            .lease
+            .as_ref()
+            .map(|value| value.expires_at.timestamp_millis()),
+        record.ledger_run_id,
+        record.failure_code.map(FailureCode::as_str),
+    ])?;
     Ok(())
 }
 
-fn update_snapshot(
-    transaction: &Transaction<'_>,
-    before: &TaskRecord,
-    after: &TaskRecord,
-) -> Result<()> {
+fn update_snapshot(connection: &Connection, before: &TaskRecord, after: &TaskRecord) -> Result<()> {
     let controller = ControllerColumns::from(after.controller.as_ref());
-    let changed = transaction.execute(
-        "UPDATE tasks SET \
-            state = ?1, started_at_ms = ?2, updated_at_ms = ?3, finished_at_ms = ?4, \
-            revision = ?5, executor_epoch = ?6, controller_kind = ?7, \
-            controller_instance_id = ?8, controller_pid = ?9, controller_pgid = ?10, \
-            controller_started_at_ms = ?11, controller_birth_fingerprint = ?12, \
-            lease_owner = ?13, lease_expires_at_ms = ?14, ledger_run_id = ?15, \
-            failure_code = ?16 \
-         WHERE owner = ?17 AND id = ?18 AND revision = ?19 AND executor_epoch = ?20",
-        params![
-            after.state.as_str(),
-            after.started_at.map(|value| value.timestamp_millis()),
-            after.updated_at.timestamp_millis(),
-            after.finished_at.map(|value| value.timestamp_millis()),
-            u64_to_i64(after.revision, "revision")?,
-            u64_to_i64(after.executor_epoch, "executor epoch")?,
-            controller.kind,
-            controller.instance_id,
-            controller.pid,
-            controller.pgid,
-            controller.started_at_ms,
-            controller.birth_fingerprint,
-            after.lease.as_ref().map(|value| value.owner.as_str()),
-            after
-                .lease
-                .as_ref()
-                .map(|value| value.expires_at.timestamp_millis()),
-            after.ledger_run_id,
-            after.failure_code.map(FailureCode::as_str),
-            before.owner,
-            before.id,
-            u64_to_i64(before.revision, "revision")?,
-            u64_to_i64(before.executor_epoch, "executor epoch")?,
-        ],
-    )?;
+    let mut statement = connection.prepare_cached(UPDATE_TASK_SQL)?;
+    let changed = statement.execute(params![
+        after.state.as_str(),
+        after.started_at.map(|value| value.timestamp_millis()),
+        after.updated_at.timestamp_millis(),
+        after.finished_at.map(|value| value.timestamp_millis()),
+        u64_to_i64(after.revision, "revision")?,
+        u64_to_i64(after.executor_epoch, "executor epoch")?,
+        controller.kind,
+        controller.instance_id,
+        controller.pid,
+        controller.pgid,
+        controller.started_at_ms,
+        controller.birth_fingerprint,
+        after.lease.as_ref().map(|value| value.owner.as_str()),
+        after
+            .lease
+            .as_ref()
+            .map(|value| value.expires_at.timestamp_millis()),
+        after.ledger_run_id,
+        after.failure_code.map(FailureCode::as_str),
+        before.owner,
+        before.id,
+        u64_to_i64(before.revision, "revision")?,
+        u64_to_i64(before.executor_epoch, "executor epoch")?,
+    ])?;
     if changed != 1 {
         return Err(TaskStoreError::Conflict {
             id: before.id.clone(),
@@ -2675,7 +1664,7 @@ fn update_snapshot(
 
 #[allow(clippy::too_many_arguments)]
 fn insert_event(
-    transaction: &Transaction<'_>,
+    connection: &Connection,
     owner: &str,
     task_id: &str,
     revision: u64,
@@ -2686,23 +1675,18 @@ fn insert_event(
     actor_instance: Option<&str>,
     executor_epoch: u64,
 ) -> Result<()> {
-    transaction.execute(
-        "INSERT INTO task_events (\
-            owner, task_id, revision, occurred_at_ms, kind, from_state, to_state, \
-            actor_instance, executor_epoch\
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![
-            owner,
-            task_id,
-            u64_to_i64(revision, "revision")?,
-            occurred_at.timestamp_millis(),
-            kind.as_str(),
-            from_state.map(TaskState::as_str),
-            to_state.as_str(),
-            actor_instance,
-            u64_to_i64(executor_epoch, "executor epoch")?,
-        ],
-    )?;
+    let mut statement = connection.prepare_cached(INSERT_EVENT_SQL)?;
+    statement.execute(params![
+        owner,
+        task_id,
+        u64_to_i64(revision, "revision")?,
+        occurred_at.timestamp_millis(),
+        kind.as_str(),
+        from_state.map(TaskState::as_str),
+        to_state.as_str(),
+        actor_instance,
+        u64_to_i64(executor_epoch, "executor epoch")?,
+    ])?;
     Ok(())
 }
 
@@ -3224,14 +2208,71 @@ mod tests {
     use std::process::Command;
     #[cfg(unix)]
     use std::sync::Barrier;
+    use std::sync::RwLock;
+    use std::time::Duration;
 
     #[cfg(unix)]
     use rusqlite::ErrorCode;
+    use rusqlite::OpenFlags;
+    #[cfg(unix)]
+    use vyane_store::DATABASE_CREATE_PREFIX;
+    #[cfg(windows)]
+    use vyane_store::path::is_windows_verbatim;
+    #[cfg(unix)]
+    use vyane_store::sqlite_sidecar;
+    use vyane_store::{DatabaseHeader, SQLITE_HEADER_LEN, SQLITE_HEADER_MAGIC};
 
     use crate::{SqliteDispatchStore, TaskKind, TaskOrigin};
     use vyane_core::ErrorKind;
 
     use super::*;
+
+    fn parse_database_header(header: &[u8]) -> Result<DatabaseHeader> {
+        Ok(vyane_store::parse_database_header(header)?)
+    }
+
+    fn read_database_header(path: &Path) -> Result<DatabaseHeader> {
+        Ok(vyane_store::read_database_header(path)?)
+    }
+
+    fn connection_lock_key(path: &Path) -> Result<PathBuf> {
+        Ok(vyane_store::canonical_db_key(path)?)
+    }
+
+    fn process_connection_lock(path: &Path) -> Result<Arc<RwLock<()>>> {
+        Ok(vyane_store::process_lifecycle_lock(path)?)
+    }
+
+    fn enable_wal(connection: &Connection) -> Result<()> {
+        Ok(vyane_store::enable_wal(connection)?)
+    }
+
+    #[cfg(unix)]
+    fn create_closed_database_candidate(parent: &Path) -> Result<PathBuf> {
+        Ok(vyane_store::path::create_closed_database_candidate(parent)?)
+    }
+
+    #[cfg(unix)]
+    fn publish_database_candidate(candidate: &Path, path: &Path) -> Result<()> {
+        Ok(vyane_store::path::publish_database_candidate(
+            candidate, path,
+        )?)
+    }
+
+    #[cfg(unix)]
+    fn prepare_database_path(path: &Path) -> Result<()> {
+        Ok(vyane_store::prepare_database_path(path)?)
+    }
+
+    #[cfg(unix)]
+    fn open_database(path: &Path) -> Result<Connection> {
+        Ok(vyane_store::open_database(path)?)
+    }
+
+    #[cfg(unix)]
+    fn validate_database_files(path: &Path) -> Result<()> {
+        Ok(vyane_store::validate_database_files(path)?)
+    }
 
     fn sqlite_header(user_version: i32, application_id: i32) -> Vec<u8> {
         let mut header = vec![0_u8; SQLITE_HEADER_LEN];
@@ -3414,6 +2455,57 @@ mod tests {
         };
         assert!(matches!(
             error,
+            TaskStoreError::UnsupportedSchema {
+                found: 4,
+                supported: 3
+            }
+        ));
+    }
+
+    #[test]
+    fn resident_engine_rejects_out_of_process_schema_upgrade_on_reads_and_writes() {
+        let directory = crate::test_support::private_tempdir();
+        let path = directory.path().join("resident-schema-upgrade.sqlite3");
+        let store = SqliteTaskStore::open(&path).expect("initialize task store");
+        let seeded = running_task(&store, "before-upgrade");
+        assert_eq!(
+            store.get("local", "before-upgrade").expect("warm read"),
+            Some(seeded)
+        );
+
+        let upgraded = Connection::open(&path).expect("open external migration connection");
+        upgraded
+            .pragma_update(None, "user_version", 4)
+            .expect("advance database schema version");
+        drop(upgraded);
+
+        let read_err = store
+            .get("local", "before-upgrade")
+            .expect_err("resident reader must reject upgraded schema");
+        assert!(matches!(
+            read_err,
+            TaskStoreError::UnsupportedSchema {
+                found: 4,
+                supported: 3
+            }
+        ));
+
+        let write_err = store
+            .create(
+                "local",
+                NewTask {
+                    id: "after-upgrade".into(),
+                    kind: TaskKind::Dispatch,
+                    origin: TaskOrigin::RestAsync,
+                    task_digest: "0123456789abcdef".into(),
+                    target_key: "test/model".into(),
+                    created_at: DateTime::<Utc>::from_timestamp_millis(1_781_640_000_000)
+                        .expect("timestamp"),
+                },
+            )
+            .expect_err("resident writer must reject upgraded schema");
+        assert!(matches!(
+            write_err,
             TaskStoreError::UnsupportedSchema {
                 found: 4,
                 supported: 3
@@ -3830,9 +2922,21 @@ mod tests {
         let b = SqliteTaskStore::open(&dotted).expect("open dotted task store");
         let c = SqliteTaskStore::open(&via_parent).expect("open parent-aliased task store");
         let d = SqliteTaskStore::open(&other).expect("open distinct task store");
-        assert!(Arc::ptr_eq(&a.op_lock, &b.op_lock));
-        assert!(Arc::ptr_eq(&a.op_lock, &c.op_lock));
-        assert!(!Arc::ptr_eq(&a.op_lock, &d.op_lock));
+        assert!(Arc::ptr_eq(&a.engine, &b.engine));
+        assert!(Arc::ptr_eq(&a.engine, &c.engine));
+        assert!(!Arc::ptr_eq(&a.engine, &d.engine));
+        assert!(Arc::ptr_eq(
+            a.engine.lifecycle_lock(),
+            b.engine.lifecycle_lock()
+        ));
+        assert!(Arc::ptr_eq(
+            a.engine.lifecycle_lock(),
+            c.engine.lifecycle_lock()
+        ));
+        assert!(!Arc::ptr_eq(
+            a.engine.lifecycle_lock(),
+            d.engine.lifecycle_lock()
+        ));
 
         let dispatch_a = SqliteDispatchStore::open(&dispatch).expect("open direct dispatch store");
         let dispatch_b =
@@ -3843,8 +2947,13 @@ mod tests {
         ));
         drop((dispatch_a, dispatch_b));
 
-        let stale = Arc::downgrade(&a.op_lock);
+        let stale_engine = Arc::downgrade(&a.engine);
+        let stale = Arc::downgrade(a.engine.lifecycle_lock());
         drop((a, b, c));
+        assert!(
+            stale_engine.upgrade().is_none(),
+            "registry must not keep a dropped store's resident engine alive"
+        );
         assert!(
             stale.upgrade().is_none(),
             "registry must not keep a dropped store's mutex alive"
@@ -3874,7 +2983,7 @@ mod tests {
             // Creating the file through one spelling must keep the other
             // spellings on the same mutex as the handles taken before it.
             let store = SqliteTaskStore::open(&upper).expect("open upper-case task store");
-            assert!(Arc::ptr_eq(&store.op_lock, &mixed_lock));
+            assert!(Arc::ptr_eq(store.engine.lifecycle_lock(), &mixed_lock));
             assert!(Arc::ptr_eq(
                 &process_connection_lock(&lower).expect("lookup lower-case lock after create"),
                 &mixed_lock
@@ -4169,8 +3278,14 @@ mod tests {
 mod windows_securefile_tests {
     use std::path::Path;
     use std::process::Command;
+    use std::time::Duration;
 
     use vyane_core::securefile::{PrivateProblem, SecureTarget, private_problem};
+    use vyane_store::path::{
+        WINDOWS_ERROR_ACCESS_DENIED, WINDOWS_ERROR_SHARING_VIOLATION, is_transient_windows_io,
+        retry_windows_transient,
+    };
+    use vyane_store::sqlite_sidecar;
 
     use super::*;
 

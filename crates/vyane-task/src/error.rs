@@ -81,6 +81,20 @@ impl TaskStoreError {
     }
 }
 
+impl From<vyane_store::StoreError> for TaskStoreError {
+    fn from(error: vyane_store::StoreError) -> Self {
+        match error {
+            vyane_store::StoreError::InvalidInput(message) => Self::InvalidInput(message),
+            vyane_store::StoreError::UnsupportedSchema { found, supported } => {
+                Self::UnsupportedSchema { found, supported }
+            }
+            vyane_store::StoreError::CorruptData(message) => Self::CorruptData(message),
+            vyane_store::StoreError::Sqlite(error) => Self::from(error),
+            vyane_store::StoreError::Io(error) => Self::Io(error),
+        }
+    }
+}
+
 impl From<rusqlite::Error> for TaskStoreError {
     fn from(error: rusqlite::Error) -> Self {
         match error {

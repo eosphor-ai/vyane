@@ -1346,11 +1346,16 @@ fn recorded_dispatch_persistence_round_trips_and_rejects_a_different_replay() {
         )
         .unwrap();
     assert_eq!(stored_marker, 0);
+    // With a resident WAL engine still holding the store open, VACUUM alone
+    // does not unlink `-wal`, leaving this test's own dropped CREATE TRIGGER
+    // frame in `-wal`. Truncating the WAL checkpoint flushes the vacuumed state
+    // cleanly while keeping every table row intact for the raw-byte canary scan.
     connection
         .execute_batch(
             "PRAGMA secure_delete = ON;
              DROP TRIGGER reject_marked_persistence_insert;
-             VACUUM;",
+             VACUUM;
+             PRAGMA wal_checkpoint(TRUNCATE);",
         )
         .unwrap();
     drop(connection);

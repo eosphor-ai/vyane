@@ -18,6 +18,7 @@ readonly CRATES_IO_USER_AGENT="vyane-release-workflow (github.com/eosphor-ai/vya
 # packages, so adding a crate requires an intentional release-plan update.
 readonly PUBLISH_ORDER=(
   vyane-core
+  vyane-store
   vyane-agent
   vyane-message
   vyane-goal
