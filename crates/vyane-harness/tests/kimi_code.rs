@@ -442,7 +442,60 @@ async fn available_checks_the_binary_without_running_it() {
 }
 
 #[tokio::test]
-async fn stream_and_spawn_authority_fail_closed_without_starting_the_process() {
+async fn stream_emits_live_events_and_returns_same_outcome() {
+    let dir = TempDir::new().unwrap();
+    let bin = write_script(
+        &dir,
+        "fake-kimi-stream",
+        concat!(
+            "#!/bin/sh\n",
+            "printf '%s\\n' '{\"role\":\"assistant\",\"reasoning_content\":\"inspecting\"}'\n",
+            "printf '%s\\n' '{\"role\":\"assistant\",\"tool_calls\":[{\"type\":\"function\",\"id\":\"call_1\",\"function\":{\"name\":\"Read\",\"arguments\":\"{\\\"path\\\":\\\"src/lib.rs\\\"}\"}}]}'\n",
+            "printf '%s\\n' '{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"ok\"}'\n",
+            "printf '%s\\n' '{\"role\":\"assistant\",\"content\":\"streamed answer\"}'\n",
+            "printf '%s\\n' '{\"role\":\"meta\",\"type\":\"session.resume_hint\",\"session_id\":\"kimi-sess-9\"}'\n",
+        ),
+    );
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = std::sync::Arc::clone(&captured);
+    let outcome = harness(&bin)
+        .run_stream(
+            job("stream me"),
+            CancellationToken::new(),
+            Box::new(move |event| {
+                sink.lock().unwrap().push(event);
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.text, "streamed answer");
+    assert_eq!(outcome.native_session_id.as_deref(), Some("kimi-sess-9"));
+    assert_eq!(outcome.exit_code, 0);
+
+    let events = captured.lock().unwrap();
+    assert_eq!(events.len(), 4, "{events:?}");
+    assert!(matches!(
+        &events[0],
+        vyane_core::HarnessStreamEvent::ReasoningDelta(t) if t == "inspecting"
+    ));
+    assert!(matches!(
+        &events[1],
+        vyane_core::HarnessStreamEvent::ToolUse { name, summary }
+            if name == "Read" && summary == r#"{"path":"src/lib.rs"}"#
+    ));
+    assert!(matches!(
+        &events[2],
+        vyane_core::HarnessStreamEvent::ToolResult { name, summary, is_error: false }
+            if name == "Read" && summary == "ok"
+    ));
+    assert!(matches!(
+        &events[3],
+        vyane_core::HarnessStreamEvent::Delta(t) if t == "streamed answer"
+    ));
+}
+
+#[tokio::test]
+async fn spawn_authority_fails_closed_for_run_and_stream_without_starting_the_process() {
     let dir = TempDir::new().unwrap();
     let marker = dir.path().join("ran");
     let bin = write_script(
@@ -450,15 +503,24 @@ async fn stream_and_spawn_authority_fail_closed_without_starting_the_process() {
         "fake-kimi-closed",
         &format!("#!/bin/sh\nprintf ran > {}\n", shell_quote(&marker)),
     );
-    let stream = KimiCodeHarness::with_binary(bin.to_string_lossy())
-        .run_stream(job("stream"), CancellationToken::new(), Box::new(|_| {}))
-        .await
-        .unwrap_err();
-    assert_eq!(stream.kind, ErrorKind::Unsupported);
-    assert!(stream.message.contains("kimi-code"), "{}", stream.message);
-
     let context =
         HarnessExecutionContext::with_spawn_authority(HarnessSpawnAuthority::new(|| true));
+    let scoped_stream = KimiCodeHarness::with_binary(bin.to_string_lossy())
+        .run_stream_scoped(
+            job("stream"),
+            context.clone(),
+            CancellationToken::new(),
+            Box::new(|_| {}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(scoped_stream.kind, ErrorKind::Unsupported);
+    assert!(
+        scoped_stream.message.contains("kimi-code"),
+        "{}",
+        scoped_stream.message
+    );
+
     let scoped = KimiCodeHarness::with_binary(bin.to_string_lossy())
         .run_scoped(job("scoped"), context, CancellationToken::new())
         .await
