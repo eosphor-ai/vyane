@@ -20,6 +20,7 @@ use vyane_service::{
     COLLAB_EVENT_STREAM, COLLAB_TERMINAL_EVENT_TYPE, CollabTerminalEventPayload,
     CollaborationExecutor, CollaborationRequest, CollaborationRunError, CollaborationRunner,
     CollaborationStepInput, CollaborationStepOutput, collab_terminal_event_id,
+    record_collab_terminal_event,
 };
 
 const TASK_SECRET: &str = "sk-collab-task-secret-9f3a2c";
@@ -456,7 +457,7 @@ async fn default_runner_opens_no_event_storage_and_keeps_the_result() {
 }
 
 #[tokio::test]
-async fn repeated_terminal_append_reuses_the_stable_id() {
+async fn identical_runs_append_distinct_terminal_events() {
     let root = common::private_tempdir();
     let events = EventLog::new(root.path().join("events"));
     let script = Script::new(vec![RoundOutcome::Consensus, RoundOutcome::Consensus], "ok");
@@ -471,13 +472,69 @@ async fn repeated_terminal_append_reuses_the_stable_id() {
     runner.run(&task, &CancellationToken::new()).await.unwrap();
     let stored = replay(&events, "alice").await;
     assert_eq!(stored.len(), 2);
-    assert_eq!(stored[0].event_id, stored[1].event_id);
-    assert_eq!(stored[0].payload, stored[1].payload);
-    let payload = payload_of(&stored[0]);
+    let first = payload_of(&stored[0]);
+    let second = payload_of(&stored[1]);
+    assert_ne!(first.collaboration_id, second.collaboration_id);
+    assert_ne!(stored[0].event_id, stored[1].event_id);
     assert_eq!(
         stored[0].event_id,
-        collab_terminal_event_id(&payload.collaboration_id)
+        collab_terminal_event_id(&first.collaboration_id)
     );
+    assert_eq!(
+        stored[1].event_id,
+        collab_terminal_event_id(&second.collaboration_id)
+    );
+    assert_eq!(
+        stored[0].correlation_id.as_deref(),
+        Some(first.collaboration_id.as_str())
+    );
+    assert_eq!(
+        stored[1].correlation_id.as_deref(),
+        Some(second.collaboration_id.as_str())
+    );
+    assert_eq!(first.pattern, second.pattern);
+    assert_eq!(first.status, second.status);
+    assert_eq!(first.participant_count, second.participant_count);
+    assert_eq!(first.record_count, second.record_count);
+    assert_eq!(first.records, second.records);
+}
+
+#[tokio::test]
+async fn retrying_the_same_collaboration_id_reuses_the_event_id() {
+    let script = Script::new(vec![RoundOutcome::Consensus], "ok");
+    let result = CollaborationRunner::new(&script)
+        .run(
+            &request(
+                "check the patch",
+                CollaborationPattern::Review,
+                vec![participant("solo")],
+                2,
+            ),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let root = common::private_tempdir();
+    let events = EventLog::new(root.path().join("events"));
+    let collaboration_id = "run-retry-1";
+    record_collab_terminal_event(&events, "alice", collaboration_id, 1, &result)
+        .await
+        .unwrap();
+    record_collab_terminal_event(&events, "alice", collaboration_id, 1, &result)
+        .await
+        .unwrap();
+    let stored = replay(&events, "alice").await;
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[0].event_id, stored[1].event_id);
+    assert_eq!(
+        stored[0].event_id,
+        collab_terminal_event_id(collaboration_id)
+    );
+    assert_eq!(stored[0].correlation_id, stored[1].correlation_id);
+    assert_eq!(stored[0].correlation_id.as_deref(), Some(collaboration_id));
+    assert_eq!(payload_of(&stored[0]).collaboration_id, collaboration_id);
+    assert_eq!(payload_of(&stored[1]).collaboration_id, collaboration_id);
+    assert_eq!(stored[0].payload, stored[1].payload);
 }
 
 #[tokio::test]

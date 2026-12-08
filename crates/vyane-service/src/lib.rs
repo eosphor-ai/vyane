@@ -64,9 +64,10 @@
 //!     a harness or the resolved direct target differs in provider, protocol,
 //!     or model. Ordinary dispatch does not collaborate.
 //!     [`CollaborationRunner::with_event_log`] appends one redacted
-//!     `collab.terminal` event for that owner after a terminal run. Without
-//!     it, the runner opens no event storage, and an append failure leaves
-//!     the collaboration result unchanged.
+//!     `collab.terminal` event for that owner after a terminal run. Each run
+//!     mints its own collaboration id, and a retry of that same id reuses the
+//!     event id. Without the event log, the runner opens no event storage,
+//!     and an append failure leaves the collaboration result unchanged.
 //!
 //! The CLI is now a thin assembler: it parses arguments, calls into this crate,
 //! and formats output. The REST API and MCP server will do the same, sharing

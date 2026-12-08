@@ -2,9 +2,11 @@
 //!
 //! [`CollaborationRunner`](crate::CollaborationRunner) appends exactly one
 //! event after review, consensus, or debate reaches a terminal status. The
-//! payload is an allowlist: run id, pattern, status, counts, and bounded
-//! round summaries. Each summary stores the round, the target identity
-//! (provider, protocol, harness, and model), and the outcome.
+//! payload is an allowlist: a per-run id, pattern, status, counts, and
+//! bounded round summaries. Each summary stores the round, the target
+//! identity (provider, protocol, harness, and model), and the outcome.
+//! Each run mints its own id. Retrying the append for that same id reuses
+//! the event id.
 //!
 //! The task, prompts, replies, credentials, endpoints, and local paths are
 //! not fields of this event. An append failure returns an error kind to the
@@ -105,8 +107,10 @@ impl fmt::Debug for CollabTerminalRound {
 
 /// Allowlisted terminal collaboration event.
 ///
-/// `collaboration_id` is the stable run id. The same pattern, status, round
-/// count, participant count, and round records always produce the same id.
+/// `collaboration_id` identifies one collaboration run. The runner mints a
+/// new id for each [`CollaborationRunner::run`](crate::CollaborationRunner::run).
+/// Retrying this append with that same id reuses the event id. A later run
+/// uses a new id, even when the pattern, status, and round records match.
 /// The task and the replies are not inputs.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -124,18 +128,23 @@ pub struct CollabTerminalEventPayload {
 impl CollabTerminalEventPayload {
     /// Build the allowlisted payload from a finished collaboration.
     ///
-    /// `participant_count` is the declared participant list. It can be larger
-    /// than `records` when a run stops before every participant is called.
-    /// Reply text on the result is ignored.
+    /// `collaboration_id` is the caller's per-run id. `participant_count` is
+    /// the declared participant list. It can be larger than `records` when a
+    /// run stops before every participant is called. Reply text on the result
+    /// is ignored.
     #[must_use]
-    pub fn from_result(participant_count: usize, result: &CollaborationResult) -> Self {
+    pub fn from_result(
+        collaboration_id: impl Into<String>,
+        participant_count: usize,
+        result: &CollaborationResult,
+    ) -> Self {
         let records = result
             .records
             .iter()
             .map(CollabTerminalRound::from_record)
             .collect::<Vec<_>>();
         Self {
-            collaboration_id: collaboration_run_id(participant_count, result),
+            collaboration_id: collaboration_id.into(),
             pattern: result.pattern.as_str().to_owned(),
             status: result.status.as_str().to_owned(),
             rounds_completed: result.rounds_completed,
@@ -180,9 +189,11 @@ pub fn collab_terminal_event_id(collaboration_id: &str) -> String {
 
 /// Append one durable `collab.terminal` event on the owner's `collab` stream.
 ///
-/// The event id is [`collab_terminal_event_id`] of the payload run id. Round
-/// summaries are dropped from the tail when the payload would exceed the
-/// event log byte cap. `record_count` remains the full record count.
+/// `collaboration_id` identifies this run. The event id and the correlation
+/// id are derived from it, so a retry of the same run reuses them. A later
+/// run passes a new id. Round summaries are dropped from the tail when the
+/// payload would exceed the event log byte cap. `record_count` remains the
+/// full record count.
 ///
 /// # Errors
 ///
@@ -191,6 +202,7 @@ pub fn collab_terminal_event_id(collaboration_id: &str) -> String {
 pub async fn record_collab_terminal_event(
     events: &EventLog,
     owner: &str,
+    collaboration_id: &str,
     participant_count: usize,
     result: &CollaborationResult,
 ) -> Result<(), EventLogError> {
@@ -199,7 +211,8 @@ pub async fn record_collab_terminal_event(
             "collab terminal event requires a terminal status".into(),
         ));
     }
-    let mut payload = CollabTerminalEventPayload::from_result(participant_count, result);
+    let mut payload =
+        CollabTerminalEventPayload::from_result(collaboration_id, participant_count, result);
     bound_payload(&mut payload)?;
     let mut event = NewEvent::new(
         owner,
@@ -216,40 +229,6 @@ pub async fn record_collab_terminal_event(
         .append(COLLAB_EVENT_STREAM, event, EventDurability::Durable)
         .await
         .map(|_| ())
-}
-
-fn collaboration_run_id(participant_count: usize, result: &CollaborationResult) -> String {
-    let mut digest = Sha256::new();
-    digest.update(b"vyane.collab.run.v1\0");
-    update_str(&mut digest, result.pattern.as_str());
-    update_str(&mut digest, result.status.as_str());
-    digest.update(result.rounds_completed.to_le_bytes());
-    digest.update(as_u64(participant_count).to_le_bytes());
-    digest.update(as_u64(result.records.len()).to_le_bytes());
-    for record in &result.records {
-        digest.update(record.round.to_le_bytes());
-        update_str(&mut digest, record.target.provider.as_str());
-        update_str(&mut digest, record.target.protocol.as_str());
-        match &record.target.harness {
-            Some(harness) => {
-                digest.update([1]);
-                update_str(&mut digest, harness.as_str());
-            }
-            None => digest.update([0]),
-        }
-        update_str(&mut digest, record.target.model.as_str());
-        update_str(&mut digest, record.outcome.as_str());
-    }
-    hex_encode(digest.finalize())
-}
-
-fn update_str(digest: &mut Sha256, text: &str) {
-    digest.update(as_u64(text.len()).to_le_bytes());
-    digest.update(text.as_bytes());
-}
-
-fn as_u64(value: usize) -> u64 {
-    u64::try_from(value).unwrap_or(u64::MAX)
 }
 
 fn hex_encode(bytes: impl AsRef<[u8]>) -> String {
@@ -351,10 +330,15 @@ mod tests {
     }
 
     #[test]
-    fn payload_ignores_reply_text_and_keeps_the_same_run_id() {
-        let first = CollabTerminalEventPayload::from_result(3, &result_with_response(SECRET));
-        let second =
-            CollabTerminalEventPayload::from_result(3, &result_with_response("other reply"));
+    fn payload_ignores_reply_text_and_keeps_the_supplied_run_id() {
+        let first =
+            CollabTerminalEventPayload::from_result("run-a", 3, &result_with_response(SECRET));
+        let second = CollabTerminalEventPayload::from_result(
+            "run-a",
+            3,
+            &result_with_response("other reply"),
+        );
+        assert_eq!(first.collaboration_id, "run-a");
         assert_eq!(first.collaboration_id, second.collaboration_id);
         assert_eq!(first, second);
         assert_eq!(first.pattern, "review");
@@ -380,17 +364,23 @@ mod tests {
     }
 
     #[test]
-    fn reply_text_does_not_change_the_run_id_when_the_outcome_does() {
+    fn supplied_run_id_stays_put_when_the_outcome_changes() {
         let agreed = result_with_response("same words");
         let mut stopped = agreed.clone();
         stopped.status = CollaborationStatus::Stopped;
         stopped.records[0] =
             RoundRecord::new(1, stopped.records[0].target.clone(), RoundOutcome::Stopped);
-        let agreed_id = CollabTerminalEventPayload::from_result(1, &agreed).collaboration_id;
-        let stopped_id = CollabTerminalEventPayload::from_result(1, &stopped).collaboration_id;
-        assert_ne!(agreed_id, stopped_id);
-        assert!(!agreed_id.contains("same words"));
-        assert!(!stopped_id.contains("same words"));
+        let agreed_payload = CollabTerminalEventPayload::from_result("run-a", 1, &agreed);
+        let stopped_payload = CollabTerminalEventPayload::from_result("run-a", 1, &stopped);
+        let other_run = CollabTerminalEventPayload::from_result("run-b", 1, &agreed);
+        assert_eq!(agreed_payload.collaboration_id, "run-a");
+        assert_eq!(stopped_payload.collaboration_id, "run-a");
+        assert_eq!(other_run.collaboration_id, "run-b");
+        assert_ne!(agreed_payload, stopped_payload);
+        assert_ne!(agreed_payload, other_run);
+        assert_eq!(agreed_payload.records, other_run.records);
+        let rendered = format!("{agreed_payload:?} {stopped_payload:?}");
+        assert!(!rendered.contains("same words"));
     }
 
     #[tokio::test]
@@ -413,7 +403,7 @@ mod tests {
         };
         let directory = crate::test_support::private_tempdir();
         let events = EventLog::new(directory.path().join("events"));
-        record_collab_terminal_event(&events, "alice", 2, &result)
+        record_collab_terminal_event(&events, "alice", "run-bounded", 2, &result)
             .await
             .unwrap();
         let stored = events
@@ -440,9 +430,10 @@ mod tests {
         result.status = CollaborationStatus::InProgress;
         let directory = crate::test_support::private_tempdir();
         let root = directory.path().join("events");
-        let error = record_collab_terminal_event(&EventLog::new(&root), "alice", 1, &result)
-            .await
-            .unwrap_err();
+        let error =
+            record_collab_terminal_event(&EventLog::new(&root), "alice", "run-open", 1, &result)
+                .await
+                .unwrap_err();
         assert_eq!(error.as_str(), "invalid_input");
         assert!(!error.to_string().contains(SECRET));
         assert!(!root.exists());
