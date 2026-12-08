@@ -17,6 +17,7 @@ mod approval;
 mod archive;
 mod clean;
 mod cli;
+mod collaborate_cmd;
 mod command;
 mod daemon;
 #[cfg(target_os = "linux")]
