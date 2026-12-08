@@ -219,6 +219,64 @@ Arguments, plan JSON, plan structure, limits, and targets are checked before
 configuration is read or runtime storage is opened; rejected input exits 2. A run
 that finishes with a failed subtask or merge step exits 1.
 
+## Bounded collaboration
+
+`vyane collaborate` runs an opt-in bounded `review`, `consensus`, or `debate`
+collaboration through `vyane-service::CollaborationRunner` and
+`vyane-kernel::collab::CollaborationSession`:
+
+```sh
+vyane collaborate "Evaluate this API change for backwards compatibility" \
+  --pattern consensus \
+  --participant openai/example-model \
+  --participant anthropic/example-model \
+  --max-rounds 4 --json
+```
+
+Validate arguments, limits, and configured direct HTTP participants in memory
+without calling a model or opening runtime storage:
+
+```sh
+vyane collaborate "Evaluate this API change for backwards compatibility" \
+  --pattern review \
+  --participant openai/example-model \
+  --dry-run --json
+```
+
+Each round calls every `--participant` in the order given, and each reply must
+end with a `VERDICT:` line of `continue`, `consensus`, or `stopped`. Every turn
+runs in a read-only sandbox.
+
+Flags:
+
+- `<TASK>`: positional task prompt sent to every participant; it is never
+  printed in output.
+- `--pattern <review|consensus|debate>`: collaboration pattern (default
+  `review`). `review` converges on the first `consensus` verdict and accepts at
+  least one participant; `consensus` and `debate` require at least two
+  participants and converge only when every participant returns `consensus` in
+  the same round. A `stopped` verdict ends the session immediately without
+  calling later participants.
+- `--participant <TARGET>` (repeatable, required): participant as
+  `provider/model` (or `target:provider/model`), called in the order given. At
+  most 4 participants are accepted; each must resolve from configuration to one
+  direct HTTP target. Profile names, `auto`, harness-backed targets, unknown
+  providers, and duplicate participants are rejected before any model call.
+- `--max-rounds <N>`: rounds to allow, from `1` through `16` (default `4`).
+- `--no-round-context`: keep every prompt to the task. When omitted, later
+  rounds include bounded summaries of earlier replies.
+- `--dry-run`: validate the task, limits, and participants against
+  configuration and build the session in memory without calling a model or
+  opening runtime storage; exits `0` on valid input.
+- `--json`: emit one `vyane-collaborate.v1` JSON document (`mode` is `"dry_run"`
+  or `"run"`; task and prompts are omitted).
+
+Exit codes: `0` when the session converges (or `--dry-run` succeeds), `1` when
+the session ends `stopped`, reaches the round limit, or a turn fails, `2` when
+input or configuration is rejected, and `130` when cancelled by Ctrl-C.
+REST (`POST /v1/collaborate`), MCP (`vyane_collaborate`), and `collab.terminal`
+event-log wiring are not implemented yet.
+
 ## Local MCP stdio smoke
 
 `vyane mcp-smoke` starts this binary's `mcp` subcommand on stdio and checks it
