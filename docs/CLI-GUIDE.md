@@ -764,6 +764,7 @@ support:
 | `POST` | `/v1/dispatch` | dispatch a task (synchronous, blocks until done) |
 | `POST` | `/v1/dispatch/stream` | dispatch with SSE streaming (deltas as they arrive) |
 | `POST` | `/v1/broadcast` | fan out to multiple targets concurrently |
+| `POST` | `/v1/decompose` | validate or run an opt-in layered decomposition (`vyane-decompose.v1`) |
 | `POST` | `/v1/tasks` | submit async dispatch, returns task id immediately |
 | `GET` | `/v1/tasks` | list durable REST task metadata |
 | `GET` | `/v1/tasks/:id` | get one task's durable status and ledger link |
@@ -782,6 +783,31 @@ support:
 | `POST` | `/v1/approvals/:id/consume` | consume an approved ticket with `{consume_token}` (`403`/`409`/`410`) |
 | `POST` | `/v1/webhooks/:source` | opt-in HMAC-SHA256 signed webhook intake (`--webhook-secret-env NAME`) |
 | `GET` | `/v1/webhooks` | opt-in Bearer-protected list of accepted webhook metadata (`--webhook-secret-env NAME`) |
+
+### Layered decomposition (`POST /v1/decompose`)
+
+`POST /v1/decompose` sits behind the existing `vyane serve` bearer-token,
+loopback `Host`/`Origin`/`Sec-Fetch-Site`, and 16 MiB body-limit middleware. It
+mirrors MCP `vyane_decompose` with `deny_unknown_fields` across request and
+plan DTOs, rejecting unknown fields, query strings, control or bidi characters,
+invalid bounds, and invalid DAGs with static `400` `{ "code", "error" }`
+payloads purely in memory before touching service state, opening storage, or
+calling a model:
+
+- Fields: `task` (required unless `plan` is supplied), `target` (required unless
+  `dry_run` is `true`), optional `planner` (defaults to `target`), optional
+  `synthesizer`, optional `plan`, optional `dry_run` (`true` requires `plan` and
+  returns the `vyane-decompose.v1` layer preview with zero model calls and zero
+  storage mutations), `max_subtasks` (`1..=16`, default `16`), `max_layers`
+  (`1..=8`, default `8`), `max_concurrency` (`1..=8`, default `4`), and
+  `dependency_context` (default `true`; `false` omits upstream direct-dependency
+  outputs from downstream subtask prompts).
+- Live execution delegates to `DecomposeRunner` and `ServiceDecomposeExecutor`,
+  locked to `Sandbox::ReadOnly` and `OwnerContext::single_user_local()` with
+  drop-triggered cancellation. Responses return allowlisted `vyane-decompose.v1`
+  JSON without raw `task`, subtask instructions, host paths, workdirs,
+  credentials, or raw upstream errors, and `Debug` formatting is redacted across
+  all request and response DTOs.
 
 ### Signed webhook intake (opt-in)
 
