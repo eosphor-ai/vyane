@@ -20,7 +20,17 @@ struct PendingReply {
     deliver: Box<dyn FnOnce(Result<()>) + Send>,
 }
 
-type WriteJob = Box<dyn FnOnce(JobMode<'_>) -> Option<PendingReply> + Send>;
+enum JobOutcome {
+    /// Operation succeeded inside its transaction/savepoint and awaits outer
+    /// commit (plus any post-commit sidecar tightening).
+    Committed(PendingReply),
+    /// Operation returned a logical error or panicked; roll back only this
+    /// savepoint and defer the error reply until after the outer transaction
+    /// commits whenever an earlier sibling mutated state in the same batch.
+    Aborted(PendingReply),
+}
+
+type WriteJob = Box<dyn FnOnce(JobMode<'_>) -> Option<JobOutcome> + Send>;
 
 /// Dedicated SQLite writer thread with automatic `SAVEPOINT` group commit.
 ///
@@ -75,7 +85,7 @@ impl WriterThread {
                 None
             }
             JobMode::Run(conn) => match catch_unwind(AssertUnwindSafe(|| operation(conn))) {
-                Ok(Ok(value)) => Some(PendingReply {
+                Ok(Ok(value)) => Some(JobOutcome::Committed(PendingReply {
                     deliver: Box::new(move |commit_result| {
                         let outcome = match commit_result {
                             Ok(()) => Ok(value),
@@ -83,17 +93,27 @@ impl WriterThread {
                         };
                         let _ = reply_tx.send(outcome);
                     }),
-                }),
-                Ok(Err(error)) => {
-                    let _ = reply_tx.send(Err(error));
-                    None
-                }
-                Err(_) => {
-                    let _ = reply_tx.send(Err(E::from(StoreError::Io(std::io::Error::other(
-                        "sqlite write operation panicked",
-                    )))));
-                    None
-                }
+                })),
+                Ok(Err(error)) => Some(JobOutcome::Aborted(PendingReply {
+                    deliver: Box::new(move |commit_result| {
+                        let outcome = match commit_result {
+                            Ok(()) => Err(error),
+                            Err(commit_error) => Err(E::from(commit_error)),
+                        };
+                        let _ = reply_tx.send(outcome);
+                    }),
+                })),
+                Err(_) => Some(JobOutcome::Aborted(PendingReply {
+                    deliver: Box::new(move |commit_result| {
+                        let outcome = match commit_result {
+                            Ok(()) => Err(E::from(StoreError::Io(std::io::Error::other(
+                                "sqlite write operation panicked",
+                            )))),
+                            Err(commit_error) => Err(E::from(commit_error)),
+                        };
+                        let _ = reply_tx.send(outcome);
+                    }),
+                })),
             },
         });
 
@@ -197,9 +217,17 @@ fn run_batch(
         let Some(job) = batch.pop() else {
             return;
         };
-        let Some(reply) = job(JobMode::Run(&transaction)) else {
-            let _ = transaction.rollback();
-            return;
+        let reply = match job(JobMode::Run(&transaction)) {
+            Some(JobOutcome::Committed(reply)) => reply,
+            Some(JobOutcome::Aborted(reply)) => {
+                let _ = transaction.rollback();
+                (reply.deliver)(Ok(()));
+                return;
+            }
+            None => {
+                let _ = transaction.rollback();
+                return;
+            }
         };
         if tighten_sidecars && let Err(error) = crate::path::validate_database_files(path) {
             let _ = transaction.rollback();
@@ -218,8 +246,12 @@ fn run_batch(
     // Group commit path: isolate each write operation in its own SAVEPOINT so a
     // logical error (CAS conflict, invalid state, constraint trigger) rolls back
     // only that operation while every valid operation commits together under one
-    // `synchronous=FULL` fsync.
+    // `synchronous=FULL` fsync. Aborted siblings that ran after an earlier
+    // sibling committed a savepoint wait for the outer `COMMIT` (and post-commit
+    // sidecar tightening) before receiving their error so follow-up WAL reads
+    // always observe the winning sibling's committed row.
     let mut pending = Vec::with_capacity(batch.len());
+    let mut has_committed = false;
     for job in batch.drain(..) {
         let mut savepoint = match transaction.savepoint() {
             Ok(sp) => sp,
@@ -229,17 +261,40 @@ fn run_batch(
             }
         };
         match job(JobMode::Run(&savepoint)) {
-            Some(reply) => match savepoint.commit() {
-                Ok(()) => pending.push(reply),
-                Err(error) => (reply.deliver)(Err(StoreError::from(error))),
+            Some(JobOutcome::Committed(reply)) => match savepoint.commit() {
+                Ok(()) => {
+                    has_committed = true;
+                    pending.push(reply);
+                }
+                Err(error) => {
+                    let error = StoreError::from(error);
+                    if has_committed {
+                        pending.push(PendingReply {
+                            deliver: Box::new(move |commit_result| match commit_result {
+                                Ok(()) => (reply.deliver)(Err(error)),
+                                Err(commit_error) => (reply.deliver)(Err(commit_error)),
+                            }),
+                        });
+                    } else {
+                        (reply.deliver)(Err(error));
+                    }
+                }
             },
+            Some(JobOutcome::Aborted(reply)) => {
+                let _ = savepoint.rollback();
+                if has_committed {
+                    pending.push(reply);
+                } else {
+                    (reply.deliver)(Ok(()));
+                }
+            }
             None => {
                 let _ = savepoint.rollback();
             }
         }
     }
 
-    if pending.is_empty() {
+    if !has_committed {
         let _ = transaction.rollback();
         return;
     }

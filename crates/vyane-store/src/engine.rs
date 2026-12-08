@@ -934,6 +934,110 @@ mod tests {
     }
 
     #[test]
+    fn group_commit_aborted_sibling_waits_for_commit_before_returning_error() {
+        let dir = private_tempdir();
+        let path = dir.path().join("group-commit-linearizable.sqlite3");
+        let engine = SqliteEngine::open(&path, test_spec(), EngineConfig::default()).unwrap();
+
+        // Warm the writer thread first so subsequent jobs enqueue directly onto
+        // the active writer channel in FIFO order.
+        engine
+            .write::<_, StoreError, _>(|conn| {
+                conn.execute("INSERT INTO kv (k, v) VALUES ('seed', '0')", [])?;
+                Ok(())
+            })
+            .unwrap();
+
+        let (blocker_entered_tx, blocker_entered_rx) = std::sync::mpsc::channel();
+        let (release_blocker_tx, release_blocker_rx) = std::sync::mpsc::channel();
+
+        let blocker_engine = Arc::clone(&engine);
+        let blocker = std::thread::spawn(move || {
+            blocker_engine
+                .write::<_, StoreError, _>(move |_conn| {
+                    blocker_entered_tx.send(()).unwrap();
+                    release_blocker_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        blocker_entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+
+        // Enqueue two competing creators for the same key while the writer
+        // thread is held in `blocker`, then enqueue a tail job that delays
+        // `transaction.commit()` so any early error reply would race ahead of
+        // WAL visibility on pooled readers.
+        let mut racers = Vec::new();
+        for idx in 0..2 {
+            let engine = Arc::clone(&engine);
+            racers.push(std::thread::spawn(move || {
+                let outcome = engine.write::<String, StoreError, _>(move |conn| {
+                    let exists: i64 =
+                        conn.query_row("SELECT COUNT(*) FROM kv WHERE k = 'raced'", [], |row| {
+                            row.get(0)
+                        })?;
+                    if exists > 0 {
+                        return Err(StoreError::InvalidInput("already exists".into()));
+                    }
+                    let val = format!("winner-{idx}");
+                    conn.execute("INSERT INTO kv (k, v) VALUES ('raced', ?1)", [&val])?;
+                    Ok(val)
+                });
+                match outcome {
+                    Ok(val) => (true, val),
+                    Err(StoreError::InvalidInput(_)) => {
+                        let visible: Option<String> = engine
+                            .read::<_, StoreError, _>(|conn| {
+                                let mut stmt =
+                                    conn.prepare_cached("SELECT v FROM kv WHERE k = 'raced'")?;
+                                let mut rows = stmt.query([])?;
+                                if let Some(row) = rows.next()? {
+                                    Ok(Some(row.get(0)?))
+                                } else {
+                                    Ok(None)
+                                }
+                            })
+                            .unwrap();
+                        (
+                            false,
+                            visible.expect(
+                                "aborted sibling must not return before winning sibling commits",
+                            ),
+                        )
+                    }
+                    Err(other) => panic!("unexpected error: {other}"),
+                }
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+
+        let tail_engine = Arc::clone(&engine);
+        let tail = std::thread::spawn(move || {
+            tail_engine
+                .write::<_, StoreError, _>(|conn| {
+                    std::thread::sleep(Duration::from_millis(60));
+                    conn.execute("INSERT INTO kv (k, v) VALUES ('tail', 'done')", [])?;
+                    Ok(())
+                })
+                .unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(25));
+
+        release_blocker_tx.send(()).unwrap();
+        blocker.join().unwrap();
+        let results: Vec<(bool, String)> = racers.into_iter().map(|h| h.join().unwrap()).collect();
+        tail.join().unwrap();
+
+        assert_eq!(results.iter().filter(|(won, _)| *won).count(), 1);
+        assert_eq!(results.iter().filter(|(won, _)| !*won).count(), 1);
+        assert_eq!(results[0].1, results[1].1);
+    }
+
+    #[test]
     fn exclusive_connection_guard_drops_under_open_close_lock() {
         let dir = private_tempdir();
         let path = dir.path().join("exclusive-drop.sqlite3");
