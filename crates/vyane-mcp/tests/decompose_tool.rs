@@ -274,6 +274,7 @@ async fn tools_list_registers_decompose_without_path_or_prompt_fields() -> anyho
     assert_eq!(
         names,
         [
+            "dependency_context",
             "dry_run",
             "max_concurrency",
             "max_layers",
@@ -291,6 +292,11 @@ async fn tools_list_registers_decompose_without_path_or_prompt_fields() -> anyho
     assert_eq!(properties["max_concurrency"]["maximum"], 8);
     assert_eq!(properties["max_layers"]["maximum"], 8);
     assert_eq!(properties["max_subtasks"]["maximum"], 16);
+    let dependency_context = properties["dependency_context"].to_string();
+    assert!(
+        dependency_context.contains("boolean"),
+        "{dependency_context}"
+    );
     client.cancel().await?;
     handle.await??;
     Ok(())
@@ -442,6 +448,19 @@ async fn invalid_arguments_and_plans_fail_closed_without_any_step() -> anyhow::R
             json!({
                 "target": "default",
                 "plan": {"subtasks": [{"name": "a", "task": SECRET_CANARY, "workdir": PATH_CANARY}]}
+            }),
+            "schema",
+        ),
+        (
+            json!({"target": "default", "plan": two_layers(), "dependency_context": "no"}),
+            "schema",
+        ),
+        (
+            json!({
+                "target": "default",
+                "plan": two_layers(),
+                "dependency_contexts": false,
+                "system": SYSTEM_CANARY
             }),
             "schema",
         ),
@@ -606,4 +625,121 @@ async fn planner_plan_runs_and_an_invalid_planner_plan_runs_no_subtask() -> anyh
     client.cancel().await?;
     handle.await??;
     Ok(())
+}
+
+/// step-a -> step-b
+fn two_layers() -> Value {
+    json!({"subtasks": [subtask("b", &["a"]), subtask("a", &[])]})
+}
+
+/// Runs the two-layer plan and returns the step-b output.
+async fn run_two_layers(dependency_context: Option<bool>) -> anyhow::Result<String> {
+    let server = StepServer::start().await;
+    let root = tempfile::tempdir()?;
+    let root_canary = root.path().display().to_string();
+    let (client, handle) = connect(service_for(root.path(), &server.base_url)).await?;
+    let mut arguments = json!({"task": TASK_CANARY, "target": "default", "plan": two_layers()});
+    if let Some(enabled) = dependency_context {
+        arguments["dependency_context"] = json!(enabled);
+    }
+    let (payload, wire) = call(&client, arguments).await?;
+    assert_eq!(payload["schema"], "vyane-decompose.v1", "{payload}");
+    assert_eq!(payload["mode"], "run", "{payload}");
+    assert_eq!(payload["status"], "completed", "{payload}");
+    assert_eq!(payload["layers"], json!([["a"], ["b"]]));
+    let subtasks = payload["subtasks"].as_array().unwrap();
+    assert_eq!(subtasks[0]["name"], "a");
+    assert_eq!(subtasks[0]["output"], "result-a");
+    assert_eq!(subtasks[1]["name"], "b");
+    assert_eq!(subtasks[1]["status"]["state"], "succeeded", "{payload}");
+    assert!(payload.get("dependency_context").is_none(), "{payload}");
+    assert_secret_free(&wire);
+    assert!(!wire.contains(&root_canary), "{wire}");
+    assert_eq!(server.steps(), ["a", "b"], "layers must stay ordered");
+    let output = subtasks[1]["output"].as_str().unwrap().to_owned();
+    client.cancel().await?;
+    handle.await??;
+    Ok(output)
+}
+
+#[tokio::test]
+async fn omitted_dependency_context_passes_upstream_output_downstream() -> anyhow::Result<()> {
+    assert_eq!(run_two_layers(None).await?, "result-b saw-a");
+    Ok(())
+}
+
+#[tokio::test]
+async fn dependency_context_true_passes_upstream_output_downstream() -> anyhow::Result<()> {
+    assert_eq!(run_two_layers(Some(true)).await?, "result-b saw-a");
+    Ok(())
+}
+
+#[tokio::test]
+async fn dependency_context_false_keeps_downstream_prompt_independent() -> anyhow::Result<()> {
+    assert_eq!(run_two_layers(Some(false)).await?, "result-b");
+    Ok(())
+}
+
+#[tokio::test]
+async fn dry_run_with_dependency_context_false_calls_no_model_and_opens_no_storage()
+-> anyhow::Result<()> {
+    let server = StepServer::start().await;
+    let root = tempfile::tempdir()?;
+    let root_canary = root.path().display().to_string();
+    let data_dir = root.path().join("data");
+    let (client, handle) = connect(service_for(root.path(), &server.base_url)).await?;
+    let before = storage_snapshot(&data_dir);
+    let (payload, wire) = call(
+        &client,
+        json!({
+            "task": TASK_CANARY,
+            "plan": two_layers(),
+            "dry_run": true,
+            "dependency_context": false
+        }),
+    )
+    .await?;
+    assert_eq!(payload["schema"], "vyane-decompose.v1", "{payload}");
+    assert_eq!(payload["mode"], "dry_run", "{payload}");
+    assert_eq!(payload["status"], "valid", "{payload}");
+    assert_eq!(payload["plan_source"], "provided");
+    assert_eq!(payload["subtask_count"], 2);
+    assert_eq!(payload["layer_count"], 2);
+    assert_eq!(payload["layers"], json!([["a"], ["b"]]));
+    assert!(payload.get("operation_status").is_none());
+    assert!(payload.get("dependency_context").is_none(), "{payload}");
+    assert_secret_free(&wire);
+    assert!(!wire.contains(&root_canary), "{wire}");
+    assert!(server.steps().is_empty(), "dry_run must not call a model");
+    assert_eq!(
+        storage_snapshot(&data_dir),
+        before,
+        "dry_run must not open storage"
+    );
+    client.cancel().await?;
+    handle.await??;
+    Ok(())
+}
+
+/// Every file under `dir` with its length and modified time.
+fn storage_snapshot(
+    dir: &std::path::Path,
+) -> Vec<(std::path::PathBuf, u64, std::time::SystemTime)> {
+    let mut entries = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        let Ok(read) = std::fs::read_dir(&next) else {
+            continue;
+        };
+        for entry in read {
+            let entry = entry.unwrap();
+            let meta = entry.metadata().unwrap();
+            if meta.is_dir() {
+                pending.push(entry.path());
+            }
+            entries.push((entry.path(), meta.len(), meta.modified().unwrap()));
+        }
+    }
+    entries.sort();
+    entries
 }
