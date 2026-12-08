@@ -46,7 +46,7 @@ pub enum Command {
     Roundtable(RoundtableArgs),
     /// Split one task into a layered plan and run it (opt-in).
     #[command(
-        long_about = "Split one task into subtasks and run them layer by layer through the service decomposition runner. Without --plan-json or --plan-file, one planner step on --planner (or --target) proposes the plan. With a plan, no planner step runs. Every plan is checked strictly before any subtask runs: malformed JSON, an empty plan, an empty, duplicated, or disallowed subtask name, an unknown or cyclic dependency, and a plan over --max-subtasks (1 through 16) or --max-layers (1 through 8) are rejected. Subtasks in one layer run concurrently up to --max-concurrency (1 through 8). When a subtask fails, later layers do not start. With --synthesizer, one merge step combines the subtask results after every layer succeeds. --dry-run checks a supplied plan and prints its layers without reading configuration, opening runtime storage, or calling a model; it requires --plan-json or --plan-file. Rejected input exits 2 and does not open runtime storage. A run that finishes with a failed subtask or merge step exits 1. --json prints one vyane-decompose.v1 document. The task and subtask instructions are not included in the output."
+        long_about = "Split one task into subtasks and run them layer by layer through the service decomposition runner. Without --plan-json or --plan-file, one planner step on --planner (or --target) proposes the plan. With a plan, no planner step runs. Every plan is checked strictly before any subtask runs: malformed JSON, an empty plan, an empty, duplicated, or disallowed subtask name, an unknown or cyclic dependency, and a plan over --max-subtasks (1 through 16) or --max-layers (1 through 8) are rejected. Subtasks in one layer run concurrently up to --max-concurrency (1 through 8). When a subtask fails, later layers do not start. With --synthesizer, one merge step combines the subtask results after every layer succeeds. By default each subtask prompt includes the output of its direct dependencies. --no-dependency-context keeps every subtask prompt to its own instructions. --dry-run checks a supplied plan and prints its layers without reading configuration, opening runtime storage, or calling a model; it requires --plan-json or --plan-file. Rejected input exits 2 and does not open runtime storage. A run that finishes with a failed subtask or merge step exits 1. --json prints one vyane-decompose.v1 document. The task and subtask instructions are not included in the output."
     )]
     Decompose(DecomposeArgs),
     /// Show recent run ledger records.
@@ -1805,6 +1805,11 @@ pub struct DecomposeArgs {
     /// Check a supplied plan and print its layers. Calls no model and opens no storage.
     #[arg(long)]
     pub dry_run: bool,
+
+    /// Keep each subtask prompt to its own instructions.
+    /// When omitted, a subtask prompt includes the output of each direct dependency.
+    #[arg(long)]
+    pub no_dependency_context: bool,
 
     /// Most subtasks a plan may have, from 1 through 16.
     #[arg(long, value_name = "N")]
