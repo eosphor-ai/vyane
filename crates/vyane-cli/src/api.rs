@@ -68,8 +68,15 @@ fn is_local_rest_dispatch(record: &TaskRecord) -> bool {
 #[derive(Clone)]
 pub struct ApiState {
     service: Arc<OwnerScopedService>,
+    decompose_service: VyaneService,
     tasks: TaskSupervisor,
     goals: Arc<GoalReadService>,
+}
+
+impl ApiState {
+    pub(crate) fn decompose_service(&self) -> &VyaneService {
+        &self.decompose_service
+    }
 }
 
 #[derive(Clone)]
@@ -1939,8 +1946,10 @@ fn router_from_parts_with_webhooks(
     webhooks: Option<crate::webhook::WebhookConfig>,
 ) -> Result<Router> {
     let goals = service.goal_reader(OwnerContext::single_user_local())?;
+    let scoped = Arc::new(service.scope(OwnerContext::single_user_local()));
     let state = ApiState {
-        service: Arc::new(service.scope(OwnerContext::single_user_local())),
+        service: scoped,
+        decompose_service: service,
         tasks,
         goals: Arc::new(goals),
     };
@@ -1951,6 +1960,7 @@ fn router_from_parts_with_webhooks(
         .route("/v1/dispatch", post(dispatch))
         .route("/v1/dispatch/stream", post(dispatch_stream))
         .route("/v1/broadcast", post(broadcast))
+        .route("/v1/decompose", post(crate::api_decompose::decompose))
         .route("/v1/tasks", post(submit_task).get(list_tasks))
         .route("/v1/tasks/{id}", get(get_task))
         .route("/v1/tasks/{id}/output", get(get_task_output))
@@ -3083,8 +3093,10 @@ mod tests {
         let goals = service
             .goal_reader(OwnerContext::single_user_local())
             .unwrap();
+        let scoped = Arc::new(service.scope(OwnerContext::single_user_local()));
         ApiState {
-            service: Arc::new(service.scope(OwnerContext::single_user_local())),
+            service: scoped,
+            decompose_service: service,
             tasks,
             goals: Arc::new(goals),
         }

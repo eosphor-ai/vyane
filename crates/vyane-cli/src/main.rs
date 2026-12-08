@@ -11,6 +11,7 @@ mod agent_process;
 #[cfg(target_os = "linux")]
 mod agent_spool;
 mod api;
+mod api_decompose;
 mod app;
 mod approval;
 mod archive;
