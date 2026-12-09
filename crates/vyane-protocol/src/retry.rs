@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use reqwest::header::{HeaderMap, RETRY_AFTER};
-use vyane_core::ErrorKind;
 
 /// Hard ceiling for an honored `Retry-After`.
 ///
@@ -94,17 +93,6 @@ impl RetryConfig {
         attempt < self.max_attempts()
     }
 
-    pub(crate) fn decision_for(&self, attempt: u32, kind: ErrorKind) -> RetryDecision {
-        match kind {
-            ErrorKind::RateLimited | ErrorKind::Protocol | ErrorKind::Transport
-                if self.should_retry(attempt) =>
-            {
-                RetryDecision::Retry(self.delay_for(attempt))
-            }
-            _ => RetryDecision::Stop,
-        }
-    }
-
     pub fn delay_for(&self, attempt: u32) -> Duration {
         let exponent = attempt.saturating_sub(1).min(31);
         let multiplier = 1_u128 << exponent;
@@ -137,12 +125,6 @@ impl RetryConfig {
         }
         parse_retry_after(raw).map(|delay| delay.min(RETRY_AFTER_CAP))
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RetryDecision {
-    Retry(Duration),
-    Stop,
 }
 
 fn parse_retry_after(raw: &str) -> Option<Duration> {

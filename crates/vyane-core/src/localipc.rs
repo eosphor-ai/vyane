@@ -59,6 +59,9 @@ use std::os::windows::io::{
     AsHandle, AsSocket, BorrowedHandle, BorrowedSocket, OwnedHandle, OwnedSocket,
 };
 
+#[cfg(windows)]
+use crate::text::lower_hex;
+
 /// First field of a Windows loopback port file.
 ///
 /// The file is one ASCII line: `{magic} 127.0.0.1 {port} {token}\n`.
@@ -585,17 +588,6 @@ fn format_port_file(port: u16, token_hex: &str) -> Vec<u8> {
     format!("{PORT_FILE_MAGIC} 127.0.0.1 {port} {token_hex}\n").into_bytes()
 }
 
-#[cfg(windows)]
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    out
-}
-
 /// Parse a port-file body. `raw` is the bytes that were read, at most
 /// [`PORT_FILE_MAX`] plus the one extra byte used to detect overflow.
 #[cfg(any(windows, test))]
@@ -940,7 +932,7 @@ mod win {
     use super::{
         FOREIGN_OWNER_CODE, HandleClass, LOCAL_PIPE_POLL_MAX, LOCAL_PIPE_POLL_START, LoopbackError,
         MAX_DATAGRAM, Peek, TOKEN_BYTES, TOKEN_HEX_LEN, classify_file_type, foreign_owner_message,
-        format_port_file, hex_encode, pipe_peek_outcome, read_port_file, split_datagram,
+        format_port_file, lower_hex, pipe_peek_outcome, read_port_file, split_datagram,
         unsupported_handle_message,
     };
 
@@ -1309,7 +1301,7 @@ mod win {
     fn random_token() -> io::Result<([u8; TOKEN_HEX_LEN], String)> {
         let mut raw = [0u8; TOKEN_BYTES];
         getrandom::fill(&mut raw).map_err(io::Error::other)?;
-        let hex = hex_encode(&raw);
+        let hex = lower_hex(&raw);
         let mut token = [0u8; TOKEN_HEX_LEN];
         token.copy_from_slice(hex.as_bytes());
         Ok((token, hex))
@@ -1399,7 +1391,7 @@ mod win {
         let mut file_name = OsString::from(".");
         file_name.push(name);
         file_name.push(".");
-        file_name.push(hex_encode(&random));
+        file_name.push(lower_hex(&random));
         file_name.push(".tmp");
         Ok(path.with_file_name(file_name))
     }

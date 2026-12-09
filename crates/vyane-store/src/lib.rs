@@ -11,6 +11,14 @@
 //!   `mmap_size`, `prepare_cached` statement caching) for lock-free concurrent
 //!   snapshot reads; and
 //! - strict at-rest path, symlink/junction, and private-permission validation.
+//!
+//! At-rest checks run when an engine opens or attaches, and on hot paths at
+//! most once per [`EngineConfig::security_recheck_interval`] (immediately
+//! after any failed check). A database deleted or, on Unix, replaced at its
+//! path (a different `(dev, ino)`) makes the resident engine fail closed on
+//! its next recheck; every handle must be dropped before the path can be
+//! opened again. Windows refuses to delete or replace a file that SQLite holds
+//! open, so replacement cannot happen there while an engine is resident.
 
 mod engine;
 mod error;

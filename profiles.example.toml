@@ -61,6 +61,10 @@ harness  = "none"
 model    = "a-capable-anthropic-model"
 
 [profiles.review.params]
+# effort: low | medium | high | xhigh | max. A coding-CLI harness target
+# refuses, before spawn, a level outside its list (codex-cli stops at xhigh,
+# agy at high); a harness that maps no effort (such as cursor-cli) ignores
+# it with a warning. See docs/CLI-GUIDE.md, "Reasoning effort levels".
 effort = "high"
 
 # Coding-CLI harness target: Claude Code driven headless against a model.

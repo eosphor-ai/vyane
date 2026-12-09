@@ -476,14 +476,20 @@ impl SqliteAgentStore {
         Ok(latest.map_or(observed, |value| observed.max(value)))
     }
 
-    /// Run a read on a pooled WAL connection after the current schema check:
-    /// the engine verifies `user_version`, then the full schema manifest is
-    /// revalidated whenever the database schema cookie differs from the one
-    /// last validated.
+    /// Run a read in one read transaction on a pooled WAL connection after the
+    /// current schema check: the engine verifies `user_version`, then the full
+    /// schema manifest is revalidated whenever the database schema cookie
+    /// differs from the one last validated.
     fn read<T>(&self, operation: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         self.engine.read(|connection| {
-            self.require_validated_schema(connection)?;
-            operation(connection)
+            // One read transaction per call: every statement of a multi-query
+            // read sees the same committed snapshot, even when a same-process
+            // write commits between two of its statements.
+            let snapshot = connection.transaction()?;
+            self.require_validated_schema(&snapshot)?;
+            let value = operation(&snapshot)?;
+            snapshot.commit()?;
+            Ok(value)
         })
     }
 
@@ -5850,6 +5856,57 @@ fn process_connection_lock(path: &Path) -> Result<Arc<std::sync::RwLock<()>>> {
 #[cfg(all(test, windows))]
 fn is_windows_verbatim(path: &Path) -> bool {
     vyane_store::path::is_windows_verbatim(path)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn multi_statement_reads_see_one_snapshot_across_a_concurrent_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        #[cfg(windows)]
+        vyane_core::securefile::make_private(
+            directory.path(),
+            Some(vyane_core::securefile::PRIVATE_DIR_MODE),
+        )
+        .unwrap();
+        let path = directory.path().join("snapshot.sqlite3");
+        let store = SqliteAgentStore::open(&path).unwrap();
+        let external = Connection::open(&path).unwrap();
+        let count = |connection: &Connection| -> Result<i64> {
+            Ok(connection.query_row(
+                "SELECT COUNT(*) FROM owner_agent_event_sequences",
+                [],
+                |row| row.get(0),
+            )?)
+        };
+
+        let (before, during) = store
+            .read(|connection| {
+                let before = count(connection)?;
+                external
+                    .execute(
+                        "INSERT INTO owner_agent_event_sequences (owner, next_sequence) VALUES ('external', 1)",
+                        [],
+                    )
+                    .unwrap();
+                Ok((before, count(connection)?))
+            })
+            .unwrap();
+        assert_eq!(
+            during, before,
+            "one read call must not see a mid-call commit"
+        );
+        assert_eq!(store.read(count).unwrap(), before + 1);
+    }
 }
 
 #[cfg(all(test, unix))]

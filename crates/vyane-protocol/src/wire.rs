@@ -237,6 +237,17 @@ impl<'de> Visitor<'de> for StrictJsonVisitor<'_> {
     }
 }
 
+/// OpenAI-style `reasoning_effort` / `reasoning.effort` token for `effort`.
+///
+/// OpenAI documents no `max` level, so `max` is sent as its highest
+/// documented level, `xhigh`, rather than as a value the endpoint may reject.
+pub(crate) fn openai_effort_token(effort: vyane_core::Effort) -> &'static str {
+    match effort {
+        vyane_core::Effort::Max => vyane_core::Effort::Xhigh.as_str(),
+        other => other.as_str(),
+    }
+}
+
 pub(crate) mod openai_chat {
     use super::*;
 
@@ -405,7 +416,7 @@ pub(crate) mod openai_chat {
             if let Some(effort) = req.params.effort {
                 extra
                     .entry("reasoning_effort".to_string())
-                    .or_insert(json!(effort.as_str()));
+                    .or_insert(json!(super::openai_effort_token(effort)));
             }
 
             Self {
@@ -729,7 +740,7 @@ pub(crate) mod openai_tool_chat {
             if let Some(effort) = req.params.effort {
                 extra
                     .entry("reasoning_effort".to_string())
-                    .or_insert(json!(effort.as_str()));
+                    .or_insert(json!(super::openai_effort_token(effort)));
             }
 
             let messages = req
@@ -1099,9 +1110,10 @@ pub(crate) mod anthropic {
     impl From<&ChatRequest> for Request {
         fn from(req: &ChatRequest) -> Self {
             let mut extra = req.params.extra.clone();
+            let max_tokens = req.params.max_output_tokens.unwrap_or(DEFAULT_MAX_TOKENS);
             if let Some(effort) = req.params.effort {
                 extra.entry("thinking".to_string()).or_insert(
-                    json!({ "type": "enabled", "budget_tokens": effort_budget(effort) }),
+                    json!({ "type": "enabled", "budget_tokens": effort_budget(effort, max_tokens) }),
                 );
             }
 
@@ -1120,7 +1132,7 @@ pub(crate) mod anthropic {
             Self {
                 model: req.model.as_str().to_string(),
                 messages,
-                max_tokens: req.params.max_output_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+                max_tokens,
                 system,
                 temperature: req.params.temperature,
                 top_p: req.params.top_p,
@@ -1180,14 +1192,26 @@ pub(crate) mod anthropic {
         }
     }
 
-    pub(crate) fn effort_budget(effort: Effort) -> u32 {
+    /// Extended-thinking `budget_tokens` for `effort` under `max_tokens`.
+    ///
+    /// Low through xhigh are fixed budgets. `max` is the largest budget the
+    /// request can carry, up to [`MAX_EFFORT_BUDGET`]: one token below
+    /// `max_tokens` (the API requires `budget_tokens < max_tokens`), never
+    /// below the API minimum of 1024. So `max` is valid whenever `high` is.
+    pub(crate) fn effort_budget(effort: Effort, max_tokens: u32) -> u32 {
         match effort {
             Effort::Low => 1024,
             Effort::Medium => 4096,
             Effort::High => 8192,
             Effort::Xhigh => 16384,
+            Effort::Max => MAX_EFFORT_BUDGET
+                .min(max_tokens.saturating_sub(1))
+                .max(1024),
         }
     }
+
+    /// Upper bound of the `max` effort thinking budget.
+    pub(crate) const MAX_EFFORT_BUDGET: u32 = 32768;
 }
 
 pub(crate) mod anthropic_tool_chat {
@@ -1322,7 +1346,7 @@ pub(crate) mod anthropic_tool_chat {
                 // Extended thinking requires budget_tokens < max_tokens and
                 // only accepts the default temperature; reject locally what
                 // the API would reject.
-                let budget = anthropic::effort_budget(effort);
+                let budget = anthropic::effort_budget(effort, max_tokens);
                 if budget >= max_tokens {
                     return Err(VyaneError::new(
                         ErrorKind::Config,
@@ -1956,7 +1980,7 @@ pub(crate) mod openai_responses {
             if let Some(effort) = req.params.effort {
                 extra
                     .entry("reasoning".to_string())
-                    .or_insert(json!({ "effort": effort.as_str() }));
+                    .or_insert(json!({ "effort": super::openai_effort_token(effort) }));
             }
 
             Ok(Self {
@@ -1992,7 +2016,7 @@ pub(crate) mod openai_responses {
             if let Some(effort) = req.params.effort {
                 extra
                     .entry("reasoning".to_string())
-                    .or_insert(json!({ "effort": effort.as_str() }));
+                    .or_insert(json!({ "effort": super::openai_effort_token(effort) }));
             }
 
             Self {
@@ -2199,5 +2223,45 @@ mod hosted_search_domain_tests {
                 .is_ok()
         );
         assert!(HostedWebSearchRequest::try_from(&request(None)).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod effort_budget_tests {
+    use vyane_core::Effort;
+
+    use super::anthropic::{DEFAULT_MAX_TOKENS, MAX_EFFORT_BUDGET, effort_budget};
+
+    #[test]
+    fn anthropic_fixed_budgets_are_unchanged_and_max_uses_the_largest_fit() {
+        let budgets: Vec<u32> = Effort::ALL
+            .into_iter()
+            .map(|effort| effort_budget(effort, 64_000))
+            .collect();
+        assert_eq!(budgets, [1024, 4096, 8192, 16384, MAX_EFFORT_BUDGET]);
+        assert_eq!(effort_budget(Effort::Max, 12_000), 11_999);
+        assert_eq!(effort_budget(Effort::Max, DEFAULT_MAX_TOKENS), 8191);
+        assert_eq!(effort_budget(Effort::Max, 100), 1024);
+    }
+
+    #[test]
+    fn anthropic_max_budget_is_valid_whenever_high_is() {
+        for max_tokens in [1025, 4097, 8193, 9000, 16_385, 20_000, 32_769, 128_000] {
+            let high = effort_budget(Effort::High, max_tokens);
+            let max = effort_budget(Effort::Max, max_tokens);
+            if high < max_tokens {
+                assert!(max < max_tokens, "max_tokens={max_tokens}");
+                assert!(max >= high, "max_tokens={max_tokens}");
+            }
+        }
+    }
+
+    #[test]
+    fn openai_effort_token_clamps_max_to_xhigh() {
+        let tokens: Vec<&str> = Effort::ALL
+            .into_iter()
+            .map(super::openai_effort_token)
+            .collect();
+        assert_eq!(tokens, ["low", "medium", "high", "xhigh", "xhigh"]);
     }
 }

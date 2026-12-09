@@ -27,6 +27,8 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+use vyane_core::text::floor_char_boundary;
+
 /// File name discovered in each walked directory.
 pub const AGENTS_FILENAME: &str = "AGENTS.md";
 
@@ -333,14 +335,6 @@ impl Drop for PreambleStopGuard {
     fn drop(&mut self) {
         TEST_PREAMBLE_STOP.with(|slot| *slot.borrow_mut() = None);
     }
-}
-
-fn floor_char_boundary(text: &str, index: usize) -> usize {
-    let mut end = index.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    end
 }
 
 fn walk_candidate_dirs(start: &Path, stop: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {

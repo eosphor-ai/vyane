@@ -105,6 +105,7 @@ use vyane_core::target::{Endpoint, HarnessKind, Sandbox};
 use vyane_core::task::Effort;
 use vyane_core::traits::{Harness, HarnessJob, HarnessOutcome, HarnessStreamEvent};
 
+use crate::spawn::sanitize_extra;
 use crate::spawn::{
     RunControl, RunResult, Termination, env_key_list, parent_env_snapshot, run_capture_with_stdin,
     run_stream_capture_with_pinned, run_stream_capture_with_stdin,
@@ -372,6 +373,12 @@ fn reject_endpoint(endpoint: Option<&Endpoint>) -> Result<()> {
     Ok(())
 }
 
+/// POSIX argv for `job`, for crate-level contract tests.
+#[cfg(test)]
+pub(crate) fn posix_argv_for_tests(job: &HarnessJob) -> Result<Vec<String>> {
+    build_argv(job, PromptHost::Posix)
+}
+
 fn build_argv(job: &HarnessJob, host: PromptHost) -> Result<Vec<String>> {
     let mut extra = sanitize_extra(&job.params.extra);
     extra.remove(VIEW_DBUS_SOCKET_KEY);
@@ -464,30 +471,6 @@ fn consume_sandbox_profile(extra: &mut Map<String, Value>) -> Result<Option<Stri
             "grok-build refuses to spawn because sandbox_profile must be a string",
         )),
     }
-}
-
-fn sanitize_extra(extra: &Map<String, Value>) -> Map<String, Value> {
-    let mut safe = Map::new();
-    for (key, value) in extra {
-        match value {
-            Value::String(text) if text.starts_with('-') => {}
-            Value::Array(items) => {
-                let filtered = items
-                    .iter()
-                    .filter(|item| match item {
-                        Value::String(text) => !text.starts_with('-'),
-                        _ => true,
-                    })
-                    .cloned()
-                    .collect();
-                safe.insert(key.clone(), Value::Array(filtered));
-            }
-            other => {
-                safe.insert(key.clone(), other.clone());
-            }
-        }
-    }
-    safe
 }
 
 fn extra_flags(extra: &Map<String, Value>) -> Result<Vec<String>> {

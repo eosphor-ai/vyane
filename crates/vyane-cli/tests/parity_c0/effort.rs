@@ -21,8 +21,10 @@ pub(super) fn replay(input: &Value, temp: &Path) -> Value {
         }
         "serde_open" => {
             let token = input["token"].as_str().expect("token");
-            let parsed = serde_json::from_str::<Effort>(&format!("\"{token}\""));
-            json!({ "accepted": parsed.is_ok() })
+            match serde_json::from_str::<Effort>(&format!("\"{token}\"")) {
+                Ok(parsed) => json!({ "accepted": true, "effort": parsed.as_str() }),
+                Err(_) => json!({ "accepted": false }),
+            }
         }
         "route" => {
             let decision = decide(
@@ -85,7 +87,16 @@ effort = "max"
     )
     .expect("write effort config");
     match load_config(Some(&path)) {
-        Ok(_) => json!({ "class": "ok", "loaded": true }),
+        Ok(loaded) => {
+            let effort = loaded
+                .config
+                .profiles
+                .get("effort-max")
+                .and_then(|profile| profile.params.as_ref())
+                .and_then(|params| params.effort)
+                .map(|effort| effort.as_str());
+            json!({ "class": "ok", "effort": effort, "loaded": true })
+        }
         Err(_) => json!({ "class": "config", "loaded": false }),
     }
 }

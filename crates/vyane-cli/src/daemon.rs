@@ -946,12 +946,7 @@ fn parse_loopback_addr(value: &str) -> Result<SocketAddr> {
 pub(crate) fn generate_bearer_token() -> Result<String> {
     let mut bytes = [0_u8; 32];
     getrandom::fill(&mut bytes).context("generate daemon bearer token")?;
-    let mut token = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut token, "{byte:02x}");
-    }
-    Ok(token)
+    Ok(vyane_core::text::lower_hex(&bytes))
 }
 
 pub(crate) fn validate_bearer_token(token: &str) -> Result<()> {

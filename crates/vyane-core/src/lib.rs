@@ -45,6 +45,7 @@ pub mod session;
 pub mod session_handle;
 pub mod target;
 pub mod task;
+pub mod text;
 pub mod tool_chat;
 pub mod traits;
 pub mod web_fetch;
@@ -112,12 +113,12 @@ pub use session::{
 pub use session_handle::{ResumeHandleError, assert_resume_handle};
 pub use target::{
     ALL_CLI_HARNESSES, AdapterTransport, AuthMaterial, AuthStyle, BoundTarget,
-    EXPLICIT_ONLY_HARNESSES, Endpoint, HarnessCapabilities, HarnessKind, ModelId, Protocol,
-    ProviderId, Sandbox, Secret, Target,
+    EXPLICIT_ONLY_HARNESSES, EffortSupport, Endpoint, HarnessCapabilities, HarnessKind, ModelId,
+    Protocol, ProviderId, Sandbox, Secret, Target,
 };
 pub use task::{
     Effort, GenParams, HarnessLifecycleEvent, HarnessLifecycleReporter, HarnessSpawnAuthority,
-    TaskSpec,
+    ParseEffortError, TaskSpec,
 };
 pub use tool_chat::{
     AssistantContentPart, AssistantToolTurn, ModelToolCall, ToolCallArguments, ToolChatLimits,

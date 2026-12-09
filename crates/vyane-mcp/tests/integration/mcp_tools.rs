@@ -320,7 +320,7 @@ fn session_view_serializes_into_items_array_shape_without_continuity_authority()
 #[tokio::test]
 async fn history_stats_mcp_success_rates_use_filtered_counts_and_unknown_empty_samples()
 -> anyhow::Result<()> {
-    const HISTORY: &str = include_str!("fixtures/history_stats.jsonl");
+    const HISTORY: &str = include_str!("../fixtures/history_stats.jsonl");
     let root = tempfile::tempdir()?;
     let ledger = root.path().join("ledger.jsonl");
     std::fs::write(&ledger, HISTORY)?;
@@ -378,7 +378,7 @@ async fn history_stats_mcp_success_rates_use_filtered_counts_and_unknown_empty_s
 
 #[tokio::test]
 async fn history_stats_mcp_counts_all_filtered_runs_without_a_list_limit() -> anyhow::Result<()> {
-    const HISTORY: &str = include_str!("fixtures/history_stats.jsonl");
+    const HISTORY: &str = include_str!("../fixtures/history_stats.jsonl");
     let root = tempfile::tempdir()?;
     let ledger = root.path().join("ledger.jsonl");
     std::fs::write(&ledger, HISTORY)?;
@@ -457,7 +457,7 @@ async fn history_stats_mcp_counts_all_filtered_runs_without_a_list_limit() -> an
 #[tokio::test]
 async fn history_until_mcp_bounds_lists_and_statistics_and_rejects_invalid_windows()
 -> anyhow::Result<()> {
-    const HISTORY: &str = include_str!("fixtures/history_since.jsonl");
+    const HISTORY: &str = include_str!("../fixtures/history_since.jsonl");
     let root = tempfile::tempdir()?;
     let ledger = root.path().join("ledger.jsonl");
     std::fs::write(&ledger, HISTORY)?;
@@ -569,7 +569,7 @@ async fn history_until_mcp_bounds_lists_and_statistics_and_rejects_invalid_windo
 
 #[tokio::test]
 async fn history_since_mcp_filters_before_limit_and_rejects_invalid_dates() -> anyhow::Result<()> {
-    const HISTORY: &str = include_str!("fixtures/history_since.jsonl");
+    const HISTORY: &str = include_str!("../fixtures/history_since.jsonl");
     let root = tempfile::tempdir()?;
     let ledger = root.path().join("ledger.jsonl");
     std::fs::write(&ledger, HISTORY)?;
@@ -1098,7 +1098,7 @@ fn result_payload(result: CallToolResult) -> serde_json::Value {
 
 #[tokio::test]
 async fn history_duration_mcp_projects_owned_filtered_record_timings() -> anyhow::Result<()> {
-    const HISTORY: &str = include_str!("fixtures/history_duration.jsonl");
+    const HISTORY: &str = include_str!("../fixtures/history_duration.jsonl");
     let root = tempfile::tempdir()?;
     let ledger = root.path().join("ledger.jsonl");
     std::fs::write(&ledger, HISTORY)?;
@@ -1172,7 +1172,7 @@ async fn history_duration_mcp_projects_owned_filtered_record_timings() -> anyhow
 #[tokio::test]
 async fn provider_duration_mcp_projects_complete_owned_final_provider_groups() -> anyhow::Result<()>
 {
-    const HISTORY: &str = include_str!("fixtures/history_duration.jsonl");
+    const HISTORY: &str = include_str!("../fixtures/history_duration.jsonl");
     let root = tempfile::tempdir()?;
     let ledger = root.path().join("ledger.jsonl");
     std::fs::write(&ledger, HISTORY)?;
@@ -1239,7 +1239,7 @@ async fn provider_duration_mcp_projects_complete_owned_final_provider_groups() -
 
 #[tokio::test]
 async fn history_cost_mcp_projects_owned_filtered_saved_values() -> anyhow::Result<()> {
-    const HISTORY: &str = include_str!("../../vyane-service/tests/fixtures/history_cost.jsonl");
+    const HISTORY: &str = include_str!("../../../vyane-service/tests/fixtures/history_cost.jsonl");
     let root = tempfile::tempdir()?;
     let ledger = root.path().join("ledger.jsonl");
     std::fs::write(&ledger, HISTORY)?;
@@ -1297,9 +1297,9 @@ async fn history_cost_mcp_projects_owned_filtered_saved_values() -> anyhow::Resu
 
 #[tokio::test]
 async fn history_usage_mcp_counts_all_owned_filtered_samples() -> anyhow::Result<()> {
-    const HISTORY: &str = include_str!("../../vyane-service/tests/fixtures/history_usage.jsonl");
+    const HISTORY: &str = include_str!("../../../vyane-service/tests/fixtures/history_usage.jsonl");
     const EXPECTED: &str =
-        include_str!("../../vyane-service/tests/fixtures/history_usage_expected.json");
+        include_str!("../../../vyane-service/tests/fixtures/history_usage_expected.json");
     let expected: serde_json::Value = serde_json::from_str(EXPECTED)?;
     let root = tempfile::tempdir()?;
     let ledger = root.path().join("ledger.jsonl");

@@ -375,9 +375,7 @@ impl SqliteGoalStore {
             validate_goal_id(id)?;
         }
         let occurred_at = normalize_timestamp(at)?;
-        self.write(|connection| {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.write(|transaction| {
             if recovery_candidate_exists(
                 &transaction,
                 owner,
@@ -410,14 +408,20 @@ impl SqliteGoalStore {
         })
     }
 
-    /// Run a read after the per-operation schema check.
+    /// Run a read in one read transaction after the per-operation schema
+    /// check, so every statement of a multi-query read sees one snapshot.
     ///
     /// Writable handles read on a pooled WAL connection of their resident
     /// engine. Read-only handles reuse a resident engine when one exists and
     /// otherwise open a short-lived read-only connection.
-    fn read<T>(&self, operation: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    fn read<T>(&self, operation: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         match &self.engine {
-            Some(engine) => engine.read(|connection| operation(connection)),
+            Some(engine) => engine.read(|connection| {
+                let snapshot = connection.transaction()?;
+                let value = operation(&snapshot)?;
+                snapshot.commit()?;
+                Ok(value)
+            }),
             None => Self::read_without_create(&self.path, current_schema_hook, operation),
         }
     }
@@ -425,17 +429,22 @@ impl SqliteGoalStore {
     fn read_without_create<T>(
         path: &Path,
         schema_check: fn(&Connection) -> vyane_store::Result<()>,
-        operation: impl FnOnce(&Connection) -> Result<T>,
+        operation: impl FnOnce(&Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
         #[cfg(windows)]
         require_existing_goal_database(path)?;
-        let value = SqliteEngine::read_readonly_without_create(
+        let value = SqliteEngine::read_readonly_without_create::<T, GoalStoreError>(
             path,
             GOAL_SCHEMA_TAG,
             GOAL_SCHEMA_MISMATCH,
             |_| Ok(()),
             schema_check,
-            operation,
+            |connection| {
+                let snapshot = connection.unchecked_transaction()?;
+                let value = operation(&snapshot)?;
+                snapshot.commit()?;
+                Ok(value)
+            },
         )?;
         match value {
             Some(value) => Ok(value),
@@ -450,15 +459,21 @@ impl SqliteGoalStore {
         }
     }
 
-    /// Run a write on the resident writer connection after the
-    /// per-operation schema check. The operation owns its transaction.
-    fn write<T>(&self, operation: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+    /// Run a write inside a `BEGIN IMMEDIATE` transaction on the resident
+    /// writer connection, after the per-operation schema check inside that
+    /// transaction. The operation commits explicitly; returning early drops
+    /// the transaction and rolls it back.
+    fn write<T>(&self, operation: impl FnOnce(Transaction<'_>) -> Result<T>) -> Result<T> {
         let Some(engine) = &self.engine else {
             return Err(read_only_write_error());
         };
         engine.write_inline(|connection| {
-            require_current_schema(connection)?;
-            operation(connection)
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // Checked inside `BEGIN IMMEDIATE` so a schema upgrade committed
+            // while this write waited for the lock is still rejected.
+            require_current_schema(&transaction)?;
+            operation(transaction)
         })
     }
 
@@ -482,9 +497,7 @@ impl SqliteGoalStore {
         validate_owner(owner)?;
         validate_goal_id(id)?;
         let occurred_at = normalize_timestamp(occurred_at)?;
-        self.write(|connection| {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.write(|transaction| {
             let before = get_in_transaction(&transaction, owner, id)?
                 .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?;
             let (after, event) = mutate_in_transaction(
@@ -1048,9 +1061,7 @@ impl GoalStore for SqliteGoalStore {
             claim_expires_at: None,
             claim_generation: 0,
         };
-        self.write(|connection| {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.write(|transaction| {
             let acceptance_json = serde_json::to_string(&record.acceptance_criteria)?;
             let continuity_policy_json = record
                 .continuity_policy
@@ -1108,14 +1119,11 @@ impl GoalStore for SqliteGoalStore {
     ) -> Result<Option<crate::GoalContinuityProjectionSnapshot>> {
         validate_owner(owner)?;
         validate_goal_id(id)?;
-        self.read(|connection| {
-            let transaction = connection.unchecked_transaction()?;
-            let Some(goal) = get_in_transaction(&transaction, owner, id)? else {
-                transaction.commit()?;
+        self.read(|transaction| {
+            let Some(goal) = get_in_transaction(transaction, owner, id)? else {
                 return Ok(None);
             };
-            let approvals = list_takeover_approvals_in_connection(&transaction, owner, Some(id))?;
-            transaction.commit()?;
+            let approvals = list_takeover_approvals_in_connection(transaction, owner, Some(id))?;
             Ok(Some(crate::GoalContinuityProjectionSnapshot {
                 goal,
                 approvals,
@@ -1204,9 +1212,7 @@ impl GoalStore for SqliteGoalStore {
         validate_worker(worker_id)?;
         validate_lease_seconds(lease_seconds)?;
         let occurred_at = normalize_timestamp(at)?;
-        self.write(|connection| {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.write(|transaction| {
             let sql = format!(
                 "SELECT {GOAL_COLUMNS} FROM goals WHERE owner = ?1 AND status = 'queued' \
              ORDER BY priority ASC, created_at_ms ASC, id ASC LIMIT 1"
@@ -1392,9 +1398,7 @@ impl GoalStore for SqliteGoalStore {
         )?;
         validate_verification_against_goal(&prepared, verification, pinned_workdir)?;
         rerun_satisfied_commands(&prepared, verification, pinned_workdir)?;
-        self.write(|connection| {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.write(|transaction| {
             let goal = get_in_transaction(&transaction, owner, id)?
                 .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?;
             let recorded_at = at;
@@ -1495,9 +1499,7 @@ impl GoalStore for SqliteGoalStore {
         }
         validate_verification_against_goal(&prepared, verification, pinned_workdir)?;
         rerun_satisfied_commands(&prepared, verification, pinned_workdir)?;
-        self.write(|connection| {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.write(|transaction| {
             let before = get_in_transaction(&transaction, owner, id)?
                 .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?;
             ensure_verification_writable(
@@ -1681,9 +1683,7 @@ impl GoalStore for SqliteGoalStore {
         validate_goal_id(id)?;
         event.validate()?;
         let at = normalize_timestamp(at)?;
-        self.write(|connection| {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.write(|transaction| {
             let before = get_in_transaction(&transaction, owner, id)?
                 .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?;
             let Some(state) = state_for_event(&before, event)? else {
@@ -1720,9 +1720,7 @@ impl GoalStore for SqliteGoalStore {
         validate_goal_id(id)?;
         signal.validate()?;
         let at = normalize_timestamp(at)?;
-        self.write(|connection| {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.write(|transaction| {
             let before = get_in_transaction(&transaction, owner, id)?
                 .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?;
             if before.status != GoalStatus::InProgress {
@@ -1812,9 +1810,7 @@ impl GoalStore for SqliteGoalStore {
             ));
         }
         let occurred_at = normalize_timestamp(at)?;
-        self.write(|connection| {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.write(|transaction| {
             let before = get_in_transaction(&transaction, owner, id)?
                 .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?;
             let result = record_pursuit_checkpoint_in_transaction(
@@ -1955,9 +1951,7 @@ impl GoalStore for SqliteGoalStore {
         validate_optional_reason("completion summary", summary)?;
         validate_optional_reason("waive reason", waive_reason)?;
         let occurred_at = normalize_timestamp(at)?;
-        self.write(|connection| {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.write(|transaction| {
             let before = get_in_transaction(&transaction, owner, id)?
                 .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?;
             ensure_substantive_acceptance_criteria(&before.acceptance_criteria)?;
@@ -2107,9 +2101,7 @@ impl GoalStore for SqliteGoalStore {
         let timeout_secs = i64::try_from(request.timeout.as_secs())
             .map_err(|_| GoalStoreError::InvalidInput("takeover timeout is out of range".into()))?;
         let approval_id = format!("continuity-{}", Uuid::now_v7());
-        self.write(|connection| {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.write(|transaction| {
             let goal =
                 get_in_transaction(&transaction, owner, &request.goal_id)?.ok_or_else(|| {
                     GoalStoreError::NotFound {
@@ -2173,9 +2165,7 @@ impl GoalStore for SqliteGoalStore {
         validate_worker(decided_by)?;
         validate_optional_reason("takeover decision reason", reason)?;
         let at = normalize_timestamp(at)?;
-        self.write(|connection| {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.write(|transaction| {
             let before = select_takeover_approval_by_id(&transaction, owner, approval_id)?
                 .ok_or_else(|| GoalStoreError::TakeoverApprovalNotFound {
                     id: approval_id.to_string(),
@@ -2225,9 +2215,7 @@ impl GoalStore for SqliteGoalStore {
         validate_owner(owner)?;
         validate_goal_id(approval_id)?;
         let occurred_at = normalize_timestamp(at)?;
-        self.write(|connection| {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.write(|transaction| {
             let approval = select_takeover_approval_by_id(&transaction, owner, approval_id)?
                 .ok_or_else(|| GoalStoreError::TakeoverApprovalNotFound {
                     id: approval_id.to_string(),
@@ -2317,9 +2305,7 @@ impl GoalStore for SqliteGoalStore {
         let occurred_at = normalize_timestamp(at)?;
         let next_status = finish.terminal_approval_status();
         let next_step_status = finish.terminal_step_status();
-        self.write(|connection| {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.write(|transaction| {
             let approval = select_takeover_approval_by_id(&transaction, owner, approval_id)?
                 .ok_or_else(|| GoalStoreError::TakeoverApprovalNotFound {
                     id: approval_id.to_string(),
@@ -4661,6 +4647,82 @@ mod tests {
         assert!(stale.upgrade().is_none());
         let again = process_connection_lock(&direct).expect("allocate fresh lock after drop");
         assert!(!stale.ptr_eq(&Arc::downgrade(&again)));
+    }
+
+    #[test]
+    fn multi_statement_reads_see_one_snapshot_across_a_concurrent_commit() {
+        let directory = crate::test_support::private_tempdir();
+        let path = directory.path().join("snapshot.sqlite3");
+        let store = SqliteGoalStore::open(&path).expect("open goal store");
+        let mut goal = NewGoal::new("original", Utc::now());
+        goal.id = Some("snapshot-goal".into());
+        store.create("local", goal).expect("seed goal");
+        let readonly = SqliteGoalStore::open_readonly(&path).expect("open readonly goal store");
+        let external = Connection::open(&path).expect("open external writer");
+        let title = |connection: &Connection| -> Result<String> {
+            Ok(connection.query_row(
+                "SELECT title FROM goals WHERE owner = 'local' AND id = 'snapshot-goal'",
+                [],
+                |row| row.get(0),
+            )?)
+        };
+
+        for (handle, label) in [(&store, "writable"), (&readonly, "readonly")] {
+            let (before, during) = handle
+                .read(|transaction| {
+                    let before = title(transaction)?;
+                    external
+                        .execute(
+                            "UPDATE goals SET title = title || '+' WHERE owner = 'local' AND id = 'snapshot-goal'",
+                            [],
+                        )
+                        .expect("commit a write between two statements of one read");
+                    Ok((before, title(transaction)?))
+                })
+                .expect("snapshot read");
+            assert_eq!(
+                during, before,
+                "{label}: one read call must not see a mid-call commit"
+            );
+            assert_eq!(
+                handle
+                    .read(|transaction| title(transaction))
+                    .expect("next read"),
+                format!("{before}+"),
+                "{label}: the next read sees the committed update"
+            );
+        }
+    }
+
+    #[test]
+    fn write_rejects_schema_upgrade_committed_while_waiting_for_the_write_lock() {
+        let directory = crate::test_support::private_tempdir();
+        let path = directory.path().join("schema-race.sqlite3");
+        let store = SqliteGoalStore::open(&path).expect("open goal store");
+
+        let external = Connection::open(&path).expect("open external writer");
+        external
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("hold the database write lock");
+        let writer_store = store.clone();
+        let writer = std::thread::spawn(move || {
+            let mut goal = NewGoal::new("blocked", Utc::now());
+            goal.id = Some("blocked-goal".into());
+            writer_store.create("local", goal)
+        });
+        // Let the write reach `BEGIN IMMEDIATE` and wait in SQLite's busy
+        // handler before the upgrade commits.
+        std::thread::sleep(Duration::from_millis(300));
+        external
+            .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .expect("advance schema version");
+        external.execute_batch("COMMIT").expect("commit upgrade");
+
+        let result = writer.join().expect("join writer");
+        assert!(
+            matches!(result, Err(GoalStoreError::UnsupportedSchema { .. })),
+            "a write that waited for the lock must see the newer schema: {result:?}"
+        );
     }
 
     #[test]

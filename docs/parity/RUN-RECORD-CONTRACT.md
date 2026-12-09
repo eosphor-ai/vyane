@@ -9,7 +9,7 @@ cross-implementation manifest and capability status counts are unchanged.
 Run the real file-backed tests with:
 
 ```sh
-cargo test --locked -p vyane-ledger --test run_record_contract
+cargo test --locked -p vyane-ledger --test integration run_record_contract::
 ```
 
 `crates/vyane-ledger/tests/fixtures/run-record-contract.jsonl` pins a legacy

@@ -1374,6 +1374,42 @@ Separately, `daemon::tick_due_schedules` provides an internal revision-guarded
 hook for advancing due `SqliteDispatchStore` interval schedules while respecting
 `max_concurrency`; the default daemon loop does not invoke it yet.
 
+## Reasoning effort levels
+
+A profile's `[profiles.<name>.params] effort` (and a route's effort) is one
+of `low`, `medium`, `high`, `xhigh`, or `max`. Each coding-CLI harness maps
+only the levels its CLI accepts:
+
+| Harness | Levels | Passed as |
+| --- | --- | --- |
+| `claude-code` | low, medium, high, xhigh, max | `--effort <level>` |
+| `codex-cli`, `codex-app-server` | low, medium, high, xhigh | `-c model_reasoning_effort="<level>"` |
+| `grok-build` | low, medium, high, xhigh, max | `--reasoning-effort <level>` |
+| `agy` | low, medium, high | `--effort <level>` |
+| `cursor-cli`, `kimi-code`, `codebuddy`, `opencode` | none | not passed |
+
+Rules, applied before anything is spawned:
+
+- A harness that maps no effort ignores the level. The run continues
+  without it and a warning naming the harness and the level is printed to
+  stderr. Remove `effort` from the profile to silence it.
+- A level outside a harness's list (for example `max` on `codex-cli`, or
+  `xhigh` on `agy`) is refused. The error names the harness, the requested
+  level, and the supported levels. Pick a supported level or remove
+  `effort` from the profile.
+- In a failover chain, a fallback refused this way is skipped with a
+  warning on stderr, so the chain may have fewer legs than configured.
+  Only a refused primary fails the dispatch.
+- The selected model may still accept fewer levels than its CLI; that
+  refusal comes from the CLI at run time.
+
+Direct HTTP targets have no harness and keep the level. OpenAI-style
+endpoints document no `max`, so `max` is sent there as `xhigh`. Anthropic
+extended thinking uses a thinking budget: `low` 1024, `medium` 4096,
+`high` 8192 and `xhigh` 16384 tokens, and `max` takes the largest budget
+below the request's `max_output_tokens` (at most 32768). Gemini uses the same
+fixed budgets, with `max` at 24576.
+
 ## Smart routing
 
 `vyane route "task text"` previews a decision. `vyane dispatch --target auto`
@@ -1448,8 +1484,8 @@ allow_frontier = false
 effort = "high"
 ```
 
-`[step.route].effort` is a closed typed value (`low`, `medium`, `high`, or
-`xhigh`) available only on a deferred single target. Route hints on an explicit
+`[step.route].effort` is a closed typed value (`low`, `medium`, `high`, `xhigh`,
+or `max`) available only on a deferred single target. Route hints on an explicit
 target or `fan_out` fail before dispatch instead of being ignored. Effective
 effort precedence is workflow explicit effort, then the selected profile's
 configured effort, then the decision tier default. The resulting canonical

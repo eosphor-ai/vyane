@@ -10,6 +10,7 @@ use std::time::Duration;
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use vyane_core::Sandbox;
+use vyane_core::text::lower_hex;
 
 use crate::error::{WorkflowError, WorkflowResult};
 use crate::model::{OnError, StepTargets, Workflow, WorkflowRouteHints, WorkflowStep};
@@ -597,7 +598,7 @@ fn legacy_source_hash(
         hash.update(b"\0");
         hash.update(content.as_bytes());
     }
-    Ok(digest_hex(hash.finalize()))
+    Ok(lower_hex(&hash.finalize()))
 }
 
 fn source_hash(source: &str, entries: &BTreeMap<WorkflowSourcePath, &str>) -> String {
@@ -608,22 +609,12 @@ fn source_hash(source: &str, entries: &BTreeMap<WorkflowSourcePath, &str>) -> St
         hash_field(&mut hash, path.as_str().as_bytes());
         hash_field(&mut hash, content.as_bytes());
     }
-    digest_hex(hash.finalize())
+    lower_hex(&hash.finalize())
 }
 
 fn hash_field(hash: &mut Sha256, value: &[u8]) {
     hash.update((value.len() as u64).to_be_bytes());
     hash.update(value);
-}
-
-fn digest_hex(digest: impl AsRef<[u8]>) -> String {
-    let digest = digest.as_ref();
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
 }
 
 fn workflow_base_dir(path: &Path) -> &Path {

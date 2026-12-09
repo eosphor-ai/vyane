@@ -14,18 +14,18 @@ use async_trait::async_trait;
 use futures::future::pending;
 use vyane_core::{
     AdapterTransport, AttemptOutcome, BoundTarget, CancellationToken, ChatClient, ChatMessage,
-    ChatOutcome, ChatRequest, Endpoint, ErrorKind, GenParams, Harness, HarnessExecutionContext,
-    HarnessJob, HarnessKind, HarnessLifecycleEvent, HarnessLifecycleReporter, HarnessOutcome,
-    HarnessSpawnAuthority, HarnessStreamEvent, Ledger, ModelId, NativeSessionBinding,
-    NativeSessionDomain, NativeSessionState, NativeSessionTransition, Protocol, ProviderId, Result,
-    Role, RunQuery, RunRecord, RunStatus, Sandbox, SessionExecutionLease, SessionRecord,
-    SessionRef, SessionSnapshot, SessionStore, SessionUpdate, Target, TaskSpec, Usage, VyaneError,
-    WorkdirIdentity,
+    ChatOutcome, ChatRequest, Effort, Endpoint, ErrorKind, GenParams, Harness,
+    HarnessExecutionContext, HarnessJob, HarnessKind, HarnessLifecycleEvent,
+    HarnessLifecycleReporter, HarnessOutcome, HarnessSpawnAuthority, HarnessStreamEvent, Ledger,
+    ModelId, NativeSessionBinding, NativeSessionDomain, NativeSessionState,
+    NativeSessionTransition, Protocol, ProviderId, Result, Role, RunQuery, RunRecord, RunStatus,
+    Sandbox, SessionExecutionLease, SessionRecord, SessionRef, SessionSnapshot, SessionStore,
+    SessionUpdate, Target, TaskSpec, Usage, VyaneError, WorkdirIdentity,
 };
 use vyane_kernel::{
     AttemptScope, CapabilityAdmissionDecision, CapabilityAdmissionError,
-    CapabilityAdmissionEvidence, CapabilityManifest, Dispatcher, Executor, ExecutorFactory,
-    FilesystemCapability, IsolationStrength,
+    CapabilityAdmissionEvidence, CapabilityManifest, CapabilityRejectionReason, Dispatcher,
+    Executor, ExecutorFactory, FilesystemCapability, IsolationStrength,
 };
 use vyane_ledger::FsSessionStore;
 
@@ -1535,6 +1535,140 @@ async fn filtered_chat_only_fallback_preserves_primary_error_semantics() {
         }
         AttemptOutcome::Ok => panic!("primary should fail"),
     }
+}
+
+/// A CLI-harness target for a named adapter, carrying a structured effort.
+fn harness_effort_target(harness: &str, model: &str, effort: Effort) -> BoundTarget {
+    let mut bound = cli_target("local", model);
+    bound.target.harness = Some(HarnessKind::from(harness));
+    bound.params.effort = Some(effort);
+    bound
+}
+
+#[tokio::test]
+async fn unsupported_effort_on_primary_harness_is_rejected_before_make() {
+    for (harness, effort) in [
+        ("codex-cli", Effort::Max),
+        ("codex-app-server", Effort::Max),
+        ("agy", Effort::Xhigh),
+        ("agy", Effort::Max),
+    ] {
+        let factory = MockFactory::new();
+        let make_calls = factory.make_calls();
+        let d = dispatcher(factory.into_arc(), MockLedger::new(), MockSessions::new());
+        let task = TaskSpec::new("think").with_sandbox(Sandbox::ReadOnly);
+
+        let error = d
+            .dispatch(
+                &task,
+                vec![harness_effort_target(harness, "primary", effort)],
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("an undeclared effort level must not be admitted");
+
+        assert_eq!(error.kind, ErrorKind::Unsupported, "{harness} {effort}");
+        assert_eq!(make_calls.load(Ordering::SeqCst), 0, "{harness} {effort}");
+        // Actionable: names the harness, the level, the supported levels and
+        // the remedy, and says nothing about the unrelated sandbox tier.
+        assert_eq!(
+            error.message,
+            HarnessKind::from(harness).unsupported_effort_message(effort),
+            "{harness} {effort}"
+        );
+        assert!(!error.to_string().contains("sandbox"), "{error}");
+        let typed = error
+            .source
+            .as_deref()
+            .and_then(|source| source.downcast_ref::<CapabilityAdmissionError>())
+            .expect("effort rejection keeps its typed source");
+        assert_eq!(
+            typed.evidence.decision,
+            CapabilityAdmissionDecision::Rejected(CapabilityRejectionReason::EffortUnsupported),
+            "{harness} {effort}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn profile_effort_on_a_harness_without_effort_is_dropped_and_the_target_runs() {
+    for harness in ["cursor-cli", "kimi-code", "opencode", "codebuddy"] {
+        let factory = MockFactory::new();
+        let make_calls = factory.make_calls();
+        let probe = factory.probe();
+        let d = dispatcher(factory.into_arc(), MockLedger::new(), MockSessions::new());
+        let task = TaskSpec::new("think").with_sandbox(Sandbox::ReadOnly);
+
+        let outcome = d
+            .dispatch(
+                &task,
+                vec![harness_effort_target(harness, "primary", Effort::High)],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.record.status, RunStatus::Success, "{harness}");
+        assert_eq!(make_calls.load(Ordering::SeqCst), 1, "{harness}");
+        let jobs = probe.harness_jobs();
+        assert_eq!(jobs.len(), 1, "{harness}");
+        assert_eq!(jobs[0].params.effort, None, "{harness}");
+    }
+}
+
+#[tokio::test]
+async fn declared_effort_levels_are_admitted_and_reach_the_harness_job() {
+    for (harness, effort) in [
+        ("claude-code", Effort::Max),
+        ("grok-build", Effort::Max),
+        ("codex-cli", Effort::Xhigh),
+        ("agy", Effort::High),
+    ] {
+        let factory = MockFactory::new();
+        let make_calls = factory.make_calls();
+        let probe = factory.probe();
+        let d = dispatcher(factory.into_arc(), MockLedger::new(), MockSessions::new());
+        let task = TaskSpec::new("think").with_sandbox(Sandbox::ReadOnly);
+
+        let outcome = d
+            .dispatch(
+                &task,
+                vec![harness_effort_target(harness, "primary", effort)],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.record.status, RunStatus::Success, "{harness}");
+        assert_eq!(make_calls.load(Ordering::SeqCst), 1, "{harness}");
+        let jobs = probe.harness_jobs();
+        assert_eq!(jobs.len(), 1, "{harness}");
+        assert_eq!(jobs[0].params.effort, Some(effort), "{harness}");
+    }
+}
+
+#[tokio::test]
+async fn unsupported_effort_fallback_is_filtered_before_make() {
+    let factory = MockFactory::new().on("primary", Behaviour::fail(ErrorKind::RateLimited));
+    let make_calls = factory.make_calls();
+    let d = dispatcher(factory.into_arc(), MockLedger::new(), MockSessions::new());
+    let task = TaskSpec::new("think").with_sandbox(Sandbox::ReadOnly);
+
+    let outcome = d
+        .dispatch(
+            &task,
+            vec![
+                harness_effort_target("claude-code", "primary", Effort::Max),
+                harness_effort_target("codex-cli", "filtered-fallback", Effort::Max),
+            ],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(make_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(outcome.record.status, RunStatus::Error);
+    assert_eq!(outcome.record.attempts.len(), 1);
 }
 
 #[cfg(target_os = "linux")]

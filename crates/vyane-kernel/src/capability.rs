@@ -163,6 +163,8 @@ pub enum CapabilityRejectionReason {
     WorkdirPinningUnavailable,
     LocalEditingUnavailable,
     IsolationUnavailable,
+    /// The target harness does not map the requested structured effort level.
+    EffortUnsupported,
 }
 
 impl CapabilityRejectionReason {
@@ -176,6 +178,7 @@ impl CapabilityRejectionReason {
             Self::WorkdirPinningUnavailable => "workdir_pinning_unavailable",
             Self::LocalEditingUnavailable => "local_editing_unavailable",
             Self::IsolationUnavailable => "isolation_unavailable",
+            Self::EffortUnsupported => "effort_unsupported",
         }
     }
 }
@@ -273,6 +276,14 @@ impl fmt::Display for CapabilityAdmissionError {
                 return f.write_str("capability admission failed without a rejection reason");
             }
         };
+        if reason == CapabilityRejectionReason::EffortUnsupported {
+            // Effort admission does not depend on the sandbox tier.
+            return write!(
+                f,
+                "execution {} rejected primary target at chain ordinal {}: {}",
+                self.evidence.execution_id, self.evidence.original_chain_ordinal, reason
+            );
+        }
         write!(
             f,
             "execution {} rejected primary target at chain ordinal {} for sandbox {:?}: {}",
@@ -289,6 +300,12 @@ impl std::error::Error for CapabilityAdmissionError {}
 impl CapabilityAdmissionError {
     pub(crate) fn into_vyane_error(self) -> VyaneError {
         VyaneError::with_source(ErrorKind::Unsupported, self.to_string(), self)
+    }
+
+    /// Like [`Self::into_vyane_error`], with a caller-facing message in
+    /// place of the audit summary; the typed evidence stays the source.
+    pub(crate) fn into_vyane_error_with_message(self, message: String) -> VyaneError {
+        VyaneError::with_source(ErrorKind::Unsupported, message, self)
     }
 }
 

@@ -273,6 +273,130 @@ fn dispatch_agy_without_flag_fails_unsupported_and_with_flag_write_fails_capabil
 }
 
 #[test]
+fn profile_effort_outside_the_harness_levels_is_refused_with_an_actionable_message() {
+    let dir = common::private_tempdir();
+    let config = dir.path().join("config.toml");
+    fs::write(
+        &config,
+        r#"
+[providers.example]
+base_url = "https://example.invalid"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "test-model"
+
+[profiles.agy-xhigh]
+provider = "example"
+protocol = "openai_chat"
+harness = "agy"
+model = "test-model"
+
+[profiles.agy-xhigh.params]
+effort = "xhigh"
+"#,
+    )
+    .unwrap();
+    let (bin, marker) = install_agy_marker(dir.path());
+
+    let mut command = vyane(dir.path());
+    prepend_path(&mut command, &bin);
+    let output = command
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "dispatch",
+            "--target",
+            "agy-xhigh",
+            "--allow-explicit-harness",
+            "hello",
+        ])
+        .output()
+        .unwrap();
+    let (stdout, stderr) = output_text(&output);
+    assert!(!output.status.success(), "stdout={stdout} stderr={stderr}");
+    assert!(
+        stderr.contains(
+            "harness `agy` does not support effort `xhigh` (supported levels: low, medium, \
+             high); choose a supported level or remove `effort` from the profile params"
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("sandbox"), "{stderr}");
+    assert!(!marker.exists(), "effort refusal must not spawn");
+}
+
+/// A profile effort on a harness that maps no effort is dropped with a
+/// visible warning instead of failing the run.
+#[test]
+#[cfg(unix)]
+fn profile_effort_on_a_harness_without_effort_is_ignored_with_a_warning() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = common::private_tempdir();
+    let config = dir.path().join("config.toml");
+    fs::write(
+        &config,
+        r#"
+[providers.cursor]
+base_url = ""
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = ""
+
+[profiles.cursor]
+provider = "cursor"
+protocol = "openai_chat"
+harness = "cursor-cli"
+model = ""
+
+[profiles.cursor.params]
+effort = "high"
+"#,
+    )
+    .unwrap();
+    let bin = dir.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let argv_log = dir.path().join("cursor-argv");
+    let program = bin.join("cursor-agent");
+    fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nprintf '%s\\n' '{}'\n",
+            argv_log.display(),
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"6d3e16b9-8745-4b30-8f33-a676c1ae1dde"}"#
+        ),
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&program).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&program, permissions).unwrap();
+
+    let mut command = vyane(dir.path());
+    prepend_path(&mut command, &bin);
+    let output = command
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "dispatch",
+            "--target",
+            "cursor",
+            "--allow-explicit-harness",
+            "hello",
+        ])
+        .output()
+        .unwrap();
+    let (stdout, stderr) = output_text(&output);
+    assert!(output.status.success(), "stdout={stdout} stderr={stderr}");
+    assert!(stdout.contains("ok"), "{stdout}");
+    assert!(
+        stderr.contains("harness `cursor-cli` maps no effort level; ignoring effort `high`"),
+        "{stderr}"
+    );
+    let argv = fs::read_to_string(&argv_log).unwrap();
+    assert!(!argv.contains("effort"), "{argv}");
+}
+
+#[test]
 fn quota_fee_valid_and_window_hours_and_unknown_honesty() {
     let dir = common::private_tempdir();
     let fees = dir.path().join("fees.json");

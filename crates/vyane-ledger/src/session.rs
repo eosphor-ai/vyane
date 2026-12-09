@@ -40,6 +40,7 @@ use vyane_core::securefile::{
     OpenFlags, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, SecureFileError, SecureTarget, fsync_directory,
     make_private, make_private_fd, open_nofollow, private_problem, replace,
 };
+use vyane_core::text;
 use vyane_core::{
     NativeSessionBinding, NativeSessionState, NativeSessionTransition, SessionExecutionLease,
     SessionRecord, SessionRef, SessionSnapshot, SessionStore, SessionUpdate,
@@ -1218,20 +1219,13 @@ fn sha256_hex(domain: &[u8], value: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(domain);
     digest.update(value.as_bytes());
-    digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    text::lower_hex(&digest.finalize())
 }
 
 fn owner_key(owner: &str) -> String {
     // Keep this identical to the event ledger's owner namespace so all
     // owner-scoped stores use one predictable physical convention.
-    Sha256::digest(owner.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    text::sha256_hex(owner.as_bytes())
 }
 
 fn session_key(session_id: &str) -> String {
