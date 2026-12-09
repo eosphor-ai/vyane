@@ -84,7 +84,9 @@ use vyane_protocol::codex_app_server::{
     TurnStatus,
 };
 
-use crate::codex_cli::{endpoint_injections, provider_config_args, sandbox_value};
+use crate::codex_cli::{
+    effort_config_args, endpoint_injections, provider_config_args, sandbox_value,
+};
 use crate::sandbox::SandboxWrapConfig;
 use crate::spawn::{ResidentChild, materialize_env, parent_env_snapshot};
 
@@ -331,12 +333,18 @@ impl CodexAppServerHarness {
         conn.open_thread(job).await
     }
 
+    /// Launch argv for `job`, for crate-level contract tests.
+    #[cfg(test)]
+    pub(crate) fn launch_args_for_tests(&self, job: &HarnessJob) -> Result<Vec<String>> {
+        Ok(self.launch_spec(job)?.args)
+    }
+
     fn launch_spec(&self, job: &HarnessJob) -> Result<LaunchSpec> {
         let mut args = provider_config_args(job.endpoint.as_ref(), job.protocol)?;
-        if let Some(effort) = job.params.effort {
-            args.push("-c".into());
-            args.push(format!("model_reasoning_effort=\"{}\"", effort.as_str()));
-        }
+        args.extend(effort_config_args(
+            &HarnessKind::Other(KIND.to_string()),
+            job.params.effort,
+        )?);
         args.extend(self.args.iter().cloned());
         let mut policy = job.env.clone();
         for (key, value) in endpoint_injections(job.endpoint.as_ref()) {

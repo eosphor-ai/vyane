@@ -32,8 +32,8 @@
       "rust_test": "crates/vyane-cli/tests/parity_c0.rs::c0_corpus_replays_offline"
     },
     {
-      "blocker": "PENDING max is outside the closed effort set",
-      "disposition": "pending",
+      "blocker": null,
+      "disposition": "aligned",
       "id": "effort.serde-max",
       "input": {
         "op": "serde_open",
@@ -52,7 +52,8 @@
         "effort": "max"
       },
       "rust_output": {
-        "accepted": false
+        "accepted": true,
+        "effort": "max"
       },
       "rust_test": "crates/vyane-cli/tests/parity_c0.rs::c0_corpus_replays_offline"
     },
@@ -82,8 +83,8 @@
       "rust_test": "crates/vyane-cli/tests/parity_c0.rs::c0_corpus_replays_offline"
     },
     {
-      "blocker": "PENDING route_task collapses max to medium",
-      "disposition": "pending",
+      "blocker": null,
+      "disposition": "aligned",
       "id": "effort.route-max",
       "input": {
         "explicit_tier": "economy",
@@ -103,7 +104,7 @@
         "tier": "economy"
       },
       "rust_output": {
-        "effort": "medium",
+        "effort": "max",
         "tier": "economy"
       },
       "rust_test": "crates/vyane-cli/tests/parity_c0.rs::c0_corpus_replays_offline"
@@ -218,8 +219,8 @@
       "rust_test": "crates/vyane-cli/tests/parity_c0.rs::c0_corpus_replays_offline"
     },
     {
-      "blocker": "PENDING a profile effort of max fails closed-set config load",
-      "disposition": "pending",
+      "blocker": null,
+      "disposition": "aligned",
       "id": "effort.toml-max",
       "input": {
         "op": "toml_max"
@@ -239,14 +240,15 @@
         "loaded": true
       },
       "rust_output": {
-        "class": "config",
-        "loaded": false
+        "class": "ok",
+        "effort": "max",
+        "loaded": true
       },
       "rust_test": "crates/vyane-cli/tests/parity_c0.rs::c0_corpus_replays_offline"
     }
   ],
   "normalization": {
-    "closed_set": "low_medium_high_xhigh",
+    "closed_set": "low_medium_high_xhigh_max",
     "inherit": "effort_for_tier",
     "open_tokens": "rejected"
   },

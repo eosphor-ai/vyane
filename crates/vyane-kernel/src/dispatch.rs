@@ -18,10 +18,11 @@ use chrono::Utc;
 use serde::Serialize;
 use vyane_core::{
     AdapterTransport, Attempt, AttemptOutcome, BoundTarget, CancellationToken, ChatClient,
-    ChatMessage, ChatRequest, EnvPolicy, ErrorKind, Harness, HarnessExecutionContext, HarnessJob,
-    HarnessLifecycleReporter, HarnessSpawnAuthority, Ledger, ModelId, ModelTokenRate,
-    NativeSessionState, PinnedWorkdir, Result, RunRecord, RunStatus, SessionExecutionLease,
-    SessionStore, SessionUpdate, Target, TaskSpec, Usage, VyaneError, estimate_configured_cost,
+    ChatMessage, ChatRequest, Effort, EffortSupport, EnvPolicy, ErrorKind, Harness,
+    HarnessExecutionContext, HarnessJob, HarnessKind, HarnessLifecycleReporter,
+    HarnessSpawnAuthority, Ledger, ModelId, ModelTokenRate, NativeSessionState, PinnedWorkdir,
+    Result, RunRecord, RunStatus, SessionExecutionLease, SessionStore, SessionUpdate, Target,
+    TaskSpec, Usage, VyaneError, estimate_configured_cost,
 };
 
 use crate::digest::task_digest;
@@ -419,7 +420,7 @@ fn prepare_dispatch_inner(
     factory: &dyn ExecutorFactory,
     owner: &str,
     task: &TaskSpec,
-    chain: Vec<BoundTarget>,
+    mut chain: Vec<BoundTarget>,
     supplied_pinned_workdir: Option<PinnedWorkdir>,
     dispatcher_identity: Arc<DispatcherIdentity>,
 ) -> Result<PreparedDispatch> {
@@ -430,6 +431,9 @@ fn prepare_dispatch_inner(
         ));
     }
     validate_explicit_native_resume(task, &chain)?;
+    for bound in &mut chain {
+        drop_unmapped_effort(bound);
+    }
 
     // Inspect every manifest up front. A factory implementation must keep
     // this method side-effect-free; actual construction belongs to
@@ -466,7 +470,10 @@ fn prepare_dispatch_inner(
         .zip(manifests)
         .enumerate()
         .map(|(ordinal, (bound, manifest))| {
-            let decision = admission_decision(task.sandbox, &manifest, workdir_rejection);
+            let decision = match effort_rejection(bound) {
+                Some(reason) => CapabilityAdmissionDecision::Rejected(reason),
+                None => admission_decision(task.sandbox, &manifest, workdir_rejection),
+            };
             CapabilityAdmissionEvidence {
                 execution_id: execution_scope.execution_id.clone(),
                 original_chain_ordinal: ordinal,
@@ -484,11 +491,14 @@ fn prepare_dispatch_inner(
         evidences.first().map(|e| &e.decision),
         Some(CapabilityAdmissionDecision::Rejected(_))
     ) {
-        return Err(CapabilityAdmissionError {
+        let error = CapabilityAdmissionError {
             // The caller rejects an empty chain before admission.
             evidence: evidences[0].clone(),
-        }
-        .into_vyane_error());
+        };
+        return Err(match unsupported_effort_message(&chain[0]) {
+            Some(message) => error.into_vyane_error_with_message(message),
+            None => error.into_vyane_error(),
+        });
     }
 
     let snapshot = CapabilityPlanSnapshot {
@@ -519,13 +529,26 @@ fn prepare_dispatch_inner(
                 },
             }),
             CapabilityAdmissionDecision::Rejected(reason) => {
-                tracing::debug!(
-                    execution_id = %execution_scope.execution_id,
-                    original_chain_ordinal = admission.original_chain_ordinal,
-                    target = %admission.target,
-                    reason = %reason,
-                    "filtered capability-ineligible fallback before execution"
-                );
+                // An effort refusal comes from the caller's own profile
+                // params, so the lost failover leg is surfaced at warn level;
+                // sandbox/workdir filtering keeps its existing debug level.
+                if let Some(message) = unsupported_effort_message(&bound) {
+                    tracing::warn!(
+                        execution_id = %execution_scope.execution_id,
+                        original_chain_ordinal = admission.original_chain_ordinal,
+                        target = %admission.target,
+                        reason = %reason,
+                        "skipping fallback target before execution: {message}"
+                    );
+                } else {
+                    tracing::debug!(
+                        execution_id = %execution_scope.execution_id,
+                        original_chain_ordinal = admission.original_chain_ordinal,
+                        target = %admission.target,
+                        reason = %reason,
+                        "filtered capability-ineligible fallback before execution"
+                    );
+                }
                 None
             }
         })
@@ -564,6 +587,46 @@ fn canonical_mutating_workdir(
             Some(CapabilityRejectionReason::WorkdirPinningUnavailable),
         ),
     }
+}
+
+/// The named CLI harness and structured effort of `bound`, if both are set.
+///
+/// Direct HTTP targets (no harness) and harnesses outside the named adapter
+/// matrix carry no effort declaration here and are left to their executor.
+fn named_harness_effort(bound: &BoundTarget) -> Option<(&HarnessKind, Effort)> {
+    let effort = bound.params.effort?;
+    let harness = bound.target.harness.as_ref()?;
+    harness.is_known_cli().then_some((harness, effort))
+}
+
+/// Drop a structured effort that the target's named harness cannot map at
+/// all, with a warning, so a profile-default effort keeps such a target
+/// usable. A harness that maps some levels keeps the level for admission.
+fn drop_unmapped_effort(bound: &mut BoundTarget) {
+    let Some((harness, effort)) = named_harness_effort(bound) else {
+        return;
+    };
+    if harness.effort_support(effort) == EffortSupport::NotMapped {
+        tracing::warn!(
+            target = %bound.target,
+            "{}",
+            harness.ignored_effort_message(effort)
+        );
+        bound.params.effort = None;
+    }
+}
+
+/// Refusal text when `bound`'s named harness maps effort but not its level.
+fn unsupported_effort_message(bound: &BoundTarget) -> Option<String> {
+    let (harness, effort) = named_harness_effort(bound)?;
+    (harness.effort_support(effort) == EffortSupport::UnsupportedLevel)
+        .then(|| harness.unsupported_effort_message(effort))
+}
+
+/// Reject a named CLI harness target whose structured effort level is outside
+/// the adapter's non-empty declared effort set, before anything is spawned.
+fn effort_rejection(bound: &BoundTarget) -> Option<CapabilityRejectionReason> {
+    unsupported_effort_message(bound).map(|_| CapabilityRejectionReason::EffortUnsupported)
 }
 
 fn admission_decision(

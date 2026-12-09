@@ -97,6 +97,74 @@ fn client_options(max_attempts: u32) -> ClientOptions {
     }
 }
 
+fn max_effort_request(max_output_tokens: u32) -> ChatRequest {
+    let mut request = request();
+    request.params.effort = Some(Effort::Max);
+    request.params.temperature = None;
+    request.params.max_output_tokens = Some(max_output_tokens);
+    request
+}
+
+/// OpenAI-style endpoints document no `max` level: the wire sends `xhigh`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::unwrap_used)]
+async fn openai_wire_clamps_max_effort_to_xhigh() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{ "message": { "role": "assistant", "content": "a" } }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "output_text": "a" })))
+        .mount(&server)
+        .await;
+
+    let chat =
+        OpenAiChatClient::with_options(bearer_endpoint(server.uri()), client_options(1)).unwrap();
+    chat.complete(max_effort_request(64)).await.unwrap();
+    let responses =
+        OpenAiResponsesClient::with_options(bearer_endpoint(server.uri()), client_options(1))
+            .unwrap();
+    responses.complete(max_effort_request(64)).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let chat_body: Value = requests[0].body_json().unwrap();
+    assert_eq!(chat_body["reasoning_effort"], "xhigh");
+    let responses_body: Value = requests[1].body_json().unwrap();
+    assert_eq!(responses_body["reasoning"]["effort"], "xhigh");
+}
+
+/// Anthropic requires `budget_tokens < max_tokens`; `max` takes the largest
+/// budget that fits instead of a fixed value that may not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::unwrap_used)]
+async fn anthropic_max_effort_budget_fits_below_max_tokens() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "content": [{ "type": "text", "text": "a" }],
+            "stop_reason": "end_turn"
+        })))
+        .mount(&server)
+        .await;
+
+    let client = anthropic_client(&server);
+    client.complete(max_effort_request(12_000)).await.unwrap();
+    client.complete(max_effort_request(64_000)).await.unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let fitted: Value = requests[0].body_json().unwrap();
+    assert_eq!(fitted["max_tokens"], 12_000);
+    assert_eq!(fitted["thinking"]["budget_tokens"], 11_999);
+    let capped: Value = requests[1].body_json().unwrap();
+    assert_eq!(capped["thinking"]["budget_tokens"], 32_768);
+}
+
 // MockServer-backed protocol client fixtures use two workers so delayed
 // or concurrent wire paths stay schedulable under suite load.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
