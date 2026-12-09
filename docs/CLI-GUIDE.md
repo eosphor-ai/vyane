@@ -590,11 +590,18 @@ vyane presence checkout --session s1
 
 `--activity ""` keeps the stored activity. An activity whose `--activity-ts`
 is older than the stored one is ignored, so hooks that finish out of order do
-not rewind it. `list --json` reports `activity`, `activity_ts`, and `pid`.
-Only `--session-start` opens a new session generation. After a checkout, the
-session id stays blocked for the online window: heartbeats and plain check-ins
-are ignored even when they arrive late, and only a `--session-start` check-in
-later than the checkout brings the session back.
+not rewind it; a stamp later than the check-in clock is clamped to it.
+`list --json` reports `activity`, `activity_ts`, and `pid`. A check-in or
+heartbeat whose clock is older than the stored `last_checkin` does not
+overwrite the row's metadata or move `last_checkin` backwards.
+
+Only `--session-start` opens a new session generation; it clears the previous
+pid and activity unless new ones are given. After a checkout, the session id
+stays blocked for the online window: heartbeats and plain check-ins are
+ignored even when they arrive late, and only a `--session-start` check-in
+later than the checkout brings the session back. A session-start hook that
+runs late can therefore still revive an ended session; hooks that capture the
+event time can pass it with `--now` to avoid that.
 
 Locking between Vyane and any other program that writes the same file has not
 been verified. Do not point two different presence implementations at one

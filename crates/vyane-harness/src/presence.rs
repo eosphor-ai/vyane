@@ -181,12 +181,13 @@ pub struct CheckInOptions {
     /// value, except that a session start without a pid clears it because the
     /// previous generation's process does not describe the new one.
     pub pid: Option<u32>,
-    /// New activity. `None` keeps the stored value.
+    /// New activity. `None` keeps the stored value; a session start without
+    /// an activity clears it.
     pub activity: Option<Activity>,
     /// When the activity event happened, in Unix seconds. Defaults to the
-    /// check-in clock. An activity older than the stored `activity_ts` is
-    /// ignored so hooks that finish out of order cannot rewind it. Ignored
-    /// when `activity` is `None`.
+    /// check-in clock, and a later value is clamped to it. An activity older
+    /// than the stored `activity_ts` is ignored so hooks that finish out of
+    /// order cannot rewind it. Ignored when `activity` is `None`.
     pub activity_ts: Option<f64>,
     /// This check-in starts (or restarts) the session. Only a session start
     /// opens a new generation, and only a session start later than a leave
@@ -343,8 +344,11 @@ impl PresenceStore {
     /// Register or refresh a session with hook options.
     ///
     /// A plain check-in refreshes the current generation and never revives a
-    /// session inside its leave window. A session-start check-in opens a new
-    /// generation and revives a left session when it is later than the leave.
+    /// session inside its leave window. When its clock is older than the
+    /// stored `last_checkin`, it does not overwrite label, repo, card, status,
+    /// harness, or pid, and `last_checkin` never moves backwards. A
+    /// session-start check-in opens a new generation and revives a left
+    /// session when it is later than the leave.
     pub fn check_in_with(
         &self,
         update: &CheckIn,
@@ -372,34 +376,45 @@ impl PresenceStore {
                 .entry(session_id.clone())
                 .or_insert_with(|| Value::Object(Map::new()));
             let map = object_mut(record)?;
+            let prior_last = finite_of(map.get("last_checkin"));
+            // A plain check-in whose clock is older than the stored one lost a
+            // race with a newer writer: it must not rewind the row. Activity
+            // is still ordered separately by its own event time below.
+            let current = options.session_start || prior_last.is_none_or(|prior| now >= prior);
             map.insert("session_id".to_owned(), Value::String(session_id.clone()));
-            set_if_some(map, "label", label.clone());
-            set_if_some(map, "repo", repo.clone());
-            set_if_some(map, "card", card.clone());
-            set_if_some(map, "status", status.clone());
-            set_if_some(map, "harness", harness.clone());
+            for (key, value) in [
+                ("label", &label),
+                ("repo", &repo),
+                ("card", &card),
+                ("status", &status),
+                ("harness", &harness),
+            ] {
+                set_if_some(map, key, value.clone().filter(|_| current));
+            }
             if creating || !finite_of(map.get("first_seen")).is_some() {
                 insert_f64(map, "first_seen", now)?;
             }
             if creating || options.session_start || !finite_of(map.get("start_ts")).is_some() {
                 insert_f64(map, "start_ts", now)?;
             }
-            let last = match finite_of(map.get("last_checkin")) {
-                Some(prior) if !options.session_start => prior.max(now),
-                _ => now,
-            };
-            insert_f64(map, "last_checkin", last)?;
-            match options.pid {
-                Some(pid) => {
-                    map.insert("pid".to_owned(), Value::Number(Number::from(pid)));
+            insert_f64(
+                map,
+                "last_checkin",
+                prior_last.map_or(now, |prior| prior.max(now)),
+            )?;
+            if options.session_start {
+                // A new generation does not inherit the previous process or activity.
+                for key in ["pid", "activity", "activity_ts"] {
+                    map.remove(key);
                 }
-                None if options.session_start => {
-                    map.remove("pid");
-                }
-                None => {}
+            }
+            if let Some(pid) = options.pid.filter(|_| current) {
+                map.insert("pid".to_owned(), Value::Number(Number::from(pid)));
             }
             if let Some(activity) = options.activity {
-                let stamp = activity_ts.unwrap_or(now);
+                // An event cannot happen after the write that reports it; a
+                // future stamp would otherwise freeze the activity.
+                let stamp = activity_ts.map_or(now, |stamp| stamp.min(now));
                 let stale = finite_of(map.get("activity_ts")).is_some_and(|prior| stamp < prior);
                 if !stale {
                     map.insert(
@@ -466,10 +481,12 @@ impl PresenceStore {
                 .entry(session_id.clone())
                 .or_insert_with(|| Value::Object(Map::new()));
             let map = object_mut(record)?;
+            let prior_last = finite_of(map.get("last_checkin"));
+            let current = prior_last.is_none_or(|prior| now >= prior);
             map.insert("session_id".to_owned(), Value::String(session_id.clone()));
-            set_if_some(map, "label", label.clone());
-            set_if_some(map, "repo", repo.clone());
-            set_if_some(map, "harness", harness.clone());
+            for (key, value) in [("label", &label), ("repo", &repo), ("harness", &harness)] {
+                set_if_some(map, key, value.clone().filter(|_| current));
+            }
             if creating {
                 setdefault_empty(map, "card");
                 setdefault_empty(map, "status");
@@ -477,7 +494,11 @@ impl PresenceStore {
             if creating || !finite_of(map.get("first_seen")).is_some() {
                 insert_f64(map, "first_seen", now)?;
             }
-            insert_f64(map, "last_checkin", now)?;
+            insert_f64(
+                map,
+                "last_checkin",
+                prior_last.map_or(now, |prior| prior.max(now)),
+            )?;
             gc_agents(table, now);
             Ok(HeartbeatOutcome {
                 written: true,
@@ -1303,6 +1324,102 @@ mod tests {
             .check_in_with(&bare("alpha"), &session_start(), 200.0)
             .unwrap();
         assert_eq!(all(&store, 201.0)[0].pid, None);
+    }
+
+    #[test]
+    fn late_plain_check_in_does_not_rewind_card_or_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        store
+            .check_in_with(&check("alpha", "c1", "first"), &session_start(), 100.0)
+            .unwrap();
+        store
+            .check_in(&check("alpha", "c2", "newer"), 300.0)
+            .unwrap();
+        // A writer that read its clock earlier takes the lock last.
+        let mut older = check("alpha", "c1", "older");
+        older.label = "older-label".to_owned();
+        let late = CheckInOptions {
+            pid: Some(9),
+            ..CheckInOptions::default()
+        };
+        store.check_in_with(&older, &late, 250.0).unwrap();
+        let row = &all(&store, 301.0)[0];
+        assert_eq!(row.card, "c2");
+        assert_eq!(row.status, "newer");
+        assert_eq!(row.label, "alpha");
+        assert_eq!(row.pid, None);
+        assert_eq!(row.last_checkin, Some(300.0));
+    }
+
+    #[test]
+    fn late_heartbeat_does_not_rewind_last_checkin() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        store
+            .check_in_with(&check("alpha", "c1", "first"), &session_start(), 100.0)
+            .unwrap();
+        store
+            .check_in(&check("alpha", "c2", "newer"), 300.0)
+            .unwrap();
+        let mut late = beat("alpha");
+        late.label = "older-label".to_owned();
+        store.heartbeat(&late, 200.0).unwrap();
+        let row = &all(&store, 301.0)[0];
+        assert_eq!(row.last_checkin, Some(300.0));
+        assert_eq!(row.label, "alpha");
+        assert_eq!(row.card, "c2");
+    }
+
+    #[test]
+    fn session_start_resets_activity_and_keeps_last_checkin_monotonic() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        let start = CheckInOptions {
+            pid: Some(31),
+            activity: Some(Activity::Busy),
+            activity_ts: Some(100.0),
+            session_start: true,
+        };
+        store
+            .check_in_with(&check("alpha", "c1", "first"), &start, 100.0)
+            .unwrap();
+        store.check_in(&bare("alpha"), 300.0).unwrap();
+        // A restart whose clock reads before the last plain check-in.
+        let restarted = store
+            .check_in_with(&check("alpha", "c3", "restarted"), &session_start(), 250.0)
+            .unwrap();
+        assert!(restarted.written);
+        let row = &all(&store, 301.0)[0];
+        assert_eq!(row.activity, "");
+        assert_eq!(row.activity_ts, None);
+        assert_eq!(row.pid, None);
+        assert_eq!(row.card, "c3");
+        assert_eq!(row.last_checkin, Some(300.0));
+    }
+
+    #[test]
+    fn future_activity_ts_is_clamped_to_the_check_in_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir);
+        store
+            .check_in_with(
+                &bare("alpha"),
+                &activity(Activity::Busy, Some(1.0e12)),
+                100.0,
+            )
+            .unwrap();
+        assert_eq!(all(&store, 101.0)[0].activity_ts, Some(100.0));
+        store
+            .check_in_with(
+                &bare("alpha"),
+                &activity(Activity::Idle, Some(110.0)),
+                110.0,
+            )
+            .unwrap();
+        let row = &all(&store, 111.0)[0];
+        assert_eq!(row.activity, "idle");
+        assert_eq!(row.activity_ts, Some(110.0));
     }
 
     #[test]
