@@ -24,6 +24,8 @@ mod engine;
 mod error;
 pub mod path;
 pub mod pragma;
+#[cfg(test)]
+mod test_support;
 mod writer;
 
 pub use engine::{ExclusiveConnectionGuard, SchemaSpec, SqliteEngine, process_lifecycle_lock};

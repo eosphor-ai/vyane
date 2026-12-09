@@ -1688,14 +1688,39 @@ pub struct DaemonStatusArgs {
 
 #[derive(Debug, Args)]
 pub struct DispatchArgs {
-    /// Task text to submit.
-    pub task: String,
+    /// Task text to submit. Omit it or pass `-` to read the task from standard
+    /// input (UTF-8, at most 4 MiB); exits 2 when standard input is a terminal
+    /// or the task read from it is empty.
+    #[arg(value_name = "TASK")]
+    pub task: Option<String>,
     /// Target profile, provider/model pair, or `auto`. Use `profile:auto` to
-    /// select a profile literally named `auto`.
-    #[arg(long, value_name = "TARGET")]
-    pub target: String,
+    /// select a profile literally named `auto`. Required unless `--provider`
+    /// or `--profile` is given.
+    #[arg(
+        long,
+        value_name = "TARGET",
+        required_unless_present_any = ["provider", "profile"],
+        conflicts_with_all = ["provider", "model", "profile"]
+    )]
+    pub target: Option<String>,
+    /// Provider id: with `--model`, the same as `--target PROVIDER/MODEL`;
+    /// alone, the provider's `default_model`. `-p auto` is `--target auto`.
+    #[arg(short = 'p', long, value_name = "PROVIDER", conflicts_with = "profile")]
+    pub provider: Option<String>,
+    /// Model for `--provider`.
+    #[arg(
+        short = 'm',
+        long,
+        value_name = "MODEL",
+        requires = "provider",
+        conflicts_with = "profile"
+    )]
+    pub model: Option<String>,
+    /// Profile name; the same as `--target profile:NAME`.
+    #[arg(long, value_name = "NAME")]
+    pub profile: Option<String>,
     /// Working directory for harness runs.
-    #[arg(long, value_name = "PATH")]
+    #[arg(short = 'w', long, value_name = "PATH")]
     pub workdir: Option<PathBuf>,
     /// Workspace permission level for harness runs.
     #[arg(long, value_enum, default_value_t = SandboxArg::ReadOnly)]
@@ -1719,7 +1744,7 @@ pub struct DispatchArgs {
     #[arg(long, value_name = "TARGET")]
     pub rules_target: Option<String>,
     /// Attempt timeout in seconds; absent means no timeout.
-    #[arg(long, value_name = "SECS")]
+    #[arg(short = 't', long, value_name = "SECS")]
     pub timeout: Option<u64>,
     /// Label to store on the run record; repeatable as key=value. Router output
     /// fields such as routing.provider and routing.effort are reserved.
@@ -1778,13 +1803,16 @@ pub enum EventsFormat {
 
 #[derive(Debug, Args)]
 pub struct BroadcastArgs {
-    /// Task text to submit to each target.
-    pub task: String,
+    /// Task text to submit to each target. Omit it or pass `-` to read the
+    /// task from standard input (UTF-8, at most 4 MiB); exits 2 when standard
+    /// input is a terminal or the task read from it is empty.
+    #[arg(value_name = "TASK")]
+    pub task: Option<String>,
     /// Comma-separated target list; each target is a profile or provider/model.
     #[arg(long, value_name = "a,b,c")]
     pub targets: String,
     /// Working directory for harness runs.
-    #[arg(long, value_name = "PATH")]
+    #[arg(short = 'w', long, value_name = "PATH")]
     pub workdir: Option<PathBuf>,
     /// Workspace permission level for harness runs.
     #[arg(long, value_enum, default_value_t = SandboxArg::ReadOnly)]
@@ -1799,7 +1827,7 @@ pub struct BroadcastArgs {
     #[arg(long, value_name = "TARGET")]
     pub rules_target: Option<String>,
     /// Attempt timeout in seconds; absent means no timeout.
-    #[arg(long, value_name = "SECS")]
+    #[arg(short = 't', long, value_name = "SECS")]
     pub timeout: Option<u64>,
     /// Label to store on each run record; repeatable as key=value.
     #[arg(long, value_name = "k=v")]

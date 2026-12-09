@@ -536,9 +536,7 @@ mod tests {
         );
     }
 
-    fn digest(byte: char) -> String {
-        std::iter::repeat_n(byte, 64).collect()
-    }
+    use crate::test_support::digest;
 
     #[derive(Debug)]
     struct FixedClock(DateTime<Utc>);

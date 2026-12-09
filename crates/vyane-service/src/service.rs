@@ -1814,21 +1814,28 @@ fn enforce_pre_dispatch_policy(
     policy: &vyane_config::Policy,
     audit_path: Option<&Path>,
 ) -> Result<()> {
-    let (recent_hour_calls, recent_day_calls) = if let Some(path) = audit_path {
-        let now = Utc::now();
-        let recent_hour_calls = if policy.max_calls_per_hour > 0 {
-            vyane_ledger::audit::count_recent(path, now, 1.0, Some(owner)) as u64
-        } else {
-            0
-        };
-        let recent_day_calls = if policy.max_calls_per_day > 0 {
-            vyane_ledger::audit::count_recent(path, now, 24.0, Some(owner)) as u64
-        } else {
-            0
-        };
-        (recent_hour_calls, recent_day_calls)
-    } else {
-        (0, 0)
+    let (recent_hour_calls, recent_day_calls) = match audit_path {
+        Some(path) if policy.max_calls_per_hour > 0 || policy.max_calls_per_day > 0 => {
+            // One read of the audit file answers both windows.
+            let counts = vyane_ledger::audit::count_recent_windows(
+                path,
+                Utc::now(),
+                &[1.0, 24.0],
+                Some(owner),
+            );
+            let hour = if policy.max_calls_per_hour > 0 {
+                counts[0] as u64
+            } else {
+                0
+            };
+            let day = if policy.max_calls_per_day > 0 {
+                counts[1] as u64
+            } else {
+                0
+            };
+            (hour, day)
+        }
+        _ => (0, 0),
     };
     let timeout_secs = task.timeout.map(|duration| duration.as_secs()).unwrap_or(0);
     for bound in chain {

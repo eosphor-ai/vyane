@@ -15,7 +15,7 @@ vyane dispatch "summarize README.md" --target builder --events ndjson
 {"schema":"vyane-dispatch-events.v1","type":"tool_use","name":"Read","summary":"{\"file_path\":\"README.md\"}"}
 {"schema":"vyane-dispatch-events.v1","type":"text_delta","text":"done"}
 {"schema":"vyane-dispatch-events.v1","type":"usage","input_tokens":1,"output_tokens":2}
-{"schema":"vyane-dispatch-events.v1","type":"result","run_id":"0195...","status":"success","target":{...},"output":"done","usage":{...},"attempts":1,"duration_ms":812,"persistence":{"ledger":{"state":"saved"},"session":{"state":"not_requested"}}}
+{"schema":"vyane-dispatch-events.v1","type":"result","run_id":"0195...","status":"success","provider":"native","model":"test-model","target":{...},"output":"done","usage":{...},"attempts":1,"duration_ms":812,"persistence":{"ledger":{"state":"saved"},"session":{"state":"not_requested"}}}
 ```
 
 `--events` cannot be combined with `--json` or `--detach`. It does not need
@@ -91,6 +91,8 @@ reported `reasoning_tokens` and `cached_input_tokens`.
 | --- | --- |
 | `run_id` | run id |
 | `status` | run status, one of `success`, `error`, `timeout`, `cancelled` |
+| `provider` | `target.provider`, copied to the top level |
+| `model` | `target.model`, copied to the top level |
 | `target` | the target that produced the final outcome (the last attempt) |
 | `output` | final answer text; present only on success |
 | `usage` | the same totals as the `usage` event, when reported |
@@ -101,6 +103,11 @@ reported `reasoning_tokens` and `cached_input_tokens`.
 | `persistence` | whether the ledger and session writes landed, as in `--json` output |
 | `native_session_id` | the harness's own session id, when it reported one; pass it to `--resume` to continue |
 
+`provider` and `model` let a reader that only looks at the last line get the
+final target without descending into `target`. After failover they name the
+target that produced the outcome, which can differ from the one in `start`.
+Neither field carries a path or any task text.
+
 The process exits 0 on success, 1 when the run failed, and 3 when the run
 finished but a ledger or session write failed (see `persistence`).
 
@@ -109,6 +116,7 @@ finished but a ledger or session write failed (see `persistence`).
 | field | meaning |
 | --- | --- |
 | `message` | what went wrong |
+| `error` | the same text as `message`, always a string, under the field name a failed `result` uses |
 | `exit_code` | the process exit status that follows: `2` for invalid input or configuration, `1` for other failures |
 
 Argument errors found by the command-line parser itself (for example

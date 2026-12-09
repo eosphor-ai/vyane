@@ -55,20 +55,58 @@ pub(crate) struct HttpClient {
     status_formatter: Option<StatusFormatter>,
 }
 
+/// Runtimes whose connection pool is kept. A pool's connections are driven by
+/// tasks on the runtime that opened them, so pools are never shared across
+/// runtimes; the oldest entry is dropped when a process creates more.
+const MAX_POOLED_RUNTIMES: usize = 8;
+
+fn build_reqwest_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        // One explicit loop below owns every retry and, for guarded
+        // requests, every authority check. Reqwest defaults to following
+        // redirects and retrying protocol NACKs internally; either would
+        // turn one authorized `send` into multiple physical requests.
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(|e| VyaneError::with_source(ErrorKind::Config, "failed to build HTTP client", e))
+}
+
+/// The reqwest client every [`HttpClient`] on the current tokio runtime uses.
+///
+/// Every protocol client is built with the same fixed reqwest configuration
+/// and adds endpoint, credentials and timeouts per request, so one client
+/// (one connection pool) per runtime is equivalent to one per protocol
+/// client. Sharing it lets consecutive dispatches in a long-lived process
+/// reuse keep-alive connections instead of paying a new TCP and TLS handshake
+/// and rebuilding the TLS root store each time. Outside a runtime a private
+/// client is built, as before.
+fn shared_reqwest_client() -> Result<reqwest::Client> {
+    use std::sync::{Mutex, OnceLock};
+    static POOLS: OnceLock<Mutex<Vec<(tokio::runtime::Id, reqwest::Client)>>> = OnceLock::new();
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return build_reqwest_client();
+    };
+    let id = runtime.id();
+    let pools = POOLS.get_or_init(|| Mutex::new(Vec::new()));
+    let mut pools = pools
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, client)) = pools.iter().find(|(owner, _)| *owner == id) {
+        return Ok(client.clone());
+    }
+    let client = build_reqwest_client()?;
+    if pools.len() >= MAX_POOLED_RUNTIMES {
+        pools.remove(0);
+    }
+    pools.push((id, client.clone()));
+    Ok(client)
+}
+
 impl HttpClient {
     pub(crate) fn new(endpoint: Endpoint, options: ClientOptions) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            // One explicit loop below owns every retry and, for guarded
-            // requests, every authority check. Reqwest defaults to following
-            // redirects and retrying protocol NACKs internally; either would
-            // turn one authorized `send` into multiple physical requests.
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .build()
-            .map_err(|e| {
-                VyaneError::with_source(ErrorKind::Config, "failed to build HTTP client", e)
-            })?;
+        let client = shared_reqwest_client()?;
 
         Ok(Self {
             endpoint,
@@ -715,6 +753,70 @@ mod tests {
             url.as_str(),
             "https://example.test/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
         );
+    }
+
+    /// Regression bound for the shared pool: two protocol clients built on
+    /// one runtime send consecutive requests over one keep-alive connection.
+    #[tokio::test]
+    async fn clients_on_one_runtime_reuse_one_keep_alive_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("keep-alive fixture");
+        let address = listener.local_addr().expect("keep-alive fixture");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buffer = vec![0_u8; 4096];
+                    let mut pending = Vec::new();
+                    loop {
+                        let Ok(read) = socket.read(&mut buffer).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        pending.extend_from_slice(&buffer[..read]);
+                        while let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                            pending.drain(..end + 4);
+                            let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                            if socket.write_all(reply).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let endpoint = Endpoint {
+            base_url: format!("http://{address}/v1"),
+            auth: None,
+        };
+        for _ in 0..3 {
+            let client = HttpClient::new(endpoint.clone(), ClientOptions::default())
+                .expect("keep-alive fixture");
+            let url = client
+                .url_with_query("ping", &[])
+                .expect("keep-alive fixture");
+            let response = client
+                .client
+                .get(url)
+                .send()
+                .await
+                .expect("keep-alive fixture");
+            assert_eq!(response.text().await.expect("keep-alive fixture"), "ok");
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        server.abort();
     }
 
     #[test]

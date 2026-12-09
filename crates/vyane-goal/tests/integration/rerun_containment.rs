@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -49,7 +49,7 @@ fn helper_command(workdir: &Path, mode: &str) -> (String, Vec<String>) {
     let argv = vec![
         current_exe_token(),
         "--exact".into(),
-        "rerun_helper".into(),
+        "rerun_containment::rerun_helper".into(),
         "--ignored".into(),
         "--nocapture".into(),
     ];

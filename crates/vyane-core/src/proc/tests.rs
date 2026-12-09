@@ -583,63 +583,21 @@ fn ctrl_break_is_not_sent_to_an_uncontained_group() {
 #[test]
 fn contained_tree_can_be_killed() {
     let dir = tempfile::tempdir().unwrap();
-    let script = write_file(
-        dir.path(),
-        "tree.ps1",
-        "$ErrorActionPreference = 'Stop'\n\
-         $pidfile = $args[0]\n\
-         $ping = Join-Path $env:SystemRoot 'System32\\ping.exe'\n\
-         $psi = New-Object System.Diagnostics.ProcessStartInfo\n\
-         $psi.FileName = $ping\n\
-         $psi.Arguments = '-n 30 127.0.0.1'\n\
-         $psi.UseShellExecute = $false\n\
-         $psi.CreateNoWindow = $true\n\
-         $child = [System.Diagnostics.Process]::Start($psi)\n\
-         $tmp = \"$pidfile.tmp\"\n\
-         Set-Content -LiteralPath $tmp -Value $child.Id -NoNewline\n\
-         Move-Item -LiteralPath $tmp -Destination $pidfile -Force\n\
-         $child.WaitForExit()\n",
-    );
-    let pidfile = dir.path().join("grandchild");
-    let mut child = Reap::contained(
-        "powershell",
-        &[
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            script.to_str().unwrap(),
-            pidfile.to_str().unwrap(),
-        ],
-        dir.path(),
-    )
-    .unwrap();
+    let mut child = spawn_tree_helper(dir.path(), "wait");
+    let grandchild = wait_for_grandchild(dir.path());
     assert!(
-        wait_until(Duration::from_secs(20), || {
-            process_job(&child)
-                .and_then(|job| job.active_processes().ok())
-                .unwrap_or(0)
-                >= 2
-                && std::fs::read_to_string(&pidfile)
-                    .ok()
-                    .and_then(|text| text.trim().parse::<u32>().ok())
-                    .is_some()
-        }),
-        "contained tree did not report two live processes"
+        process_job(&child).unwrap().active_processes().unwrap() >= 2,
+        "the helper published its grandchild pid before the job held both processes"
     );
-    let grandchild: u32 = std::fs::read_to_string(&pidfile)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
     signal_process_tree(&mut child, SIGKILL).unwrap();
     let status = child.wait().unwrap();
     assert_eq!(exit_bits(status), Some(137));
+    // TerminateJobObject ends the job's processes asynchronously, like
+    // killpg(SIGKILL); the leader being reaped does not mean the grandchild
+    // has finished exiting yet.
     assert!(
-        probe_pid(i64::from(grandchild))
-            .unwrap_err()
-            .is_process_lookup()
+        wait_until(Duration::from_secs(5), || !grandchild.alive()),
+        "killing the tree left the grandchild running"
     );
 }
 
@@ -647,60 +605,117 @@ fn contained_tree_can_be_killed() {
 #[test]
 fn closing_the_job_kills_a_grandchild_after_the_leader_exits() {
     let dir = tempfile::tempdir().unwrap();
-    let script = write_file(
-        dir.path(),
-        "orphan.ps1",
-        "$ErrorActionPreference = 'Stop'\n\
-         $pidfile = $args[0]\n\
-         $ping = Join-Path $env:SystemRoot 'System32\\ping.exe'\n\
-         $psi = New-Object System.Diagnostics.ProcessStartInfo\n\
-         $psi.FileName = $ping\n\
-         $psi.Arguments = '-n 30 127.0.0.1'\n\
-         $psi.UseShellExecute = $false\n\
-         $psi.CreateNoWindow = $true\n\
-         $child = [System.Diagnostics.Process]::Start($psi)\n\
-         $tmp = \"$pidfile.tmp\"\n\
-         Set-Content -LiteralPath $tmp -Value $child.Id -NoNewline\n\
-         Move-Item -LiteralPath $tmp -Destination $pidfile -Force\n\
-         exit 0\n",
-    );
-    let pidfile = dir.path().join("grandchild");
-    let mut child = Reap::contained(
-        "powershell",
-        &[
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            script.to_str().unwrap(),
-            pidfile.to_str().unwrap(),
-        ],
-        dir.path(),
-    )
-    .unwrap();
-    assert!(wait_until(Duration::from_secs(20), || {
-        child.try_wait().unwrap().is_some()
-            && std::fs::read_to_string(&pidfile)
-                .ok()
-                .and_then(|text| text.trim().parse::<u32>().ok())
-                .is_some()
-    }));
+    let mut child = spawn_tree_helper(dir.path(), "exit");
+    let grandchild = wait_for_grandchild(dir.path());
     let status = child.wait().unwrap();
     assert!(status.success(), "{status}");
-    let grandchild: u32 = std::fs::read_to_string(&pidfile)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    assert!(probe_pid(i64::from(grandchild)).is_ok());
+    assert!(grandchild.alive(), "the grandchild exited with its leader");
     process_job(&child).unwrap().close();
     assert!(
-        wait_until(Duration::from_secs(5), || {
-            probe_pid(i64::from(grandchild)).is_err()
-        }),
+        wait_until(Duration::from_secs(5), || !grandchild.alive()),
         "closing the job left the grandchild running"
     );
+}
+
+/// Mode file read by [`windows_tree_helper`] from its working directory.
+#[cfg(windows)]
+const TREE_HELPER_MODE_FILE: &str = "tree-helper-mode";
+/// Pid file [`windows_tree_helper`] publishes once its grandchild exists.
+#[cfg(windows)]
+const TREE_HELPER_PID_FILE: &str = "grandchild.pid";
+
+/// Start this test binary as a contained leader that spawns one grandchild.
+///
+/// Re-executing the already-loaded test binary starts in milliseconds; a
+/// PowerShell leader needed up to 20 s to cold-start on loaded runners.
+#[cfg(windows)]
+fn spawn_tree_helper(dir: &Path, mode: &str) -> Reap {
+    std::fs::write(dir.join(TREE_HELPER_MODE_FILE), mode).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let process = popen_contained(
+        exe.as_os_str().to_str().unwrap(),
+        [
+            "--exact",
+            "proc::tests::windows_tree_helper",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ],
+        quiet(dir),
+    )
+    .unwrap();
+    Reap::new(process)
+}
+
+/// A process identified by pid and creation time, so pid reuse never counts.
+#[cfg(windows)]
+struct Birth {
+    pid: i64,
+    created: u64,
+}
+
+#[cfg(windows)]
+impl Birth {
+    fn alive(&self) -> bool {
+        match windows_process_start_time(self.pid) {
+            Ok(created) => created == self.created,
+            Err(error) if error.is_process_lookup() => false,
+            Err(error) => panic!("probing pid {}: {error}", self.pid),
+        }
+    }
+}
+
+/// Wait for the helper's readiness signal: the published grandchild pid.
+#[cfg(windows)]
+fn wait_for_grandchild(dir: &Path) -> Birth {
+    let pidfile = dir.join(TREE_HELPER_PID_FILE);
+    let read = || {
+        std::fs::read_to_string(&pidfile)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+    };
+    assert!(
+        wait_until(Duration::from_secs(20), || read().is_some()),
+        "the tree helper did not publish its grandchild pid"
+    );
+    let pid = i64::from(read().unwrap());
+    let created = windows_process_start_time(pid).unwrap();
+    Birth { pid, created }
+}
+
+/// Subprocess body for the Windows job tree tests; a no-op in normal runs.
+///
+/// Spawns `ping` as a grandchild of the contained leader, publishes its pid
+/// atomically, then either waits for it (`wait`) or exits at once (`exit`).
+#[cfg(windows)]
+#[test]
+#[ignore = "subprocess helper for the Windows job tree tests"]
+#[allow(clippy::zombie_processes)]
+fn windows_tree_helper() {
+    let cwd = std::env::current_dir().unwrap();
+    let Ok(mode) = std::fs::read_to_string(cwd.join(TREE_HELPER_MODE_FILE)) else {
+        return;
+    };
+    let ping = Path::new(&std::env::var_os("SystemRoot").unwrap())
+        .join("System32")
+        .join("ping.exe");
+    let mut grandchild = Command::new(ping)
+        .args(["-n", "30", "127.0.0.1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let tmp = cwd.join(format!("{TREE_HELPER_PID_FILE}.tmp"));
+    std::fs::write(&tmp, grandchild.id().to_string()).unwrap();
+    std::fs::rename(&tmp, cwd.join(TREE_HELPER_PID_FILE)).unwrap();
+    match mode.trim() {
+        "wait" => {
+            let _ = grandchild.wait();
+        }
+        "exit" => {}
+        other => panic!("unexpected tree helper mode: {other}"),
+    }
 }
 
 #[cfg(windows)]
@@ -916,6 +931,7 @@ fn uncontained_sleeper(dir: &Path) -> TrackedProcess {
     TrackedProcess::from_child(command.spawn().unwrap())
 }
 
+#[cfg(unix)]
 fn write_file(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, body).unwrap();

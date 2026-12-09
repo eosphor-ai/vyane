@@ -164,6 +164,11 @@ async fn http_stream_emits_start_deltas_usage_and_result() {
     let result = &events[4];
     assert_eq!(result["run_id"], run_id);
     assert_eq!(result["status"], "success");
+    // Top-level convenience copies of the final target.
+    assert_eq!(result["provider"], "test");
+    assert_eq!(result["model"], "test-model");
+    assert_eq!(result["provider"], result["target"]["provider"]);
+    assert_eq!(result["model"], result["target"]["model"]);
     assert_eq!(result["output"], "streamed");
     assert_eq!(result["usage"]["output_tokens"], 3);
     assert_eq!(result["attempts"], 1);
@@ -215,6 +220,10 @@ async fn failover_chain_runs_without_deltas_but_keeps_start_and_result() {
     assert_eq!(result["run_id"], events[0]["run_id"]);
     assert_eq!(result["status"], "success");
     assert_eq!(result["target"]["provider"], "backup");
+    // The convenience fields name the target that produced the outcome, not
+    // the first chain target from `start`.
+    assert_eq!(result["provider"], "backup");
+    assert_eq!(result["model"], "backup-model");
     assert_eq!(result["output"], "backup answer");
     assert_eq!(result["attempts"], 2);
 }
@@ -248,6 +257,15 @@ async fn failed_run_reports_result_with_error_and_exits_one() {
     assert_ne!(events[1]["status"], "success");
     assert!(events[1]["error"].is_string());
     assert!(events[1].get("output").is_none());
+    assert_eq!(events[1]["provider"], "test");
+    assert_eq!(events[1]["model"], "test-model");
+    // The convenience fields carry ids only: no task text, no config path.
+    let line = String::from_utf8_lossy(&output.stdout);
+    assert!(!line.contains("boom"), "task text leaked: {line}");
+    assert!(
+        !line.contains(&*config_dir.path().to_string_lossy()),
+        "config path leaked: {line}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -280,6 +298,10 @@ async fn input_error_emits_only_an_error_event_and_exits_two() {
             .as_str()
             .is_some_and(|message| message.contains("no-such-profile"))
     );
+    // `error` is always a string on the terminal `error` event, equal to
+    // `message`, so a reader of the last line can test one field name.
+    assert!(events[0]["error"].is_string());
+    assert_eq!(events[0]["error"], events[0]["message"]);
 }
 
 #[test]

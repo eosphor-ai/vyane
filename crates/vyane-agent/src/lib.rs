@@ -11,6 +11,8 @@ mod error;
 mod model;
 mod sqlite;
 mod store;
+#[cfg(test)]
+mod test_support;
 
 pub use error::{AgentStoreError, Result};
 pub use model::{

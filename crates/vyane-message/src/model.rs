@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
+pub(crate) use vyane_core::text::lower_hex as hex_lower;
 
 use crate::{MessageStoreError, Result};
 
@@ -1114,16 +1115,6 @@ fn canonicalize_json(value: &mut Value) {
         }
         _ => {}
     }
-}
-
-pub(crate) fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut value = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        value.push(char::from(HEX[usize::from(byte >> 4)]));
-        value.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    value
 }
 
 fn is_lower_hex_byte(byte: u8) -> bool {

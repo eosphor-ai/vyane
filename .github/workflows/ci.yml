@@ -224,6 +224,8 @@ jobs:
             --skip legacy_job_json_still_executes_with_empty_stdin \
             --skip task_list_orders_recent_first_and_json_parses \
             --skip detach_releases_captured_stdio_while_worker_runs \
+            --skip detach_reads_stdin_task_in_the_submitter \
+            --skip detached_dispatch_carries_the_request_effort \
             --skip client_sends_bearer_and_never_follows_redirects \
             --skip client_rejects_oversized_response_before_json_parsing \
             --skip submission_sends_client_id_and_canonical_cwd_and_bounds_4xx_error \
@@ -445,6 +447,16 @@ jobs:
           cargo test -p vyane-cli --test detach_acceptance \
             detach_releases_captured_stdio_while_worker_runs \
             -- --exact
+          # Standard-input task handoff to a detached worker shares the
+          # multi_thread Wiremock detach suite-handoff class.
+          cargo test -p vyane-cli --test detach_acceptance \
+            detach_reads_stdin_task_in_the_submitter \
+            -- --exact
+          # Per-request effort through a detached worker shares the
+          # multi_thread Wiremock detach suite-handoff class.
+          cargo test -p vyane-cli --test detach_acceptance \
+            detached_dispatch_carries_the_request_effort \
+            -- --exact
           # Expired-controller restart settlement can still observe `running`
           # under suite load after earlier daemon fixtures; the body is stable
           # alone on the intentional current-thread runtime.
@@ -591,6 +603,8 @@ jobs:
             --skip legacy_job_json_still_executes_with_empty_stdin \
             --skip task_list_orders_recent_first_and_json_parses \
             --skip detach_releases_captured_stdio_while_worker_runs \
+            --skip detach_reads_stdin_task_in_the_submitter \
+            --skip detached_dispatch_carries_the_request_effort \
             --skip client_sends_bearer_and_never_follows_redirects \
             --skip client_rejects_oversized_response_before_json_parsing \
             --skip submission_sends_client_id_and_canonical_cwd_and_bounds_4xx_error \
@@ -740,6 +754,12 @@ jobs:
             --exact
           cargo llvm-cov --no-report -p vyane-cli --test detach_acceptance \
             -- detach_releases_captured_stdio_while_worker_runs \
+            --exact
+          cargo llvm-cov --no-report -p vyane-cli --test detach_acceptance \
+            -- detach_reads_stdin_task_in_the_submitter \
+            --exact
+          cargo llvm-cov --no-report -p vyane-cli --test detach_acceptance \
+            -- detached_dispatch_carries_the_request_effort \
             --exact
           cargo llvm-cov --no-report -p vyane-cli --test daemon_agent_acceptance \
             -- restart_settles_expired_native_controller_without_replaying_private_input \

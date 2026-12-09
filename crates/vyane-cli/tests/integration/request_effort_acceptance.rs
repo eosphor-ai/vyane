@@ -314,6 +314,71 @@ fn single_named_harness_refuses_an_unmappable_effort_before_spawn() {
     }
 }
 
+/// `--effort` composes with a standard-input task and the `-p/-m` and
+/// `--profile` target spellings. A `-p P -m M` selector is always a direct
+/// HTTP target, so it carries any level onto the wire; a CLI harness is only
+/// reachable through a profile, where the single-target refusal applies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_effort_composes_with_stdin_and_target_shortcuts() {
+    const TASK: &str = "EFFORT-STDIN-TASK-7c41";
+    let server = MockServer::start().await;
+    mount_ok_chat(&server).await;
+    let dir = common::private_tempdir();
+    let config = direct_config(dir.path(), &server);
+
+    let output = vyane(dir.path())
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "dispatch",
+            "-p",
+            "test",
+            "-m",
+            "piped-model",
+            "--effort",
+            "xhigh",
+        ])
+        .write_stdin(format!("{TASK}\n"))
+        .output()
+        .unwrap();
+    let (stdout, stderr) = output_text(&output);
+    assert!(output.status.success(), "stdout={stdout} stderr={stderr}");
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(String::from_utf8_lossy(&requests[0].body).contains(TASK));
+    assert_eq!(
+        sent_efforts(&server).await,
+        [("piped-model".to_owned(), json!("xhigh"))]
+    );
+
+    let harness_dir = common::private_tempdir();
+    let harness = harness_config(harness_dir.path());
+    let (bin, marker) = install_markers(harness_dir.path());
+    let mut command = vyane(harness_dir.path());
+    prepend_path(&mut command, &bin);
+    let refused = command
+        .arg("--config")
+        .arg(&harness)
+        .args([
+            "dispatch",
+            "--profile",
+            "cursor",
+            "--allow-explicit-harness",
+            "--effort",
+            "high",
+        ])
+        .write_stdin(format!("{TASK}\n"))
+        .output()
+        .unwrap();
+    assert_exit_2(
+        &refused,
+        "harness `cursor-cli` does not support effort `high` (supported levels: none; it maps no effort level)",
+    );
+    assert!(!output_text(&refused).1.contains(TASK));
+    assert!(!marker.exists(), "refusal must not spawn");
+    assert!(!harness_dir.path().join("vyane-data").exists());
+}
+
 fn seed_tasks(data_dir: &Path) -> (String, String, String) {
     fs::create_dir_all(data_dir).unwrap();
     let store = SqliteTaskStore::open(data_dir.join("tasks.sqlite3")).unwrap();

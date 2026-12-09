@@ -10,6 +10,27 @@ fn main() {
     if let Some(head) = git_path("HEAD") {
         println!("cargo:rerun-if-changed={head}");
     }
+    delay_load_shell_dlls();
+}
+
+/// Load the shell DLLs on first use instead of at process start (MSVC).
+///
+/// They are imported only to resolve known folders (the user config and data
+/// directories). Loading `shell32.dll` and `combase.dll` eagerly costs every
+/// process a few milliseconds before `main`, including invocations that never
+/// look up a known folder, such as `--version`, `--help`, or any command run
+/// with `--config` and `VYANE_DATA_DIR`. Both are KnownDLLs, so a delayed load
+/// still resolves only to the system copies.
+fn delay_load_shell_dlls() {
+    let windows = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows");
+    let msvc = std::env::var("CARGO_CFG_TARGET_ENV").is_ok_and(|env| env == "msvc");
+    if !(windows && msvc) {
+        return;
+    }
+    for dll in ["shell32.dll", "combase.dll"] {
+        println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
+    }
+    println!("cargo:rustc-link-arg-bins=delayimp.lib");
 }
 
 fn git_describe() -> Option<String> {

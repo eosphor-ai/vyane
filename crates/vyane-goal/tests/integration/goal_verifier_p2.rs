@@ -7,7 +7,7 @@
 //! Signature note: while `progress` gains an optional `worker_id` fence argument
 //! during implementation, these probes drive the real GoalStore entry points.
 
-mod common;
+use crate::common;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use tempfile::TempDir;

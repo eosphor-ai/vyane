@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 use chrono::{DateTime, TimeDelta, Utc};
 use tempfile::TempDir;
 use vyane_goal::{

@@ -2,7 +2,7 @@
 
 //! Contract tests for `SqliteDispatchStore`: work leases and schedules.
 
-mod common;
+use crate::common;
 use std::sync::{Arc, Barrier};
 use std::thread;
 
@@ -676,14 +676,22 @@ fn two_child_processes_claiming_the_same_lease_have_one_winner() {
     let path = directory.path().join("dispatch.sqlite3");
 
     let mut first = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "dispatch_contract_child_process", "--nocapture"])
+        .args([
+            "--exact",
+            "dispatch_contract::dispatch_contract_child_process",
+            "--nocapture",
+        ])
         .env(DISPATCH_CHILD_MODE_ENV, "claim")
         .env(DISPATCH_CHILD_DB_ENV, &path)
         .env(DISPATCH_CHILD_HOLDER_ENV, "child-a")
         .spawn()
         .unwrap();
     let mut second = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "dispatch_contract_child_process", "--nocapture"])
+        .args([
+            "--exact",
+            "dispatch_contract::dispatch_contract_child_process",
+            "--nocapture",
+        ])
         .env(DISPATCH_CHILD_MODE_ENV, "claim")
         .env(DISPATCH_CHILD_DB_ENV, &path)
         .env(DISPATCH_CHILD_HOLDER_ENV, "child-b")

@@ -27,6 +27,7 @@ mod configured_cost_acceptance;
 mod cost_acceptance;
 mod decompose_acceptance;
 mod dispatch_events_acceptance;
+mod dispatch_input_acceptance;
 mod env_clear_coverage_guard;
 mod explicit_dispatch_and_quota_acceptance;
 mod export_acceptance;
@@ -59,6 +60,8 @@ mod rules_manifest_cli_acceptance;
 mod sandbox_orphans_acceptance;
 mod secrets_redaction_acceptance;
 mod session_inspect_acceptance;
+#[cfg(all(windows, target_env = "msvc"))]
+mod startup_imports;
 mod task_dispatch_lease_acceptance;
 mod waiting_acceptance;
 mod wake_dlq_acceptance;

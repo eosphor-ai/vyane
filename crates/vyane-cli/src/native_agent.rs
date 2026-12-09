@@ -889,7 +889,7 @@ fn target_matches(snapshot: &NativeTargetSnapshot, bound: &vyane_core::BoundTarg
 fn params_snapshot(params: &vyane_core::GenParams) -> NativeGenParamsSnapshot {
     let extra_digest = (!params.extra.is_empty()).then(|| {
         let encoded = serde_json::to_string(&params.extra).unwrap_or_default();
-        format!("{:x}", Sha256::digest(encoded.as_bytes()))
+        vyane_core::text::sha256_hex(encoded.as_bytes())
     });
     // Kind-only pure effort when frozen into native genparams (WP-420).
     if let Some(effort) = params.effort {
@@ -947,7 +947,7 @@ fn completion_key(run_id: &str, generation: u64) -> String {
     digest.update((run_id.len() as u64).to_be_bytes());
     digest.update(run_id.as_bytes());
     digest.update(generation.to_be_bytes());
-    format!("{:x}", digest.finalize())
+    vyane_core::text::lower_hex(&digest.finalize())
 }
 
 fn completion_message(input: &NativeAgentInput, key: &str, body: String) -> NewMessage {
@@ -2009,6 +2009,14 @@ mod tests {
         create_input(&spool, &input, &workdir);
         let messages = MessageComponents::open(&paths, OWNER).unwrap();
         std::fs::remove_file(paths.message_db_path()).unwrap();
+        // The resident message engine notices a deleted database at its next
+        // at-rest recheck, which runs at most once per recheck interval after
+        // the open above validated the file. Let that interval pass so the
+        // staging write is the one that observes the deletion; a write inside
+        // the interval may still land in the unlinked file by design.
+        std::thread::sleep(
+            vyane_store::DEFAULT_SECURITY_RECHECK_INTERVAL + std::time::Duration::from_millis(30),
+        );
         let store = Arc::new(SqliteAgentStore::open(paths.agent_metadata_db_path()).unwrap());
         create_run(store.as_ref(), &input, 30);
         let replacement_policy = policy(&service, &workdir);

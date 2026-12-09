@@ -36,10 +36,16 @@
 //! rotation share one lock beside the live file. When a call has to read the
 //! live file or finish `history-archive/.pending`, [`maybe_rotate_with_cap`]
 //! holds that lock for the whole call, including a `.pending` retry and the
-//! rename that replaces the live file, and it closes the live file's handle
-//! before that rename. A missing live file, or one that is not larger than
-//! the cap, returns before that lock file is created when no `.pending`
-//! directory is present.
+//! rename that replaces the live file. Rotation closes its own handle on the
+//! live file before that rename, but a [`crate::JsonlLedger`] in this or
+//! another process may still hold its cached append handle on the old file:
+//! the rename relies on the platform replacing a file that is open with
+//! delete sharing (POSIX rename semantics; Windows NTFS since Windows 10). On a
+//! volume without them the rename fails while such a process holds the
+//! handle, and rotation returns an error with the live file left as is. The
+//! appender notices the replaced path on its next append and reopens. A
+//! missing live file, or one that is not larger than the cap, returns before
+//! that lock file is created when no `.pending` directory is present.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -191,8 +197,10 @@ pub fn maybe_rotate(history_path: &Path) -> Result<()> {
 /// cap, return immediately when `history-archive/.pending` is absent, so the
 /// call does not create `.<file>.vyane-lock`. Anything else holds that lock
 /// for the whole call, including a `.pending` retry, the live-file read, and
-/// the rename inside [`install_kept_suffix`]. The live file's own handle is
-/// closed before that rename. When the lock is already held, this waits at
+/// the rename inside [`install_kept_suffix`]. Rotation closes its own handle on
+/// the live file before that rename; appenders may still hold theirs (see the
+/// module docs for what that means on volumes without POSIX rename
+/// semantics). When the lock is already held, this waits at
 /// most 30 seconds and then returns [`ErrorKind::Io`] with the message
 /// `live ledger is busy`. An uncontended call does not wait.
 pub fn maybe_rotate_with_cap(history_path: &Path, max_bytes: u64) -> Result<()> {

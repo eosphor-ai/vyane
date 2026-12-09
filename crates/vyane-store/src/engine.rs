@@ -1002,23 +1002,7 @@ mod tests {
 
     use super::*;
 
-    fn private_tempdir() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        #[cfg(windows)]
-        {
-            vyane_core::securefile::make_private(
-                dir.path(),
-                Some(vyane_core::securefile::PRIVATE_DIR_MODE),
-            )
-            .unwrap();
-        }
-        dir
-    }
+    use crate::test_support::private_tempdir;
 
     fn test_spec() -> SchemaSpec {
         SchemaSpec {
