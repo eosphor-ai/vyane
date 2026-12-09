@@ -2154,6 +2154,35 @@ pub fn format_check_harness_line(kind: &vyane_core::HarnessKind, available: bool
     )
 }
 
+/// Human `vyane check --probe-harnesses` section: one row per named CLI
+/// harness with its availability and closed reason, plus paths only when the
+/// probe carried them (`--show-paths`).
+pub fn format_check_harness_probe(
+    probe: &std::collections::BTreeMap<&'static str, vyane_service::HarnessProbeCheck>,
+) -> String {
+    let mut out = String::from("harness probe:\n");
+    for (harness, check) in probe {
+        out.push_str(&format!(
+            "  {}: {} ({})",
+            terminal_safe(harness),
+            if check.available {
+                "available"
+            } else {
+                "unavailable"
+            },
+            check.reason
+        ));
+        if let Some(path) = check.path.as_deref() {
+            out.push_str(&format!(" {}", terminal_safe(path)));
+        }
+        if let Some(target) = check.target.as_deref() {
+            out.push_str(&format!(" -> {}", terminal_safe(target)));
+        }
+        out.push('\n');
+    }
+    out
+}
+
 /// Human `vyane check` one profile environment variable row.
 pub fn format_check_profile_env_line(profile: &str, var: &str, present: bool) -> String {
     format!(

@@ -32,6 +32,7 @@ mod explicit_dispatch_and_quota_acceptance;
 mod export_acceptance;
 mod feedback_outcomes_acceptance;
 mod goal_acceptance;
+mod harness_detect_acceptance;
 mod history_archives_provenance_acceptance;
 mod history_cost_acceptance;
 mod history_duration_acceptance;

@@ -24,7 +24,7 @@
       "--help"
     ],
     "exit_code": 0,
-    "stdout": "Validate configuration and show local readiness\n\nUsage: vyane check [OPTIONS]\n\nOptions:\n      --config <PATH>  Config file to load instead of the default user + project files\n      --json           Emit static configuration diagnostics as JSON without probing harnesses\n  -h, --help           Print help\n",
+    "stdout": "Validate configuration and show local readiness\n\nUsage: vyane check [OPTIONS]\n\nOptions:\n      --config <PATH>    Config file to load instead of the default user + project files\n      --json             Emit static configuration diagnostics as JSON without probing harnesses\n      --probe-harnesses  Also look up each named coding-agent CLI on PATH (never runs it) and report availability\n      --show-paths       Include resolved executable paths in the `--probe-harnesses` report\n  -h, --help             Print help\n",
     "stderr": ""
   },
   {
@@ -34,7 +34,7 @@
       "--help"
     ],
     "exit_code": 0,
-    "stdout": "Generate a starter Vyane configuration file (non-interactive)\n\nUsage: vyane init [OPTIONS]\n\nOptions:\n      --config <PATH>           Config file to load instead of the default user + project files\n      --provider <SPEC>         Starter provider preset (`openai`, `anthropic`) or `<name>=<protocol>` (`openai_chat`, `openai_responses`, `anthropic_messages`); repeatable. Defaults to `openai` and `anthropic`\n      --default-profile <NAME>  Default profile name to emit in the starter config\n      --output <PATH>           Destination config file path; defaults to the user config path unless `--project` is set\n      --project                 Write project configuration (`.vyane/config.toml`) instead of user configuration\n      --dry-run                 Render the starter configuration without creating or modifying any files\n      --force                   Back up an existing regular config file privately (`.bak-*`) and overwrite it atomically\n      --json                    Emit machine-readable JSON (`vyane-init.v1`)\n  -h, --help                    Print help\n",
+    "stdout": "Generate a starter Vyane configuration file (non-interactive)\n\nUsage: vyane init [OPTIONS]\n\nOptions:\n      --config <PATH>           Config file to load instead of the default user + project files\n      --provider <SPEC>         Starter provider preset (`openai`, `anthropic`) or `<name>=<protocol>` (`openai_chat`, `openai_responses`, `anthropic_messages`); repeatable. Defaults to `openai` and `anthropic`\n      --default-profile <NAME>  Default profile name to emit in the starter config\n      --output <PATH>           Destination config file path; defaults to the user config path unless `--project` is set\n      --project                 Write project configuration (`.vyane/config.toml`) instead of user configuration\n      --dry-run                 Render the starter configuration without creating or modifying any files\n      --force                   Back up an existing regular config file privately (`.bak-*`) and overwrite it atomically\n      --json                    Emit machine-readable JSON (`vyane-init.v1`)\n      --detect-harnesses        Configure the coding-agent CLIs found on PATH (never runs them) instead of HTTP provider presets; writes no credentials\n  -h, --help                    Print help\n",
     "stderr": ""
   },
   {

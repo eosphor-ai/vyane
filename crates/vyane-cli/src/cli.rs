@@ -281,6 +281,12 @@ pub struct CheckArgs {
     /// Emit static configuration diagnostics as JSON without probing harnesses.
     #[arg(long)]
     pub json: bool,
+    /// Also look up each named coding-agent CLI on PATH (never runs it) and report availability.
+    #[arg(long)]
+    pub probe_harnesses: bool,
+    /// Include resolved executable paths in the `--probe-harnesses` report.
+    #[arg(long, requires = "probe_harnesses")]
+    pub show_paths: bool,
 }
 
 #[derive(Debug, Args)]
@@ -306,6 +312,9 @@ pub struct InitArgs {
     /// Emit machine-readable JSON (`vyane-init.v1`).
     #[arg(long)]
     pub json: bool,
+    /// Configure the coding-agent CLIs found on PATH (never runs them) instead of HTTP provider presets; writes no credentials.
+    #[arg(long, conflicts_with = "providers")]
+    pub detect_harnesses: bool,
 }
 
 #[derive(Debug, Subcommand)]
