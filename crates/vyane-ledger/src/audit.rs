@@ -1350,7 +1350,11 @@ mod tests {
         let created = std::os::windows::fs::symlink_file(&target, &audit_file).is_ok();
         if !created {
             // Hosts without symlink privilege cover leaf refusal through the
-            // uncached open tests.
+            // uncached open tests; say so instead of passing silently.
+            eprintln!(
+                "SKIPPED cached_audit_append_refuses_a_later_symlink_leaf: \
+                 this host cannot create file symlinks"
+            );
             return;
         }
         let err = log_dispatch(&audit_file, &AuditEntry::default()).unwrap_err();

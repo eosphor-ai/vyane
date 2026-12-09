@@ -14,8 +14,10 @@
 //! Append still takes the advisory exclusive `flock` on the data file after
 //! the sidecar lock. That data-file lock stays so a binary that has not
 //! upgraded yet still excludes this writer during the single-version window.
-//! Monthly rotation closes any handle on the data file before the `rename`
-//! that replaces it. The sidecar lock stays held until that rename returns.
+//! Monthly rotation closes its own handle on the data file before the
+//! `rename` that replaces it; cached append handles stay open across that
+//! rename and are reopened on the next append (see [`LiveAppender`]). The
+//! sidecar lock stays held until that rename returns.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};

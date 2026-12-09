@@ -248,19 +248,48 @@ pub(crate) fn open_live_for_append(path: &Path) -> std::io::Result<File> {
 /// Keep the advisory exclusive flock on the data file so a binary that has
 /// not taken the sidecar lock yet still excludes this writer during the
 /// single-version window. The flock is released before this returns, which
-/// is before the sidecar lock is released.
+/// is before the sidecar lock is released, including on error and panic.
 pub(crate) fn write_record_line_to(file: &mut File, line: &[u8]) -> Result<()> {
     file.lock_exclusive()?;
+    let mut held = DataLock(Some(file));
     let written = (|| {
+        let file = held.file();
         if missing_trailing_newline(file)? {
             file.write_all(b"\n")?;
         }
         file.write_all(line).and_then(|()| file.flush())
     })();
-    let unlocked = FileExt::unlock(file);
+    let unlocked = held.release();
     written?;
     unlocked?;
     Ok(())
+}
+
+/// Releases the data-file flock on every exit, including `?` and panic. The
+/// handle stays cached and open, so dropping it would not release the lock.
+struct DataLock<'a>(Option<&'a mut File>);
+
+impl DataLock<'_> {
+    fn file(&mut self) -> &mut File {
+        self.0
+            .as_deref_mut()
+            .unwrap_or_else(|| unreachable!("data lock used after release"))
+    }
+
+    fn release(mut self) -> std::io::Result<()> {
+        match self.0.take() {
+            Some(file) => FileExt::unlock(file),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for DataLock<'_> {
+    fn drop(&mut self) {
+        if let Some(file) = self.0.take() {
+            let _ = FileExt::unlock(file);
+        }
+    }
 }
 
 /// Whether a non-empty file does not end in `\n`.
