@@ -54,7 +54,7 @@ use std::sync::OnceLock;
 #[cfg(windows)]
 #[allow(
     unsafe_code,
-    reason = "Win32 job, process, handle-inheritance, registry, and console calls have no safe wrapper in this workspace. POSIX passthrough and the decision helpers stay in this module."
+    reason = "Win32 job, process (including resuming a child created suspended), handle-inheritance, registry, and console calls have no safe wrapper in this workspace. POSIX passthrough and the decision helpers stay in this module."
 )]
 mod win;
 
@@ -892,6 +892,22 @@ pub fn contain_process(process: &mut TrackedProcess) -> Result<(), ProcError> {
     {
         win::contain_process(process)
     }
+}
+
+/// Resume every thread of a child this process created with
+/// `CREATE_SUSPENDED`.
+///
+/// `process` is the creator's process handle (never a pid), for example the
+/// handle of a child that is already assigned to a [`JobObject`]. Resuming is
+/// the release step of a start gate: until this call succeeds the child has
+/// executed no code of its own. A null handle is rejected without a system
+/// call. This is Windows-only; there is no POSIX counterpart.
+#[cfg(windows)]
+pub fn resume_suspended_process(
+    process: std::os::windows::io::RawHandle,
+    pid: u32,
+) -> Result<(), ProcError> {
+    win::resume_suspended(process, pid)
 }
 
 /// The job [`contain_process`] attached, if any.

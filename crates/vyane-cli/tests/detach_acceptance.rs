@@ -7,6 +7,9 @@
 //! compatibility for pre-SQLite status files.
 
 mod common;
+#[cfg(windows)]
+#[path = "../../../test-support/gated_cli_build.rs"]
+mod gated_cli;
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -99,7 +102,7 @@ fn guarded_auto_config_for(server: &MockServer) -> String {
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn harness_config() -> String {
     r#"
         [providers.native]
@@ -2496,5 +2499,341 @@ mod windows_cancel {
             running.worker.wait_dead(Duration::from_secs(10)),
             "worker survived cancel after its genuine fingerprint was restored"
         );
+    }
+}
+
+/// Windows detached CLI-harness lifecycle against real detached workers and a
+/// std-only fake `claude` compiled from `test-support/gated_cli.rs`. The
+/// harness leader is held suspended until its exact identity is recorded in
+/// the private controller sidecar, and the worker's kill-on-close Job Object
+/// owns the whole harness tree. Every process these tests observe or clean up
+/// was started by the test and is identified by pid plus creation time.
+#[cfg(windows)]
+mod windows_harness {
+    use super::*;
+    use crate::gated_cli::{Birth, ExactCleanup, build_gated_cli, wait_for_pid_file};
+
+    struct DetachedHarness {
+        id: String,
+        path: std::ffi::OsString,
+        sidecar: std::path::PathBuf,
+        worker: Birth,
+        leader: Birth,
+        grandchild: Birth,
+        _cleanup: ExactCleanup,
+    }
+
+    /// `PATH` with the fake CLI directory first, so the worker resolves it as
+    /// `claude`.
+    fn fixture_path(bin_dir: &Path) -> std::ffi::OsString {
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let mut entries = vec![bin_dir.to_path_buf()];
+        entries.extend(std::env::split_paths(&inherited));
+        std::env::join_paths(entries).expect("join PATH")
+    }
+
+    fn submit(
+        config_dir: &TempDir,
+        data_dir: &TempDir,
+        path: &std::ffi::OsStr,
+        task: &str,
+    ) -> String {
+        let config = write_config(config_dir, &harness_config());
+        let out = vyane()
+            .env("PATH", path)
+            .env("VYANE_DATA_DIR", data_dir.path())
+            .arg("--config")
+            .arg(&config)
+            .args(["dispatch", task, "--target", "builder", "--detach"])
+            .timeout(Duration::from_secs(60))
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        String::from_utf8(out).expect("utf8 id").trim().to_string()
+    }
+
+    /// Start a detached harness run whose fake CLI starts a grandchild and
+    /// waits, then wait until the worker row, the harness sidecar and both
+    /// fixture pid files are observable.
+    fn spawn_harness_tree(
+        config_dir: &TempDir,
+        data_dir: &TempDir,
+        bin_dir: &TempDir,
+        task: &str,
+    ) -> DetachedHarness {
+        build_gated_cli(bin_dir.path(), "claude", "tree");
+        let path = fixture_path(bin_dir.path());
+        let id = submit(config_dir, data_dir, &path, task);
+        let sidecar = data_dir
+            .path()
+            .join("tasks")
+            .join(&id)
+            .join("harness-controller.json");
+        let grandchild_file = bin_dir.path().join("grandchild.pid");
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let status = task_status_json(data_dir.path(), &id);
+            let controller = fs::read(&sidecar)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            if let (Some(status), Some(controller), Some(grandchild)) = (
+                status,
+                controller,
+                wait_for_pid_file(&grandchild_file, Duration::ZERO),
+            ) && status["state"] == "running"
+                && let (Some(worker), Some(harness)) = (
+                    status["controller"]["pid"].as_i64(),
+                    controller["pid"].as_i64(),
+                )
+            {
+                let leader = wait_for_pid_file(&bin_dir.path().join("leader.pid"), Duration::ZERO)
+                    .expect("leader pid is published before the grandchild");
+                assert_eq!(
+                    i64::from(leader),
+                    harness,
+                    "the sidecar must name the harness leader that ran"
+                );
+                assert!(
+                    controller["birth_fingerprint"]
+                        .as_str()
+                        .is_some_and(|fingerprint| fingerprint.starts_with("windows:")),
+                    "the sidecar must carry a Windows birth fingerprint: {controller}"
+                );
+                let worker = Birth::capture(worker as u32);
+                let leader = Birth::capture(leader);
+                let grandchild = Birth::capture(grandchild);
+                return DetachedHarness {
+                    id,
+                    path,
+                    sidecar,
+                    worker,
+                    leader,
+                    grandchild,
+                    _cleanup: ExactCleanup(vec![worker, leader, grandchild]),
+                };
+            }
+            assert!(
+                Instant::now() < deadline,
+                "detached harness tree never became observable; status = {:?}",
+                task_status_json(data_dir.path(), &id)
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn assert_tree_alive(processes: &DetachedHarness) {
+        assert!(processes.worker.alive(), "worker must be alive");
+        assert!(processes.leader.alive(), "harness leader must be alive");
+        assert!(
+            processes.grandchild.alive(),
+            "harness grandchild must be alive"
+        );
+    }
+
+    fn assert_tree_gone(processes: &DetachedHarness, after: &str) {
+        for (name, birth) in [
+            ("harness leader", processes.leader),
+            ("harness grandchild", processes.grandchild),
+            ("worker", processes.worker),
+        ] {
+            assert!(
+                birth.wait_dead(Duration::from_secs(15)),
+                "{name} pid {} survived {after}",
+                birth.pid
+            );
+        }
+    }
+
+    /// A detached CLI-harness run passes the start gate, completes, and records
+    /// its output and ledger row.
+    #[test]
+    fn detached_harness_run_completes_and_records_output() {
+        let config_dir = common::private_tempdir();
+        let data_dir = common::private_tempdir();
+        let bin_dir = common::private_tempdir();
+        build_gated_cli(bin_dir.path(), "claude", "answer");
+        let path = fixture_path(bin_dir.path());
+        let id = submit(&config_dir, &data_dir, &path, "gated detached answer");
+
+        let final_status = poll_until_terminal(data_dir.path(), &id, Duration::from_secs(60));
+        assert_eq!(final_status["state"], "succeeded", "{final_status}");
+        let ledger_run_id = final_status["ledger_run_id"]
+            .as_str()
+            .expect("ledger_run_id set on success")
+            .to_string();
+        let output = vyane()
+            .env("VYANE_DATA_DIR", data_dir.path())
+            .args(["task", "status", &id, "--output"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        assert_eq!(
+            String::from_utf8(output).expect("utf8").trim(),
+            "gated final"
+        );
+        let records = ledger_records(data_dir.path());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["status"], "success");
+        assert_eq!(records[0]["run_id"], ledger_run_id.as_str());
+        assert!(
+            bin_dir.path().join("ran").exists(),
+            "the fake CLI never ran"
+        );
+        assert!(
+            !data_dir
+                .path()
+                .join("tasks")
+                .join(&id)
+                .join("harness-controller.json")
+                .exists(),
+            "a stopped harness left its controller sidecar"
+        );
+    }
+
+    /// Graceful cancel reaches the harness through the worker: its whole Job
+    /// Object (leader and grandchild) ends, and the row settles `cancelled`.
+    #[test]
+    fn cancel_ends_the_harness_tree_and_settles_cancelled() {
+        let config_dir = common::private_tempdir();
+        let data_dir = common::private_tempdir();
+        let bin_dir = common::private_tempdir();
+        let processes =
+            spawn_harness_tree(&config_dir, &data_dir, &bin_dir, "cancel gated harness");
+        assert_tree_alive(&processes);
+
+        vyane()
+            .env("PATH", &processes.path)
+            .env("VYANE_DATA_DIR", data_dir.path())
+            .args(["task", "cancel", &processes.id])
+            .timeout(Duration::from_secs(90))
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("cancelled"));
+
+        assert_tree_gone(&processes, "task cancel");
+        let status = task_status_json(data_dir.path(), &processes.id).expect("terminal status");
+        assert_eq!(status["state"], "cancelled");
+        assert_eq!(status["failure_code"], "cancelled");
+        assert!(
+            !processes.sidecar.exists(),
+            "cancel left the harness sidecar"
+        );
+        let records = ledger_records(data_dir.path());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["status"], "cancelled");
+    }
+
+    /// Crash recovery never kills a reused pid. After the worker dies (and its
+    /// Job Object ends the harness tree), the harness sidecar's pid is made to
+    /// name a different live process the test started, exactly as if Windows
+    /// had reused that pid. Its creation time no longer matches the recorded
+    /// birth fingerprint, so a status read stays non-destructive, `task cancel`
+    /// exits nonzero, and the unrelated process keeps running.
+    #[test]
+    fn mismatched_harness_fingerprint_after_worker_crash_kills_nothing() {
+        let config_dir = common::private_tempdir();
+        let data_dir = common::private_tempdir();
+        let bin_dir = common::private_tempdir();
+        let processes = spawn_harness_tree(&config_dir, &data_dir, &bin_dir, "reused harness pid");
+        assert!(
+            vyane_core::proc::kill_exact_process(
+                i64::from(processes.worker.pid),
+                processes.worker.created
+            )
+            .expect("terminate the exact worker"),
+            "the recorded worker generation was not running"
+        );
+        assert_tree_gone(&processes, "the worker's death");
+
+        // An unrelated process that merely holds the recorded pid number.
+        let mut decoy_child = std::process::Command::new(
+            bin_dir
+                .path()
+                .join(format!("claude{}", std::env::consts::EXE_SUFFIX)),
+        )
+        .arg("--gated-cli-grandchild")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn decoy");
+        let decoy = Birth::capture(decoy_child.id());
+        let _decoy_cleanup = ExactCleanup(vec![decoy]);
+        let mut controller: Value =
+            serde_json::from_slice(&fs::read(&processes.sidecar).expect("read sidecar"))
+                .expect("sidecar json");
+        controller["pid"] = json!(decoy.pid);
+        controller["pgid"] = json!(decoy.pid);
+        fs::write(
+            &processes.sidecar,
+            serde_json::to_vec(&controller).expect("sidecar bytes"),
+        )
+        .expect("rewrite sidecar");
+
+        let observed = task_status_json(data_dir.path(), &processes.id).expect("status");
+        assert_eq!(
+            observed["state"], "running",
+            "an unverifiable sidecar must keep the row controllable"
+        );
+        vyane()
+            .env("PATH", &processes.path)
+            .env("VYANE_DATA_DIR", data_dir.path())
+            .args(["task", "cancel", &processes.id])
+            .timeout(Duration::from_secs(90))
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("nested harness identity mismatch"));
+        assert!(
+            decoy.alive(),
+            "a mismatched harness fingerprint terminated an unrelated process"
+        );
+        assert!(
+            processes.sidecar.exists(),
+            "a refused cleanup removed the sidecar"
+        );
+        decoy.kill_exact();
+        let _ = decoy_child.wait();
+    }
+    /// Killing the worker closes its kill-on-close Job Object, so no harness
+    /// process outlives it. A later cancel finds the worker gone, clears the
+    /// dead harness sidecar, and records `worker_lost`.
+    #[test]
+    fn killing_the_worker_ends_the_harness_tree() {
+        let config_dir = common::private_tempdir();
+        let data_dir = common::private_tempdir();
+        let bin_dir = common::private_tempdir();
+        let processes = spawn_harness_tree(&config_dir, &data_dir, &bin_dir, "crash gated worker");
+        assert_tree_alive(&processes);
+
+        assert!(
+            vyane_core::proc::kill_exact_process(
+                i64::from(processes.worker.pid),
+                processes.worker.created
+            )
+            .expect("terminate the exact worker"),
+            "the recorded worker generation was not running"
+        );
+        assert_tree_gone(&processes, "the worker's death");
+
+        vyane()
+            .env("PATH", &processes.path)
+            .env("VYANE_DATA_DIR", data_dir.path())
+            .args(["task", "cancel", &processes.id])
+            .timeout(Duration::from_secs(90))
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("worker process is gone"));
+        assert!(
+            !processes.sidecar.exists(),
+            "the dead harness sidecar was kept"
+        );
+        let status = task_status_json(data_dir.path(), &processes.id).expect("terminal status");
+        assert_eq!(status["state"], "interrupted");
+        assert_eq!(status["failure_code"], "worker_lost");
     }
 }

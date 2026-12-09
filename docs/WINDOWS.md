@@ -90,6 +90,30 @@ CLI contracts. The platform split in source is:
   `cleanup_residual_job` polls `JobObject::active_processes` and can call
   `TerminateJobObject`. This is tree containment for that spawn. It is not a
   Linux pid-namespace, bubblewrap, Landlock, or Seatbelt sandbox.
+- Lifecycle-controlled harness runs (a `HarnessLifecycleReporter` is set, as
+  for `vyane dispatch --detach` and daemon workflow harness steps) use a
+  Windows start gate instead of the Unix shell sentinel. The leader is created
+  with `CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP` and its final
+  environment, with null stdin, and is assigned to its kill-on-close
+  `JobObject` while suspended, so no descendant can start outside the job.
+  `Started { pid, pgid: pid }` is then reported synchronously; the detached
+  worker records the leader's `windows:<boot id>:<creation FILETIME>` birth
+  fingerprint in its private `harness-controller.json`. Only after that
+  succeeds, and cancellation, the deadline and any `HarnessSpawnAuthority` are
+  rechecked, is the leader resumed (`vyane_core::proc::resume_suspended_process`,
+  `NtResumeProcess`). A failed `Started` report, a missing job, or a refused
+  release terminates the still-suspended job and reaps the leader before it
+  has executed any of its own code. Differences from Unix: there is no
+  persistent sentinel, so the recorded identity is the real CLI leader (or the
+  program a `.cmd` shim resolves to); the leader may exit while descendants
+  remain in the job, which the worker then terminates. A separate
+  `vyane task cancel` therefore never signals descendants itself. It can
+  terminate the recorded leader and the worker, each by exact birth
+  fingerprint, and the worker's Job Object ends every remaining descendant
+  when the worker exits or is terminated. Daemon workflow harness steps take
+  the same gate; their crash-recovery sidecar cleanup only observes on
+  Windows (`signal_group` delivers nothing there) and relies on the daemon's
+  own Job Objects, and it is not covered by a Windows test.
 - Orphan-descendant classification and reaping live in `vyane_core::proc`
   (`classify_orphan_descendants`, `reap_orphan_descendants`,
   `OrphanReapPolicy`, `VYANE_ACP_JOB`). Closing a kill-on-close `JobObject`
@@ -108,10 +132,14 @@ CLI contracts. The platform split in source is:
   the identity and calls `signal_verified_controller`, which on Windows is
   `kill_exact_process_by_fingerprint` on the recorded pid. Descendants are
   never killed by numeric pid: harness children live in a kill-on-close
-  `JobObject` owned by the worker, so they end when it does. Detached CLI
-  harness runs are still refused on Windows before spawn ("durable harness
-  lifecycle control requires a Unix start gate"), so the Windows worker that
-  reaches this path is a direct-HTTP dispatch. A legacy status file is
+  `JobObject` owned by the worker, so they end when it does. A detached CLI
+  harness run (see the start gate above) adds the harness sidecar: escalation
+  terminates the recorded leader only when its birth fingerprint still
+  matches, and a worker that died or was terminated has already taken the
+  harness tree with it. After a worker crash, `task cancel` clears a sidecar
+  whose leader is gone and records `worker_lost`; a sidecar whose pid now
+  belongs to a process with another creation time is refused (nonzero exit,
+  nothing terminated, the row stays controllable). A legacy status file is
   checked with `verify_identity` (start time, not a birth fingerprint) and is
   not terminated on Windows: off Unix, `signal_group` and `signal_process`
   are empty and do not deliver a signal.
