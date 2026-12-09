@@ -4145,8 +4145,6 @@ impl SqliteGoalStore {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Component;
-
     use rusqlite::OpenFlags;
 
     use super::*;

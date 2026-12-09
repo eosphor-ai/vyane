@@ -4865,6 +4865,7 @@ fn process_connection_lock(path: &Path) -> Result<Arc<std::sync::RwLock<()>>> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    #[cfg(windows)]
     use std::path::Component;
     #[cfg(unix)]
     use std::process::Command;
