@@ -1450,13 +1450,22 @@ mod tests {
         let path = dir.path().join("agent-presence.json");
         fs::write(&path, FIXTURE_WITH_FOREIGN_KEYS).unwrap();
         let before = read_json(&path);
-        let barrier = Arc::new(Barrier::new(3));
+        // This test is about lost rows and keys, not lock latency: under fsync
+        // load one writer can hold the lock past DEFAULT_LOCK_TIMEOUT, and a
+        // waiter then correctly reports store_busy. Writers get a wait long
+        // enough to always reach their turn (the bound itself is covered by
+        // lock_timeout_returns_within_the_budget) and start while the table
+        // is locked, so all three contend for the same release.
+        let wait = Duration::from_secs(30);
+        let held = open_lock(&presence_lock_path(&path).unwrap()).unwrap();
+        assert!(fs4::fs_std::FileExt::try_lock_exclusive(&held).unwrap());
+        let barrier = Arc::new(Barrier::new(4));
         let mut handles = Vec::new();
         for job in 0..3 {
             let path = path.clone();
             let barrier = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
-                let store = PresenceStore::open(path);
+                let store = PresenceStore::open(path).with_lock_timeout(wait);
                 barrier.wait();
                 match job {
                     0 => {
@@ -1485,6 +1494,8 @@ mod tests {
                 }
             }));
         }
+        barrier.wait();
+        drop(held);
         for handle in handles {
             handle.join().unwrap();
         }
