@@ -949,6 +949,18 @@ impl VyaneService {
             )
             .into());
         }
+        if let Some(effort) = params.effort
+            && !caps.supports_effort(effort)
+        {
+            return Err(VyaneError::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "harness `{}` does not support `{effort}` effort",
+                    params.harness
+                ),
+            )
+            .into());
+        }
 
         if let Some(handle) = params.resume.as_deref() {
             if handle.trim().is_empty() {
@@ -3280,11 +3292,14 @@ mod tests {
             seen_jobs: std::sync::Arc::clone(&seen),
         });
 
+        // OpenCode does not map structured effort.
+        let mut params = explicit_params("opencode", Sandbox::ReadOnly, None);
+        params.effort = None;
         let mut received = Vec::new();
         let outcome = svc
             .dispatch_harness_stream_with(
                 "local",
-                explicit_params("opencode", Sandbox::ReadOnly, None),
+                params,
                 Some(adapter),
                 CancellationToken::new(),
                 |event| received.push(event),
@@ -3340,6 +3355,25 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("does not support `write`"));
 
+        // An effort level outside the harness's declared set fails closed.
+        for (harness, effort) in [
+            ("codex-cli", Effort::Max),
+            ("agy", Effort::Xhigh),
+            ("cursor-cli", Effort::Low),
+        ] {
+            let mut params = explicit_params(harness, Sandbox::ReadOnly, None);
+            params.effort = Some(effort);
+            let err = svc
+                .dispatch_harness_stream(params, CancellationToken::new(), |_| {})
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("does not support `{effort}` effort")),
+                "{harness}: {err}"
+            );
+        }
+
         // Invalid resume handles fail closed before spawn.
         let err = svc
             .dispatch_harness_stream(
@@ -3352,12 +3386,10 @@ mod tests {
         assert!(err.to_string().contains("resume handle"));
 
         // Cursor requires a hyphenated UUID for resume.
+        let mut params = explicit_params("cursor-cli", Sandbox::ReadOnly, Some("not-a-uuid"));
+        params.effort = None;
         let err = svc
-            .dispatch_harness_stream(
-                explicit_params("cursor-cli", Sandbox::ReadOnly, Some("not-a-uuid")),
-                CancellationToken::new(),
-                |_| {},
-            )
+            .dispatch_harness_stream(params, CancellationToken::new(), |_| {})
             .await
             .unwrap_err();
         assert!(err.to_string().contains("hyphenated UUID"));

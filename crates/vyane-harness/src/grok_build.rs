@@ -372,6 +372,12 @@ fn reject_endpoint(endpoint: Option<&Endpoint>) -> Result<()> {
     Ok(())
 }
 
+/// POSIX argv for `job`, for crate-level contract tests.
+#[cfg(test)]
+pub(crate) fn posix_argv_for_tests(job: &HarnessJob) -> Result<Vec<String>> {
+    build_argv(job, PromptHost::Posix)
+}
+
 fn build_argv(job: &HarnessJob, host: PromptHost) -> Result<Vec<String>> {
     let mut extra = sanitize_extra(&job.params.extra);
     extra.remove(VIEW_DBUS_SOCKET_KEY);

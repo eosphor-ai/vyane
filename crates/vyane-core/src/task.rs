@@ -120,9 +120,19 @@ pub enum Effort {
     Medium,
     High,
     Xhigh,
+    Max,
 }
 
 impl Effort {
+    /// Every effort level, in ascending order.
+    pub const ALL: [Effort; 5] = [
+        Effort::Low,
+        Effort::Medium,
+        Effort::High,
+        Effort::Xhigh,
+        Effort::Max,
+    ];
+
     /// Stable lowercase token matching the serde rename for this effort.
     #[must_use]
     pub fn as_str(&self) -> &'static str {
@@ -131,6 +141,7 @@ impl Effort {
             Effort::Medium => "medium",
             Effort::High => "high",
             Effort::Xhigh => "xhigh",
+            Effort::Max => "max",
         }
     }
 }
@@ -138,6 +149,33 @@ impl Effort {
 impl std::fmt::Display for Effort {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(self.as_str())
+    }
+}
+
+/// Error returned when a string is not one of the [`Effort`] tokens.
+///
+/// The message never echoes the rejected input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParseEffortError;
+
+impl std::fmt::Display for ParseEffortError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("effort must be one of low, medium, high, xhigh, max")
+    }
+}
+
+impl std::error::Error for ParseEffortError {}
+
+impl std::str::FromStr for Effort {
+    type Err = ParseEffortError;
+
+    /// Parse the exact lowercase serde token (`low`, `medium`, `high`,
+    /// `xhigh`, `max`).
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Effort::ALL
+            .into_iter()
+            .find(|effort| effort.as_str() == value)
+            .ok_or(ParseEffortError)
     }
 }
 
@@ -224,6 +262,7 @@ impl TaskSpec {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::Effort;
 
@@ -233,5 +272,27 @@ mod tests {
         assert_eq!(Effort::Medium.to_string(), "medium");
         assert_eq!(Effort::High.as_str(), "high");
         assert_eq!(Effort::Xhigh.to_string(), "xhigh");
+        assert_eq!(Effort::Max.as_str(), "max");
+    }
+
+    #[test]
+    fn effort_serde_and_from_str_round_trip_every_level() {
+        for effort in Effort::ALL {
+            let token = serde_json::to_string(&effort).unwrap();
+            assert_eq!(token, format!("\"{}\"", effort.as_str()));
+            assert_eq!(serde_json::from_str::<Effort>(&token).unwrap(), effort);
+            assert_eq!(effort.as_str().parse::<Effort>(), Ok(effort));
+        }
+        assert_eq!(serde_json::to_string(&Effort::Max).unwrap(), "\"max\"");
+        assert!(Effort::Xhigh < Effort::Max);
+    }
+
+    #[test]
+    fn effort_from_str_rejects_unknown_tokens_without_echo() {
+        for token in ["", "none", "MAX", "max ", "minimal", "secret-token"] {
+            let err = token.parse::<Effort>().unwrap_err();
+            let message = err.to_string();
+            assert!(token.is_empty() || !message.contains(token), "{message}");
+        }
     }
 }

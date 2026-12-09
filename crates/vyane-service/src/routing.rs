@@ -890,6 +890,7 @@ pub fn apply_route_effort(chain: &mut [BoundTarget], decision: &RouteDecision) {
         RouteEffort::Medium => Effort::Medium,
         RouteEffort::High => Effort::High,
         RouteEffort::Xhigh => Effort::Xhigh,
+        RouteEffort::Max => Effort::Max,
     };
     for bound in chain {
         bound.params.effort = Some(effort);
@@ -902,6 +903,7 @@ fn route_effort_from_core(effort: Effort) -> RouteEffort {
         Effort::Medium => RouteEffort::Medium,
         Effort::High => RouteEffort::High,
         Effort::Xhigh => RouteEffort::Xhigh,
+        Effort::Max => RouteEffort::Max,
     }
 }
 
@@ -957,12 +959,9 @@ pub fn route_params_from_labels(
         params.explicit_tier = Some(tier.clone());
     }
     if let Some(effort) = labels.get("routing.effort") {
-        params.explicit_effort = Some(match effort.as_str() {
-            "low" => Effort::Low,
-            "medium" => Effort::Medium,
-            "high" => Effort::High,
-            "xhigh" => Effort::Xhigh,
-            _ => bail!("routing effort must be low, medium, high, or xhigh"),
+        params.explicit_effort = Some(match effort.parse::<Effort>() {
+            Ok(effort) => effort,
+            Err(_) => bail!("routing effort must be low, medium, high, xhigh, or max"),
         });
     }
     if let Some(tags) = labels.get("routing.tags").or_else(|| labels.get("tags")) {
@@ -1696,7 +1695,14 @@ effort = "xhigh"
             .to_string();
 
         assert!(!error.contains(canary));
-        assert!(error.contains("low, medium, high, or xhigh"));
+        assert!(error.contains("low, medium, high, xhigh, or max"));
+    }
+
+    #[test]
+    fn routing_effort_label_accepts_max() {
+        let labels = BTreeMap::from([("routing.effort".into(), "max".into())]);
+        let params = route_params_from_labels("task".into(), &labels).unwrap();
+        assert_eq!(params.explicit_effort, Some(Effort::Max));
     }
 
     #[test]

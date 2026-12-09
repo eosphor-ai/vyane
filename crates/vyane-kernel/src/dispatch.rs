@@ -466,7 +466,10 @@ fn prepare_dispatch_inner(
         .zip(manifests)
         .enumerate()
         .map(|(ordinal, (bound, manifest))| {
-            let decision = admission_decision(task.sandbox, &manifest, workdir_rejection);
+            let decision = match effort_rejection(bound) {
+                Some(reason) => CapabilityAdmissionDecision::Rejected(reason),
+                None => admission_decision(task.sandbox, &manifest, workdir_rejection),
+            };
             CapabilityAdmissionEvidence {
                 execution_id: execution_scope.execution_id.clone(),
                 original_chain_ordinal: ordinal,
@@ -564,6 +567,18 @@ fn canonical_mutating_workdir(
             Some(CapabilityRejectionReason::WorkdirPinningUnavailable),
         ),
     }
+}
+
+/// Reject a named CLI harness target whose structured effort level is not in
+/// the adapter's declared effort set, before anything is spawned.
+///
+/// Direct HTTP targets (no harness) and harnesses outside the named adapter
+/// matrix carry no declaration here and are left to their executor.
+fn effort_rejection(bound: &BoundTarget) -> Option<CapabilityRejectionReason> {
+    let effort = bound.params.effort?;
+    let harness = bound.target.harness.as_ref()?;
+    (harness.is_known_cli() && !harness.capabilities().supports_effort(effort))
+        .then_some(CapabilityRejectionReason::EffortUnsupported)
 }
 
 fn admission_decision(

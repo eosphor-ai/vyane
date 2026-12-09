@@ -117,7 +117,7 @@ pub use target::{
 };
 pub use task::{
     Effort, GenParams, HarnessLifecycleEvent, HarnessLifecycleReporter, HarnessSpawnAuthority,
-    TaskSpec,
+    ParseEffortError, TaskSpec,
 };
 pub use tool_chat::{
     AssistantContentPart, AssistantToolTurn, ModelToolCall, ToolCallArguments, ToolChatLimits,

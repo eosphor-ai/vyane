@@ -51,6 +51,7 @@ pub enum RouteEffort {
     Medium,
     High,
     Xhigh,
+    Max,
 }
 
 impl RouteEffort {
@@ -62,6 +63,7 @@ impl RouteEffort {
             RouteEffort::Medium => "medium",
             RouteEffort::High => "high",
             RouteEffort::Xhigh => "xhigh",
+            RouteEffort::Max => "max",
         }
     }
 }
@@ -134,5 +136,6 @@ mod tests {
         assert_eq!(RouteTier::Frontier.as_str(), "frontier");
         assert_eq!(RouteEffort::Medium.to_string(), "medium");
         assert_eq!(RouteEffort::Xhigh.as_str(), "xhigh");
+        assert_eq!(RouteEffort::Max.as_str(), "max");
     }
 }

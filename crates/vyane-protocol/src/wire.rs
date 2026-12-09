@@ -1186,6 +1186,7 @@ pub(crate) mod anthropic {
             Effort::Medium => 4096,
             Effort::High => 8192,
             Effort::Xhigh => 16384,
+            Effort::Max => 32768,
         }
     }
 }
@@ -2199,5 +2200,19 @@ mod hosted_search_domain_tests {
                 .is_ok()
         );
         assert!(HostedWebSearchRequest::try_from(&request(None)).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod effort_budget_tests {
+    use vyane_core::Effort;
+
+    #[test]
+    fn anthropic_thinking_budget_grows_with_every_effort_level() {
+        let budgets: Vec<u32> = Effort::ALL
+            .into_iter()
+            .map(super::anthropic::effort_budget)
+            .collect();
+        assert_eq!(budgets, [1024, 4096, 8192, 16384, 32768]);
     }
 }

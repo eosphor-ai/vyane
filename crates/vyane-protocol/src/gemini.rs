@@ -639,6 +639,7 @@ fn effort_budget(effort: Effort) -> u32 {
         Effort::Medium => 4096,
         Effort::High => 8192,
         Effort::Xhigh => 16_384,
+        Effort::Max => 32_768,
     }
 }
 
@@ -1406,5 +1407,14 @@ mod tests {
             "Gemini functionCall arguments must be a JSON object"
         );
         assert!(!error.message.contains(CANARY));
+    }
+
+    #[test]
+    fn thinking_budget_grows_with_every_effort_level() {
+        let budgets: Vec<u32> = vyane_core::Effort::ALL
+            .into_iter()
+            .map(effort_budget)
+            .collect();
+        assert_eq!(budgets, [1024, 4096, 8192, 16_384, 32_768]);
     }
 }

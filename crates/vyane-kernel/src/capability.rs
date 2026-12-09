@@ -163,6 +163,8 @@ pub enum CapabilityRejectionReason {
     WorkdirPinningUnavailable,
     LocalEditingUnavailable,
     IsolationUnavailable,
+    /// The target harness does not map the requested structured effort level.
+    EffortUnsupported,
 }
 
 impl CapabilityRejectionReason {
@@ -176,6 +178,7 @@ impl CapabilityRejectionReason {
             Self::WorkdirPinningUnavailable => "workdir_pinning_unavailable",
             Self::LocalEditingUnavailable => "local_editing_unavailable",
             Self::IsolationUnavailable => "isolation_unavailable",
+            Self::EffortUnsupported => "effort_unsupported",
         }
     }
 }

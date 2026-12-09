@@ -1344,8 +1344,8 @@ allow_frontier = false
 effort = "high"
 ```
 
-`[step.route].effort` is a closed typed value (`low`, `medium`, `high`, or
-`xhigh`) available only on a deferred single target. Route hints on an explicit
+`[step.route].effort` is a closed typed value (`low`, `medium`, `high`, `xhigh`,
+or `max`) available only on a deferred single target. Route hints on an explicit
 target or `fan_out` fail before dispatch instead of being ignored. Effective
 effort precedence is workflow explicit effort, then the selected profile's
 configured effort, then the decision tier default. The resulting canonical

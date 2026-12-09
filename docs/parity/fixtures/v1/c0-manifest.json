@@ -231,8 +231,8 @@
           "id": "effort.serde-closed"
         },
         {
-          "blocker": "PENDING max is outside the closed effort set",
-          "disposition": "pending",
+          "blocker": null,
+          "disposition": "aligned",
           "id": "effort.serde-max"
         },
         {
@@ -241,8 +241,8 @@
           "id": "effort.serde-none"
         },
         {
-          "blocker": "PENDING route_task collapses max to medium",
-          "disposition": "pending",
+          "blocker": null,
+          "disposition": "aligned",
           "id": "effort.route-max"
         },
         {
@@ -266,12 +266,12 @@
           "id": "effort.route-inherit"
         },
         {
-          "blocker": "PENDING a profile effort of max fails closed-set config load",
-          "disposition": "pending",
+          "blocker": null,
+          "disposition": "aligned",
           "id": "effort.toml-max"
         }
       ],
-      "fixture_sha256": "de5049f037c6e21635b1df2ed85ce88d803ce601435fc48297a8ea25352c0ada",
+      "fixture_sha256": "ab2e554baa5d3b91e18c58abf43fe2e5456eb058e4e7da90e405c6e174c07e8b",
       "id": "effort",
       "normalized_fixture": "docs/parity/fixtures/v1/c0-effort.json",
       "scope": "Closed Effort serde, public route_task effort collapse, and config load of an out-of-set token."
