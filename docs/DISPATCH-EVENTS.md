@@ -90,7 +90,7 @@ reported `reasoning_tokens` and `cached_input_tokens`.
 | field | meaning |
 | --- | --- |
 | `run_id` | run id |
-| `status` | run status, one of `success`, `error`, `timeout`, `cancelled` |
+| `status` | run status, one of `success`, `error`, `timeout`, `cancelled` (the ledger also holds `interrupted` for a lost detached worker, which a live dispatch never reports) |
 | `provider` | `target.provider`, copied to the top level |
 | `model` | `target.model`, copied to the top level |
 | `target` | the target that produced the final outcome (the last attempt) |

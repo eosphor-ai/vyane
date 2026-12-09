@@ -94,6 +94,41 @@ impl JsonlLedger {
         self.skipped_lines.load(Ordering::Relaxed)
     }
 
+    /// Append `record` unless the live file already holds a record with the
+    /// same `run_id`, and report whether this call appended it.
+    ///
+    /// The scan and the append run under the live-ledger lock that every
+    /// append and the monthly rotation take, so callers racing to add the same
+    /// run (in this process or another) leave exactly one line. Records that a
+    /// rotation already moved into the history archive are not consulted.
+    /// This is blocking file I/O; it is meant for rare reconciliation writes,
+    /// because it reads the whole live file.
+    pub fn append_if_run_absent_blocking(&self, record: &RunRecord) -> Result<bool> {
+        let mut line = serde_json::to_vec(record).map_err(|e| {
+            VyaneError::with_source(ErrorKind::Io, "serialize run record for ledger", e)
+        })?;
+        line.push(b'\n');
+        if let Some(parent) = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        crate::live_file::with_live_lock(&self.path, crate::live_file::LiveLockWait::Block, || {
+            let (existing, _) = Self::query_blocking(&self.path, RunQuery::default())?;
+            if existing
+                .iter()
+                .any(|existing| existing.run_id == record.run_id)
+            {
+                return Ok(false);
+            }
+            let mut file = open_live_for_append(&self.path)?;
+            write_record_line_to(&mut file, &line)?;
+            Ok(true)
+        })
+    }
+
     /// Synchronous core of [`Ledger::query`]: reverse-scan the file in fixed
     /// chunks from EOF, apply `query`'s filters, and return the matching
     /// records plus the count of corrupt lines that were skipped. A missing
@@ -643,6 +678,56 @@ mod tests {
             skipped, 0,
             "reading last 5 lines must not scan past the trailing chunk to the corrupt header"
         );
+    }
+
+    #[test]
+    fn append_if_run_absent_writes_one_line_under_concurrent_callers() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("nested").join("ledger.jsonl");
+        let mut earlier = sample_record("local", "openai");
+        earlier.run_id = "already-recorded".into();
+        assert!(
+            JsonlLedger::new(&path)
+                .append_if_run_absent_blocking(&earlier)
+                .unwrap()
+        );
+        assert!(
+            !JsonlLedger::new(&path)
+                .append_if_run_absent_blocking(&earlier)
+                .unwrap(),
+            "a run already on the ledger must not be appended again"
+        );
+
+        let mut lost = sample_record("local", "openai");
+        lost.run_id = "lost-run".into();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let appended: usize = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let barrier = std::sync::Arc::clone(&barrier);
+                    let path = path.clone();
+                    let lost = lost.clone();
+                    scope.spawn(move || {
+                        // Separate ledger values, as separate reconcilers use.
+                        let ledger = JsonlLedger::new(path);
+                        barrier.wait();
+                        ledger.append_if_run_absent_blocking(&lost).unwrap()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| usize::from(handle.join().unwrap()))
+                .sum()
+        });
+        assert_eq!(appended, 1, "exactly one concurrent caller appends");
+        let (records, skipped) = JsonlLedger::query_blocking(&path, RunQuery::default()).unwrap();
+        assert_eq!(skipped, 0);
+        let ids: Vec<&str> = records
+            .iter()
+            .map(|record| record.run_id.as_str())
+            .collect();
+        assert_eq!(ids, ["lost-run", "already-recorded"]);
     }
 
     /// Build a minimal record for filter unit tests.

@@ -73,6 +73,6 @@ pub(crate) const fn pursuit_segment_status(status: RunStatus) -> PursuitSegmentS
         RunStatus::Success => PursuitSegmentStatus::Success,
         RunStatus::Timeout => PursuitSegmentStatus::Timeout,
         RunStatus::Cancelled => PursuitSegmentStatus::Cancelled,
-        RunStatus::Error => PursuitSegmentStatus::Error,
+        RunStatus::Error | RunStatus::Interrupted => PursuitSegmentStatus::Error,
     }
 }

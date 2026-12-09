@@ -368,6 +368,61 @@ fn ledger_records(data_dir: &Path) -> Vec<Value> {
         .collect()
 }
 
+/// The run of a worker that was lost mid-run is on the ledger exactly once,
+/// as `interrupted` with reason `worker_lost`, without task text or paths,
+/// and `history` shows it. Further status reads, lists and cancels add
+/// nothing.
+#[cfg(any(windows, target_os = "linux"))]
+fn assert_one_lost_worker_run(data_dir: &Path, id: &str) {
+    for args in [
+        vec!["task", "status", id],
+        vec!["task", "list"],
+        vec!["task", "cancel", id],
+    ] {
+        let _ = vyane()
+            .env("VYANE_DATA_DIR", data_dir)
+            .args(&args)
+            .timeout(Duration::from_secs(90))
+            .output();
+    }
+    let records = ledger_records(data_dir);
+    assert_eq!(records.len(), 1, "{records:?}");
+    let record = &records[0];
+    assert_eq!(record["status"], "interrupted");
+    assert_eq!(record["error"], "worker_lost");
+    assert_eq!(record["owner"], "local");
+    assert_eq!(record["target"]["provider"], "native");
+    assert!(
+        record["task_digest"]
+            .as_str()
+            .is_some_and(|digest| !digest.is_empty())
+    );
+    for absent in ["task_preview", "workdir"] {
+        assert!(record.get(absent).is_none(), "{absent} in {record}");
+    }
+    assert!(
+        !data_dir
+            .join("tasks")
+            .join(id)
+            .join("run-plan.json")
+            .exists(),
+        "the accounted run plan was kept"
+    );
+    let history = vyane()
+        .env("VYANE_DATA_DIR", data_dir)
+        .args(["history", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let history: Value = serde_json::from_slice(&history).expect("history json");
+    let rows = history.as_array().expect("history array");
+    assert_eq!(rows.len(), 1, "{history}");
+    assert_eq!(rows[0]["run_id"], record["run_id"]);
+    assert_eq!(rows[0]["status"], "interrupted");
+}
+
 /// Read `task status --json` for `id`, returning the parsed JSON. Returns
 /// `None` when the task is not yet observable or the command produced no JSON.
 fn task_status_json(data_dir: &Path, id: &str) -> Option<Value> {
@@ -1575,6 +1630,7 @@ async fn cancel_after_worker_sigkill_cleans_orphaned_nested_harness() {
         task_status_json(data_dir.path(), &processes.id).expect("terminal durable status");
     assert_eq!(final_status["state"], "interrupted");
     assert_eq!(final_status["failure_code"], "worker_lost");
+    assert_one_lost_worker_run(data_dir.path(), &processes.id);
 }
 
 /// Status/list are non-signalling reads. When the outer worker is dead but its
@@ -2892,5 +2948,6 @@ mod windows_harness {
         let status = task_status_json(data_dir.path(), &processes.id).expect("terminal status");
         assert_eq!(status["state"], "interrupted");
         assert_eq!(status["failure_code"], "worker_lost");
+        assert_one_lost_worker_run(data_dir.path(), &processes.id);
     }
 }

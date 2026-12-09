@@ -318,7 +318,9 @@ impl From<RunRecord> for RunView {
             RunStatus::Success => None,
             RunStatus::Timeout => Some(last_attempt_error_kind.unwrap_or(ErrorKind::Timeout)),
             RunStatus::Cancelled => Some(last_attempt_error_kind.unwrap_or(ErrorKind::Cancelled)),
-            RunStatus::Error => Some(last_attempt_error_kind.unwrap_or(ErrorKind::Other)),
+            RunStatus::Error | RunStatus::Interrupted => {
+                Some(last_attempt_error_kind.unwrap_or(ErrorKind::Other))
+            }
         };
         Self {
             view_schema: RUN_VIEW_SCHEMA,

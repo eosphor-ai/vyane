@@ -834,6 +834,22 @@ pub fn format_nested_harness_controller_cleanup_failed_line(
     format!("nested harness controller cleanup failed at {path}: {error}")
 }
 
+/// Detached worker: removing its settled run plan failed (harmless; it is
+/// never used for a task that did not end `worker_lost`).
+pub fn format_run_plan_cleanup_failed_line(path: impl std::fmt::Display, error: &str) -> String {
+    format!("run plan cleanup failed at {path}: {error}")
+}
+
+/// Task reconciliation: the run record of a lost detached worker could not be
+/// recorded yet; the next status, list or cancel retries.
+pub fn format_lost_run_record_failed_line(id: &str, error: &str) -> String {
+    format!(
+        "warning: task {}: recording the interrupted run failed (will retry): {}",
+        terminal_safe(id),
+        terminal_safe(error)
+    )
+}
+
 /// Human dispatch stream: target does not support streaming.
 pub fn format_stream_unsupported_fallback_line(target: impl std::fmt::Display) -> String {
     format!(

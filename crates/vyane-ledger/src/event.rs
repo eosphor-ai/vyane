@@ -382,6 +382,27 @@ impl EventLog {
         .map_err(EventLogError::Join)?
     }
 
+    /// Blocking form of [`EventLog::append`] for a caller that is already
+    /// running synchronous file I/O and has no async context to await in.
+    pub fn append_sync(
+        &self,
+        stream_id: &str,
+        event: NewEvent,
+        durability: EventDurability,
+    ) -> EventResult<EventRecord> {
+        validate_stream_id(stream_id)?;
+        event.validate()?;
+        let owner = event.owner.clone();
+        append_blocking(
+            &self.root,
+            &self.streams,
+            &owner,
+            stream_id,
+            event,
+            durability,
+        )
+    }
+
     /// Replay one owner's valid, monotonically increasing events after
     /// `after_sequence`. Corrupt, mismatched, duplicate, and regressing rows are
     /// skipped.

@@ -1327,7 +1327,9 @@ fn settlement_from_dispatch_result(result: anyhow::Result<DispatchOutcome>) -> T
             ledger_run_id,
             persistence,
         },
-        RunStatus::Error => TaskSettlement::Failed {
+        // The kernel never returns Interrupted; it is a reconciler-only
+        // status. Treat it as a failed dispatch if it ever arrives here.
+        RunStatus::Error | RunStatus::Interrupted => TaskSettlement::Failed {
             code: FailureCode::DispatchFailed,
             ledger_run_id,
             persistence,
@@ -3335,6 +3337,7 @@ mod tests {
             RunStatus::Error => Some("dispatch failed".into()),
             RunStatus::Timeout => Some("dispatch timed out".into()),
             RunStatus::Cancelled => Some("dispatch cancelled".into()),
+            RunStatus::Interrupted => Some("dispatch interrupted".into()),
         };
         DispatchOutcome {
             native_session_id: None,

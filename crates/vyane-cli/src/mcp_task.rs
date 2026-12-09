@@ -24,6 +24,7 @@ use vyane_task::{
     SqliteTaskStore, TaskKind, TaskOrigin, TaskQuery, TaskRecord, TaskState, TaskStore,
 };
 
+use crate::app::StoragePaths;
 use crate::command::{is_local_detached_dispatch, reconcile_detached_process};
 use crate::task::LOCAL_TASK_OWNER;
 use crate::task::store::TaskPaths;
@@ -67,7 +68,7 @@ where
 }
 
 /// Open the task store only when it already exists.
-fn existing_store() -> Result<Option<(SqliteTaskStore, PathBuf)>, TaskControlError> {
+fn existing_store() -> Result<Option<(SqliteTaskStore, StoragePaths, PathBuf)>, TaskControlError> {
     let (storage, tasks_dir) =
         crate::app::resolve_paths_with_tasks().map_err(|_| TaskControlError::Unavailable)?;
     let db = storage.task_metadata_db_path();
@@ -75,7 +76,7 @@ fn existing_store() -> Result<Option<(SqliteTaskStore, PathBuf)>, TaskControlErr
         return Ok(None);
     }
     let store = SqliteTaskStore::open(db).map_err(|_| TaskControlError::Unavailable)?;
-    Ok(Some((store, tasks_dir)))
+    Ok(Some((store, storage, tasks_dir)))
 }
 
 fn owned_task(store: &SqliteTaskStore, id: &str) -> Result<TaskRecord, TaskControlError> {
@@ -88,18 +89,20 @@ fn owned_task(store: &SqliteTaskStore, id: &str) -> Result<TaskRecord, TaskContr
 
 fn reconciled(
     store: &SqliteTaskStore,
+    storage: &StoragePaths,
     tasks_dir: &Path,
     record: TaskRecord,
 ) -> Result<TaskRecord, TaskControlError> {
     let paths = TaskPaths::new(tasks_dir, &record.id);
-    reconcile_detached_process(store, &paths, record).map_err(|_| TaskControlError::Internal)
+    reconcile_detached_process(store, storage, &paths, record)
+        .map_err(|_| TaskControlError::Internal)
 }
 
 /// The newest `limit` detached dispatch tasks. The store lists newest first,
 /// so this reads at most `limit + 1` matching rows (one more only to tell
 /// whether older ones exist) and reconciles only the rows it returns.
 fn list_tasks(limit: usize) -> Result<TaskListPage, TaskControlError> {
-    let Some((store, tasks_dir)) = existing_store()? else {
+    let Some((store, storage, tasks_dir)) = existing_store()? else {
         return Ok(TaskListPage {
             items: Vec::new(),
             truncated: false,
@@ -126,21 +129,21 @@ fn list_tasks(limit: usize) -> Result<TaskListPage, TaskControlError> {
     records.truncate(limit);
     let items = records
         .into_iter()
-        .map(|record| reconciled(&store, &tasks_dir, record).map(task_view))
+        .map(|record| reconciled(&store, &storage, &tasks_dir, record).map(task_view))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(TaskListPage { items, truncated })
 }
 
 fn task_status(id: &str) -> Result<TaskView, TaskControlError> {
-    let Some((store, tasks_dir)) = existing_store()? else {
+    let Some((store, storage, tasks_dir)) = existing_store()? else {
         return Err(TaskControlError::NotFound);
     };
     let record = owned_task(&store, id)?;
-    Ok(task_view(reconciled(&store, &tasks_dir, record)?))
+    Ok(task_view(reconciled(&store, &storage, &tasks_dir, record)?))
 }
 
 fn cancel_task(id: &str) -> Result<TaskCancelView, TaskControlError> {
-    let Some((store, tasks_dir)) = existing_store()? else {
+    let Some((store, storage, tasks_dir)) = existing_store()? else {
         return Err(TaskControlError::NotFound);
     };
     // Refuse a foreign or unknown id here, before any process starts.
@@ -153,7 +156,7 @@ fn cancel_task(id: &str) -> Result<TaskCancelView, TaskControlError> {
     }
     // The child's exit status is not the answer: report what is stored now,
     // reconciled the same way as a status read.
-    let task = reconciled(&store, &tasks_dir, owned_task(&store, id)?)?;
+    let task = reconciled(&store, &storage, &tasks_dir, owned_task(&store, id)?)?;
     Ok(TaskCancelView {
         confirmed: matches!(task.state, TaskState::Cancelled | TaskState::Interrupted),
         task: task_view(task),

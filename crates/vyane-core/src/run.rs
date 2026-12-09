@@ -53,6 +53,10 @@ pub enum RunStatus {
     Error,
     Timeout,
     Cancelled,
+    /// The process executing the run was lost before it recorded an outcome
+    /// (for example a detached worker that was killed). A later reconciler
+    /// that proved the loss records this status; the kernel never produces it.
+    Interrupted,
 }
 
 impl RunStatus {
@@ -64,6 +68,7 @@ impl RunStatus {
             Self::Error => "error",
             Self::Timeout => "timeout",
             Self::Cancelled => "cancelled",
+            Self::Interrupted => "interrupted",
         }
     }
 }
@@ -283,6 +288,15 @@ mod tests {
         assert_eq!(RunStatus::Timeout.to_string(), "timeout");
         assert_eq!(RunStatus::Cancelled.as_str(), "cancelled");
         assert_eq!(RunStatus::Error.to_string(), "error");
+        assert_eq!(RunStatus::Interrupted.as_str(), "interrupted");
+        assert_eq!(
+            serde_json::to_string(&RunStatus::Interrupted).unwrap(),
+            "\"interrupted\""
+        );
+        assert_eq!(
+            serde_json::from_str::<RunStatus>("\"interrupted\"").unwrap(),
+            RunStatus::Interrupted
+        );
     }
 
     #[test]

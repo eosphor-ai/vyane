@@ -82,6 +82,21 @@ not verify. `confirmed` reports the stored task state, not proof that every
 process has exited; `vyane task cancel` itself reports when process cleanup
 could not be completed.
 
+A detached worker that is lost mid-run (killed, crashed, or stopped by a
+restart) never appends its own run record. Before it dispatches, a durable
+worker writes the secret-free identity of the run (`run-plan.json` in its
+private task directory: run id, start time, sandbox, first target, transport,
+session and labels; no task text and no paths). When `vyane task status`,
+`vyane task list`, `vyane task cancel` or the MCP task tools settle the task
+`interrupted` with `worker_lost`, they append one terminal run record with
+status `interrupted` and `error` `worker_lost` for that run id, so `history`
+shows the run. The append is skipped when the worker had already appended a
+record for that run id, and the check runs under the ledger lock, so repeated
+and concurrent reads leave exactly one record. A worker lost before it
+dispatched has no plan and no run record. Only the live ledger is checked:
+a run whose own record was already rotated into the history archive is not
+looked up there.
+
 These three tools exist only on the `vyane mcp` server, stdio or `--http`;
 `VyaneMcpServer::new` and other embedders do not get them unless they inject
 their own port. Cancel is not limited to marking metadata: like
@@ -1155,7 +1170,9 @@ Use `vyane history --stats --json`, `GET /v1/runs?stats=true`, or
 The same provider, status and inclusive `since`/`until` filters apply. Statistics mode
 rejects an explicit `limit`; the usual list defaults do not truncate counts.
 The result contains `total`, `success`, `error`, `timeout`, `cancelled`, and
-`by_provider` with the same five counts for each final provider. A failover run
+`by_provider` with the same five counts for each final provider. An
+`interrupted` count (runs recorded for a lost detached worker) appears only
+when it is non-zero; `total` always includes those runs. A failover run
 counts once, regardless of its attempt count. Missing or empty storage returns
 zero counts and an empty provider map. Statistics contain no run ids, prompts,
 paths, labels or raw errors. Saved costs are summarized separately below.

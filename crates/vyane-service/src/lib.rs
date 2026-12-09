@@ -194,6 +194,7 @@ pub use diagnostics::{
     check_permissions, probe_harness_binaries, sandbox_capability_report,
     sandbox_capability_report_with, service_self_check,
 };
+pub use dispatch_event::record_lost_run;
 pub use dogfood::{
     CrashFence, DOGFOOD_TASK_TYPE, DogfoodConfig, DogfoodError, DogfoodPath, ExternalEffectLog,
     LifecycleInventory, PermissionDecision, digest_bytes, inventory_live_pids,

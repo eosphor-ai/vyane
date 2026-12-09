@@ -178,8 +178,14 @@ pub fn emit_stats(stats: &vyane_service::HistoryStats, json: bool) -> Result<()>
         .counts
         .success_rate()
         .map_or_else(|| "n/a".to_string(), |rate| format!("{rate:.1}%"));
+    // Interrupted runs are shown only when present, so the established line
+    // is unchanged for ledgers without one.
+    let interrupted = match stats.counts.interrupted {
+        0 => String::new(),
+        count => format!(", interrupted: {count}"),
+    };
     println!(
-        "Total: {} (success: {}, error: {}, timeout: {}, cancelled: {}, success rate: {rate})",
+        "Total: {} (success: {}, error: {}, timeout: {}, cancelled: {}{interrupted}, success rate: {rate})",
         stats.counts.total,
         stats.counts.success,
         stats.counts.error,
