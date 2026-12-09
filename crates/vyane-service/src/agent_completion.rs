@@ -424,7 +424,31 @@ mod tests {
             "owner-a",
             message_run_completion("completion-unavailable", &request).unwrap(),
         );
-        std::fs::remove_file(directory.path().join("messages.sqlite3")).unwrap();
+        // Make the live resident store fail its at-rest check instead of
+        // unlinking an open database: Windows refuses to delete it, and Unix
+        // keeps the resident connections on the unlinked inode.
+        let database = directory.path().join("messages.sqlite3");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let output = std::process::Command::new("icacls")
+                .arg(&database)
+                .arg("/grant")
+                .arg("*S-1-1-0:R")
+                .output()
+                .expect("run icacls");
+            assert!(
+                output.status.success(),
+                "icacls failed for {}: {}",
+                database.display(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        assert!(SqliteMessageStore::open(&database).is_err());
         assert_eq!(
             sink.inspect(completion).await,
             AgentCompletionSinkObservation::Unavailable

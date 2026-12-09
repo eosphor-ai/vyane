@@ -65,6 +65,40 @@ pub enum GoalStoreError {
     Json(#[from] serde_json::Error),
 }
 
+impl From<vyane_store::StoreError> for GoalStoreError {
+    fn from(error: vyane_store::StoreError) -> Self {
+        use vyane_store::StoreError;
+
+        match error {
+            StoreError::InvalidInput(message) => Self::InvalidInput(message),
+            StoreError::UnsupportedSchema { found, supported } => {
+                Self::UnsupportedSchema { found, supported }
+            }
+            StoreError::CorruptData(message) => Self::CorruptData(message),
+            StoreError::Sqlite(error) => Self::Sqlite(error),
+            StoreError::Io(error) => {
+                // Store hooks box goal errors without a direct `StoreError`
+                // counterpart inside `Io`; recover them unchanged.
+                if error
+                    .get_ref()
+                    .is_some_and(|inner| inner.is::<GoalStoreError>())
+                {
+                    match error
+                        .into_inner()
+                        .map(|inner| inner.downcast::<GoalStoreError>())
+                    {
+                        Some(Ok(goal)) => *goal,
+                        Some(Err(other)) => Self::Io(std::io::Error::other(other)),
+                        None => Self::Io(std::io::Error::other("goal store error")),
+                    }
+                } else {
+                    Self::Io(error)
+                }
+            }
+        }
+    }
+}
+
 impl GoalStoreError {
     /// Stable snake_case *kind* token; ids/holders/payloads stay out.
     #[must_use]

@@ -53,6 +53,40 @@ pub enum MessageStoreError {
     Io(#[from] std::io::Error),
 }
 
+impl From<vyane_store::StoreError> for MessageStoreError {
+    fn from(error: vyane_store::StoreError) -> Self {
+        use vyane_store::StoreError;
+
+        match error {
+            StoreError::InvalidInput(message) => Self::InvalidInput(message),
+            StoreError::UnsupportedSchema { found, supported } => {
+                Self::UnsupportedSchema { found, supported }
+            }
+            StoreError::CorruptData(message) => Self::CorruptData(message),
+            StoreError::Sqlite(error) => Self::from(error),
+            StoreError::Io(error) => {
+                // Store hooks box message errors without a direct `StoreError`
+                // counterpart inside `Io`; recover them unchanged.
+                if error
+                    .get_ref()
+                    .is_some_and(|inner| inner.is::<MessageStoreError>())
+                {
+                    match error
+                        .into_inner()
+                        .map(|inner| inner.downcast::<MessageStoreError>())
+                    {
+                        Some(Ok(message)) => *message,
+                        Some(Err(other)) => Self::Io(std::io::Error::other(other)),
+                        None => Self::Io(std::io::Error::other("message store error")),
+                    }
+                } else {
+                    Self::Io(error)
+                }
+            }
+        }
+    }
+}
+
 impl MessageStoreError {
     /// Stable snake_case *kind* token; delivery ids/operations/payloads stay out.
     #[must_use]
