@@ -27,6 +27,7 @@ mod configured_cost_acceptance;
 mod cost_acceptance;
 mod decompose_acceptance;
 mod dispatch_events_acceptance;
+mod dispatch_input_acceptance;
 mod env_clear_coverage_guard;
 mod explicit_dispatch_and_quota_acceptance;
 mod export_acceptance;
