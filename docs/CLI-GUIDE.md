@@ -389,8 +389,8 @@ directory is the caller's current directory.
 ## Agent Client Protocol (canned stub and opt-in real backend)
 
 `vyane acp` is a newline-delimited [Agent Client Protocol](https://agentclientprotocol.com)
-agent on stdin and stdout. `--stub` is optional. With or without it, the
-command serves the canned stub. It answers `initialize` and keeps `session/new`
+agent on stdin and stdout. Without `--harness` or a real-backend environment
+gate (described below), it serves the canned stub, with or without `--stub`. It answers `initialize` and keeps `session/new`
 in memory. `session/prompt` then streams one canned turn, in this order:
 
 1. a `plan` whose entries are "Receive the prompt" (`completed`), "Stream a
