@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use futures::future::join_all;
 use futures::stream::{FuturesUnordered, StreamExt};
-use sha2::{Digest as _, Sha256};
 use tokio::sync::Semaphore;
+use vyane_core::text::sha256_hex;
 use vyane_core::{
     CancellationToken, ErrorKind, HarnessLifecycleReporter, RunStatus, TaskSpec, VyaneError,
 };
@@ -1045,13 +1045,7 @@ fn replay_steps_digest(
             "workflow replay evidence could not be serialized".into(),
         ])
     })?;
-    let digest = Sha256::digest(wire);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
-    }
-    Ok(out)
+    Ok(sha256_hex(&wire))
 }
 
 fn migrate_or_validate_plan_binding(

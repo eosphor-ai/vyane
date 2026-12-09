@@ -55,13 +55,13 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "ti
 url = "2"
 tokio-util = "0.7"
 futures = "0.3"
+async-stream = "0.3"
 async-trait = "0.1.92"
 
 # http
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "gzip"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["cors"] }
 
 # serialization & config
 serde = { version = "1", features = ["derive"] }
@@ -92,6 +92,7 @@ getrandom = "0.4"
 libc = "0.2"
 rustix = { version = "1.1.4", features = ["fs", "process"] }
 command-fds = { version = "0.3.3", features = ["tokio"] }
+process-wrap = { version = "=8.0.2", default-features = false }
 winapi-util = "0.1.11"
 rusqlite = { version = "0.38.0", default-features = false, features = ["bundled", "cache", "limits"] }
 

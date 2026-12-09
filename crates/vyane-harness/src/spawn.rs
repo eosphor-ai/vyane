@@ -1114,6 +1114,33 @@ pub(crate) fn materialize_env(
     policy.build(parent)
 }
 
+/// Copy `params.extra` for a CLI argv, dropping every string value and every
+/// string array item that begins with `-`, so caller-supplied extras can never
+/// smuggle a vendor CLI flag. Other values pass through unchanged.
+pub(crate) fn sanitize_extra(
+    extra: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    use serde_json::Value;
+    let mut safe = serde_json::Map::new();
+    for (key, value) in extra {
+        match value {
+            Value::String(text) if text.starts_with('-') => {}
+            Value::Array(items) => {
+                let filtered = items
+                    .iter()
+                    .filter(|item| !matches!(item, Value::String(text) if text.starts_with('-')))
+                    .cloned()
+                    .collect();
+                safe.insert(key.clone(), Value::Array(filtered));
+            }
+            other => {
+                safe.insert(key.clone(), other.clone());
+            }
+        }
+    }
+    safe
+}
+
 /// Log-safe view of which env keys were set for the child. Never logs values.
 pub(crate) fn env_key_list(env: &BTreeMap<String, String>) -> String {
     env.keys().cloned().collect::<Vec<_>>().join(",")

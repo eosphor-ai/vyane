@@ -43,6 +43,7 @@ use futures::{FutureExt as _, stream::Stream};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
+use vyane_core::text::lower_hex;
 use vyane_core::{CancellationToken, ErrorKind, RunStatus, Sandbox, VyaneError};
 use vyane_kernel::{DispatchOutcome, StreamDispatchEvent};
 use vyane_service::{
@@ -1303,11 +1304,7 @@ fn artifact_segment(domain: &str, value: &str) -> String {
     digest.update(domain.as_bytes());
     digest.update(b"\0");
     digest.update(value.as_bytes());
-    digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    lower_hex(&digest.finalize())
 }
 
 fn settlement_from_dispatch_result(result: anyhow::Result<DispatchOutcome>) -> TaskSettlement {

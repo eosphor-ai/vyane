@@ -143,13 +143,7 @@ pub struct RequestId([u8; 16]);
 
 impl RequestId {
     fn to_hex(self) -> String {
-        const HEX: [u8; 16] = *b"0123456789abcdef";
-        let mut out = String::with_capacity(32);
-        for byte in self.0 {
-            out.push(char::from(HEX[usize::from(byte >> 4)]));
-            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-        }
-        out
+        vyane_core::text::lower_hex(&self.0)
     }
 }
 

@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use vyane_config::ResolvedConfig;
+use vyane_core::text::sha256_hex;
 use vyane_core::{AdapterTransport, AuthStyle, Effort, GenParams, Target};
 use vyane_kernel::CapabilityPlanSnapshot;
 
@@ -264,16 +264,6 @@ impl TargetSnapshot {
             env_policy_digest,
         })
     }
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
 }
 
 /// Serializable mirror of `vyane_core::Sandbox` (which is `#[non_exhaustive]`

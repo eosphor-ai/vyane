@@ -45,6 +45,7 @@ pub mod session;
 pub mod session_handle;
 pub mod target;
 pub mod task;
+pub mod text;
 pub mod tool_chat;
 pub mod traits;
 pub mod web_fetch;

@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use vyane_core::text::{is_lower_hex, lower_hex};
 use vyane_core::{Effort, Sandbox};
 
 use crate::error::{WorkflowError, WorkflowResult};
@@ -663,7 +664,7 @@ impl WorkflowPlan {
         hash.update(PLAN_DIGEST_DOMAIN);
         hash.update((bytes.len() as u64).to_be_bytes());
         hash.update(bytes);
-        Ok(hex(hash.finalize()))
+        Ok(lower_hex(&hash.finalize()))
     }
 
     pub(crate) fn as_validation_workflow(&self) -> Workflow {
@@ -979,10 +980,7 @@ fn step_reference_ancestors(steps: &[WorkflowPlanStep]) -> StepReferenceGraph<'_
 }
 
 fn is_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    is_lower_hex(value, 64)
 }
 
 fn programmatic_source_digest(
@@ -1011,16 +1009,7 @@ fn programmatic_source_digest(
     hash.update(PROGRAMMATIC_SOURCE_DIGEST_DOMAIN);
     hash.update((bytes.len() as u64).to_be_bytes());
     hash.update(bytes);
-    Ok(hex(hash.finalize()))
-}
-
-fn hex(digest: impl AsRef<[u8]>) -> String {
-    let mut out = String::with_capacity(64);
-    for byte in digest.as_ref() {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    Ok(lower_hex(&hash.finalize()))
 }
 
 #[cfg(test)]

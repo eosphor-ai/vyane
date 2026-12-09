@@ -39,9 +39,8 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sha2::{Digest, Sha256};
-
 use crate::securefile::{OpenFlags, PRIVATE_DIR_MODE, open_nofollow};
+use crate::text::{is_lower_hex, sha256_hex};
 
 #[cfg(unix)]
 use crate::securefile::{LinkStat, is_link_stat, make_private_fd};
@@ -699,29 +698,11 @@ fn path_text(path: &Path) -> String {
     path.display().to_string()
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    out
-}
-
 fn is_file_id(value: &str) -> bool {
     let Some(rest) = value.strip_prefix("file_") else {
         return false;
     };
     is_lower_hex(rest, 64)
-}
-
-fn is_lower_hex(value: &str, len: usize) -> bool {
-    value.len() == len
-        && value
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn byte_len(data: &[u8]) -> Result<u64, AttachmentError> {

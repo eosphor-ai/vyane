@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use vyane_core::text::lower_hex;
 use vyane_kernel::CapabilityPlanSnapshot;
 
 use crate::task::store::TargetSnapshot;
@@ -483,11 +484,7 @@ fn hex_digest(domain: &[u8], values: &[&[u8]]) -> String {
         digest.update((value.len() as u64).to_be_bytes());
         digest.update(value);
     }
-    digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    lower_hex(&digest.finalize())
 }
 
 fn ensure_private_directory(path: &Path, invalid: AgentSpoolError) -> Result<(), AgentSpoolError> {

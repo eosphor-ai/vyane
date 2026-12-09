@@ -643,7 +643,7 @@ async fn proxy_environment_is_not_used() {
 async fn proxy_child(target: &str, proxy: &str) -> std::io::Result<std::process::Output> {
     let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
     command
-        .arg("proxy_environment_child_reaches_origin")
+        .arg("mcp_http::proxy_environment_child_reaches_origin")
         .arg("--exact")
         .arg("--ignored")
         .arg("--test-threads=1")

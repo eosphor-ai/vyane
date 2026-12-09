@@ -22,6 +22,7 @@ use vyane_agent::{
     ExecutionBackend, NewAgentRun, NewWorker, RunCompletionStatus, RunFailureCode, RunMode,
     RunState, SqliteAgentStore,
 };
+use vyane_core::text::lower_hex;
 use vyane_core::{CancellationToken, PinnedWorkdir, Sandbox};
 use vyane_service::{
     AgentControllerAdapter, AgentExecutionOptions, AgentRecoveryOptions, AgentRunExecutor,
@@ -1238,7 +1239,7 @@ fn cancel_operation_id(run_id: &str, lease_owner: &str) -> String {
         digest.update((value.len() as u64).to_be_bytes());
         digest.update(value.as_bytes());
     }
-    format!("cancel-{}", hex_digest(digest.finalize()))
+    format!("cancel-{}", lower_hex(&digest.finalize()))
 }
 
 fn opaque_digest(domain: &[u8], value: &str) -> String {
@@ -1246,15 +1247,7 @@ fn opaque_digest(domain: &[u8], value: &str) -> String {
     digest.update(domain);
     digest.update((value.len() as u64).to_be_bytes());
     digest.update(value.as_bytes());
-    hex_digest(digest.finalize())
-}
-
-fn hex_digest(digest: impl AsRef<[u8]>) -> String {
-    digest
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    lower_hex(&digest.finalize())
 }
 
 fn freeze_requested_workdir(

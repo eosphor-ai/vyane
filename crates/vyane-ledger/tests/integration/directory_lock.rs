@@ -94,7 +94,7 @@ fn run_env_probe(
 ) -> String {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
-        .arg("directory_lock_env_child")
+        .arg("directory_lock::directory_lock_env_child")
         .arg("--exact")
         .arg("--ignored")
         .arg("--nocapture")

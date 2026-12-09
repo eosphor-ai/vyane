@@ -186,7 +186,7 @@ Pins carry counts, owner, provider, and model. They omit timestamps,
 transcript text, and native binding digests. The native-resume case
 records public state tokens and the fail-closed policy. It does not
 call private `validate_native_resume`. The kernel evidence is
-`crates/vyane-kernel/tests/acceptance.rs`:
+`crates/vyane-kernel/tests/integration/acceptance.rs`:
 `harness_legacy_native_resume_is_rejected_even_for_read_only` and
 `native_resume_rejects_when_any_admitted_fallback_is_a_harness`.
 

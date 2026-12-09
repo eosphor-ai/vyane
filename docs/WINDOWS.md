@@ -115,6 +115,14 @@ CLI contracts. The platform split in source is:
   checked with `verify_identity` (start time, not a birth fingerprint) and is
   not terminated on Windows: off Unix, `signal_group` and `signal_process`
   are empty and do not deliver a signal.
+- `vyane dispatch --detach` (and `vyane daemon start`) make the submitting
+  process's standard input, output, and error handles non-inheritable
+  (`vyane_core::proc::disinherit_standard_handles`) before spawning the
+  background process. Windows `CreateProcess` otherwise hands every
+  inheritable parent handle to the child, so a caller capturing the
+  submitter's output through a pipe would not see EOF until the worker
+  exited. The worker's own stdout and stderr still go to the run's
+  `task.log`, and its request still arrives over a private stdin pipe.
 - Production calls of `kill_exact_process_by_fingerprint` are `vyane daemon
   stop` and `vyane task cancel` (through `signal_verified_controller`). The
   fingerprint form is

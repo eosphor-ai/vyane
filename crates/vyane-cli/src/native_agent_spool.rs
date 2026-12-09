@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+use vyane_core::text::lower_hex;
 use vyane_core::{Effort, PinnedWorkdir, WorkdirIdentity};
 use vyane_harness::native::{
     MAX_NATIVE_TOOL_PERMISSION_LAYERS, NativeCommandMountSet, NativeCommandNetworkPolicy,
@@ -851,11 +852,7 @@ fn hex_digest(domain: &[u8], values: &[&[u8]]) -> String {
         digest.update((value.len() as u64).to_be_bytes());
         digest.update(value);
     }
-    digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    lower_hex(&digest.finalize())
 }
 
 fn ensure_private_directory(
