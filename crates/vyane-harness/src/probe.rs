@@ -4,11 +4,241 @@
 //! runnable on this machine?". We resolve the binary name against `PATH` (and,
 //! if the name is a path, check that path directly) via
 //! [`vyane_core::binaries`] without spawning it.
+//!
+//! [`probe_harness`] and [`probe_binary`] give the same answer with a closed
+//! reason. They apply the launch rules too: on Windows a `.cmd`/`.bat` file
+//! only counts when [`vyane_core::binaries::launch_argv`] can unwrap it to a
+//! direct executable for any argument. They never execute the file they find.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-use vyane_core::binaries::{has_path_separator, resolve_executable_path, which};
+use vyane_core::binaries::{
+    IS_WINDOWS, has_path_separator, launch_argv, resolve_executable_path, which,
+};
+
+/// Named CLI harnesses and the program name each adapter launches by default.
+///
+/// Every entry matches the adapter's own default binary; a unit test keeps
+/// them in step.
+pub const PROBED_HARNESS_BINARIES: &[(&str, &str)] = &[
+    ("claude-code", "claude"),
+    ("codex-cli", "codex"),
+    ("cursor-cli", "cursor-agent"),
+    ("grok-build", "grok"),
+    ("agy", "agy"),
+    ("opencode", "opencode"),
+    ("kimi-code", "kimi"),
+    ("codebuddy", "codebuddy"),
+];
+
+/// Argument a forwarding shim must accept for the probe to report it usable.
+/// It holds characters `cmd.exe` would re-parse, the same way a task prompt
+/// can, so only a shim that unwraps to a direct executable passes.
+const PROBE_UNSAFE_ARGUMENT: &str = "probe \"%PATH%\" & | < > ^ !\n";
+
+/// Script-host or interpreter wrappers that Windows cannot launch directly.
+const WINDOWS_SCRIPT_WRAPPER_EXTENSIONS: &[&str] = &[
+    "ps1", "js", "mjs", "cjs", "jse", "vbs", "vbe", "wsf", "wsh", "sh", "py",
+];
+
+/// Closed outcome of a binary probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryProbeReason {
+    /// A directly launchable executable was found.
+    Found,
+    /// A Windows `.cmd`/`.bat` shim that unwraps to a direct executable.
+    ForwardingShim,
+    /// A Windows `.cmd`/`.bat` file that cannot be unwrapped. Launching it
+    /// would hand task text to `cmd.exe`, so Vyane refuses such arguments.
+    BatchWrapperRefused,
+    /// Windows: only a script wrapper (such as `.ps1`, `.js`, or an
+    /// extensionless shell script) carries the name. These are never launched.
+    ScriptWrapperOnly,
+    /// POSIX: a file with the name exists on `PATH` without an execute bit.
+    NotExecutable,
+    /// Nothing with the name was found.
+    NotFound,
+    /// The adapter does not run on this operating system.
+    UnsupportedPlatform,
+    /// The binary was found but the sandbox the adapter requires is missing.
+    SandboxUnavailable,
+}
+
+impl BinaryProbeReason {
+    /// Stable snake_case token.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Found => "found",
+            Self::ForwardingShim => "forwarding_shim",
+            Self::BatchWrapperRefused => "batch_wrapper_refused",
+            Self::ScriptWrapperOnly => "script_wrapper_only",
+            Self::NotExecutable => "not_executable",
+            Self::NotFound => "not_found",
+            Self::UnsupportedPlatform => "unsupported_platform",
+            Self::SandboxUnavailable => "sandbox_unavailable",
+        }
+    }
+
+    /// Whether this outcome means the adapter can launch the binary.
+    #[must_use]
+    pub const fn available(self) -> bool {
+        matches!(self, Self::Found | Self::ForwardingShim)
+    }
+}
+
+/// Result of probing one binary name. Paths are local host facts; callers
+/// decide whether to show them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryProbe {
+    pub reason: BinaryProbeReason,
+    /// The file that was found (for a shim, the shim itself).
+    pub path: Option<PathBuf>,
+    /// The executable a forwarding shim unwraps to.
+    pub target: Option<PathBuf>,
+}
+
+impl BinaryProbe {
+    fn reason(reason: BinaryProbeReason, path: Option<PathBuf>) -> Self {
+        Self {
+            reason,
+            path,
+            target: None,
+        }
+    }
+
+    /// Whether the adapter can launch the binary.
+    #[must_use]
+    pub const fn available(&self) -> bool {
+        self.reason.available()
+    }
+}
+
+/// Probe one named harness from [`PROBED_HARNESS_BINARIES`] on the process
+/// `PATH`, or `None` for an unknown name. Runs no subprocess.
+#[must_use]
+pub fn probe_harness(harness: &str) -> Option<BinaryProbe> {
+    let (_, bin) = PROBED_HARNESS_BINARIES
+        .iter()
+        .find(|(name, _)| *name == harness)?;
+    let probe = probe_binary(bin);
+    if harness == "agy" {
+        // Mirrors `AgyHarness::available`: Linux only, and bubblewrap must exist.
+        if !cfg!(target_os = "linux") {
+            return Some(BinaryProbe {
+                reason: BinaryProbeReason::UnsupportedPlatform,
+                target: None,
+                ..probe
+            });
+        }
+        if probe.available() && !probe_binary("bwrap").available() {
+            return Some(BinaryProbe {
+                reason: BinaryProbeReason::SandboxUnavailable,
+                ..probe
+            });
+        }
+    }
+    Some(probe)
+}
+
+/// Probe `bin` on the process `PATH`. See [`probe_binary_with`].
+#[must_use]
+pub fn probe_binary(bin: &str) -> BinaryProbe {
+    probe_binary_with(bin, None)
+}
+
+/// Probe `bin` on `path` (or the process `PATH` when `None`) with the lookup
+/// and launch rules of [`vyane_core::binaries`]. Runs no subprocess: it only
+/// inspects files and, for Windows batch files, parses them.
+#[must_use]
+pub fn probe_binary_with(bin: &str, path: Option<&OsStr>) -> BinaryProbe {
+    if bin.is_empty() {
+        return BinaryProbe::reason(BinaryProbeReason::NotFound, None);
+    }
+    let process_path = if path.is_none() {
+        std::env::var_os("PATH")
+    } else {
+        None
+    };
+    let search = path.or(process_path.as_deref());
+    let Some(found) = resolve_executable_with(bin, search) else {
+        return probe_unlaunchable(bin, search);
+    };
+    if !(IS_WINDOWS && is_batch_path(&found)) {
+        return BinaryProbe::reason(BinaryProbeReason::Found, Some(found));
+    }
+    let argv = [
+        found.to_string_lossy().into_owned(),
+        PROBE_UNSAFE_ARGUMENT.to_owned(),
+    ];
+    match launch_argv(&argv) {
+        Ok(launched)
+            if launched
+                .first()
+                .is_some_and(|p| !is_batch_path(Path::new(p))) =>
+        {
+            BinaryProbe {
+                reason: BinaryProbeReason::ForwardingShim,
+                path: Some(found),
+                target: launched.first().map(PathBuf::from),
+            }
+        }
+        _ => BinaryProbe::reason(BinaryProbeReason::BatchWrapperRefused, Some(found)),
+    }
+}
+
+fn is_batch_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
+/// Classify a name that has no launchable match.
+fn probe_unlaunchable(bin: &str, search: Option<&OsStr>) -> BinaryProbe {
+    let reason = if IS_WINDOWS {
+        BinaryProbeReason::ScriptWrapperOnly
+    } else {
+        BinaryProbeReason::NotExecutable
+    };
+    let candidates: Vec<PathBuf> = if has_path_separator(bin) {
+        unlaunchable_candidates(Path::new(bin))
+    } else {
+        search_dirs(search)
+            .into_iter()
+            .flat_map(|dir| unlaunchable_candidates(&dir.join(bin)))
+            .collect()
+    };
+    match candidates.into_iter().find(|candidate| candidate.is_file()) {
+        Some(found) => BinaryProbe::reason(reason, Some(found)),
+        None => BinaryProbe::reason(BinaryProbeReason::NotFound, None),
+    }
+}
+
+fn unlaunchable_candidates(base: &Path) -> Vec<PathBuf> {
+    let mut out = vec![base.to_path_buf()];
+    if IS_WINDOWS {
+        out.extend(WINDOWS_SCRIPT_WRAPPER_EXTENSIONS.iter().map(|ext| {
+            let mut name = OsString::from(base.as_os_str());
+            name.push(".");
+            name.push(ext);
+            PathBuf::from(name)
+        }));
+    }
+    out
+}
+
+/// Directories `which` would search: absolute entries only on Windows, every
+/// non-empty entry on POSIX.
+fn search_dirs(search: Option<&OsStr>) -> Vec<PathBuf> {
+    let Some(search) = search else {
+        return Vec::new();
+    };
+    std::env::split_paths(search)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .filter(|dir| !IS_WINDOWS || dir.is_absolute() || dir.has_root())
+        .collect()
+}
 
 /// Whether `bin` is present and executable on this machine.
 ///
@@ -137,5 +367,136 @@ mod tests {
             resolve_executable_with(&plain.to_string_lossy(), Some(&path_os)),
             Some(cmd)
         );
+    }
+
+    #[test]
+    fn probed_harness_table_matches_each_adapter_default_binary() {
+        let defaults = [
+            (
+                "claude-code",
+                format!("{:?}", crate::ClaudeCodeHarness::new()),
+            ),
+            ("codex-cli", format!("{:?}", crate::CodexCliHarness::new())),
+            (
+                "cursor-cli",
+                format!("{:?}", crate::CursorCliHarness::new()),
+            ),
+            (
+                "grok-build",
+                format!("{:?}", crate::GrokBuildHarness::new()),
+            ),
+            ("agy", format!("{:?}", crate::AgyHarness::new())),
+            ("opencode", format!("{:?}", crate::OpencodeHarness::new())),
+            ("kimi-code", format!("{:?}", crate::KimiCodeHarness::new())),
+            ("codebuddy", format!("{:?}", crate::CodebuddyHarness::new())),
+        ];
+        assert_eq!(defaults.len(), PROBED_HARNESS_BINARIES.len());
+        for (harness, debug) in defaults {
+            let (_, bin) = PROBED_HARNESS_BINARIES
+                .iter()
+                .find(|(name, _)| *name == harness)
+                .unwrap();
+            assert!(
+                debug.contains(&format!("bin: {bin:?}")),
+                "{harness} adapter does not default to {bin}: {debug}"
+            );
+            let kind = vyane_core::HarnessKind::from(harness);
+            assert!(kind.is_supported_cli(), "{harness}");
+        }
+        assert!(probe_harness("codex-app-server").is_none());
+        assert!(probe_harness("not-a-harness").is_none());
+    }
+
+    #[test]
+    fn probe_reports_not_found_for_missing_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_os = OsString::from(dir.path());
+        let probe = probe_binary_with("vyane-probe-missing", Some(&path_os));
+        assert_eq!(probe.reason, BinaryProbeReason::NotFound);
+        assert!(!probe.available());
+        assert_eq!(probe.path, None);
+        assert_eq!(
+            probe_binary_with("", Some(&path_os)).reason,
+            BinaryProbeReason::NotFound
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_distinguishes_executable_from_non_executable_on_posix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("probe-tool");
+        fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
+        let path_os = OsString::from(dir.path());
+
+        let probe = probe_binary_with("probe-tool", Some(&path_os));
+        assert_eq!(probe.reason, BinaryProbeReason::NotExecutable);
+        assert_eq!(probe.path.as_deref(), Some(script.as_path()));
+        assert!(!probe.available());
+
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let probe = probe_binary_with("probe-tool", Some(&path_os));
+        assert_eq!(probe.reason, BinaryProbeReason::Found);
+        assert_eq!(probe.path.as_deref(), Some(script.as_path()));
+        assert!(probe.available());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn probe_applies_windows_launch_rules_without_running_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let path_os = OsString::from(dir.path());
+        let marker = dir.path().join("ran");
+
+        let exe = dir.path().join("direct-tool.exe");
+        fs::write(&exe, b"not a real program").unwrap();
+        let probe = probe_binary_with("direct-tool", Some(&path_os));
+        assert_eq!(probe.reason, BinaryProbeReason::Found);
+        assert_eq!(probe.path.as_deref(), Some(exe.as_path()));
+
+        let real = dir.path().join("real-tool.exe");
+        fs::write(&real, b"not a real program either").unwrap();
+        let shim = dir.path().join("shim-tool.cmd");
+        fs::write(&shim, "@\"%~dp0real-tool.exe\" %*\r\n").unwrap();
+        let probe = probe_binary_with("shim-tool", Some(&path_os));
+        assert_eq!(probe.reason, BinaryProbeReason::ForwardingShim);
+        assert!(probe.available());
+        assert_eq!(probe.path.as_deref(), Some(shim.as_path()));
+        assert_eq!(
+            probe
+                .target
+                .map(|target| target.to_string_lossy().to_ascii_lowercase()),
+            Some(real.to_string_lossy().to_ascii_lowercase())
+        );
+
+        let batch = dir.path().join("batch-tool.cmd");
+        fs::write(
+            &batch,
+            format!("@echo off\r\necho ran>\"{}\"\r\n", marker.display()),
+        )
+        .unwrap();
+        let probe = probe_binary_with("batch-tool", Some(&path_os));
+        assert_eq!(probe.reason, BinaryProbeReason::BatchWrapperRefused);
+        assert!(!probe.available());
+
+        let ps1 = dir.path().join("script-tool.ps1");
+        fs::write(&ps1, "Write-Output ran\r\n").unwrap();
+        let probe = probe_binary_with("script-tool", Some(&path_os));
+        assert_eq!(probe.reason, BinaryProbeReason::ScriptWrapperOnly);
+        assert_eq!(probe.path.as_deref(), Some(ps1.as_path()));
+        assert!(!probe.available());
+
+        assert!(!marker.exists(), "the probe executed a candidate");
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn agy_probe_reports_unsupported_platform_off_linux() {
+        let probe = probe_harness("agy").unwrap();
+        assert_eq!(probe.reason, BinaryProbeReason::UnsupportedPlatform);
+        assert!(!probe.available());
     }
 }

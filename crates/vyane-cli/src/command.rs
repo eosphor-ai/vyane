@@ -359,8 +359,12 @@ async fn run_check(config_path: Option<PathBuf>, args: CheckArgs) -> Result<Exit
         }
     };
 
+    let harness_probe = args
+        .probe_harnesses
+        .then(|| vyane_service::probe_harness_binaries(args.show_paths));
+
     if args.json {
-        return Ok(print_check_json(&loaded));
+        return Ok(print_check_json(&loaded, harness_probe.as_ref()));
     }
 
     let file_entries = loaded
@@ -483,12 +487,28 @@ async fn run_check(config_path: Option<PathBuf>, args: CheckArgs) -> Result<Exit
     let permissions = vyane_service::check_permissions(&loaded.config);
     crate::output::print_permission_check(&permissions);
 
+    if let Some(probe) = harness_probe.as_ref() {
+        print!("{}", crate::output::format_check_harness_probe(probe));
+    }
+
     Ok(ExitCode::SUCCESS)
 }
 
+/// `vyane check --json --probe-harnesses`: the static report plus a
+/// top-level `harnesses` object. Without the flag the report is printed alone.
+#[derive(serde::Serialize)]
+struct CheckJsonWithHarnesses<'a> {
+    #[serde(flatten)]
+    report: &'a vyane_service::ConfigCheckReport,
+    harnesses: &'a HarnessProbeReport,
+}
+
+type HarnessProbeReport =
+    std::collections::BTreeMap<&'static str, vyane_service::HarnessProbeCheck>;
+
 // Keep JSON on the existing bounded, allowlisted static path. In particular,
 // never serialize LoadedConfig or forward a config loader's source error.
-fn print_check_json(loaded: &LoadedConfig) -> ExitCode {
+fn print_check_json(loaded: &LoadedConfig, harnesses: Option<&HarnessProbeReport>) -> ExitCode {
     use vyane_service::{DIAGNOSTIC_MAX_OUTPUT_BYTES, DiagnosticError, DiagnosticErrorKind};
     let report = match vyane_service::check_config(loaded) {
         Ok(report) => report,
@@ -499,7 +519,14 @@ fn print_check_json(loaded: &LoadedConfig) -> ExitCode {
             return print_check_json_error(kind);
         }
     };
-    match serde_json::to_string(&report) {
+    let json = match harnesses {
+        None => serde_json::to_string(&report),
+        Some(harnesses) => serde_json::to_string(&CheckJsonWithHarnesses {
+            report: &report,
+            harnesses,
+        }),
+    };
+    match json {
         Ok(json) if json.len() <= DIAGNOSTIC_MAX_OUTPUT_BYTES => {
             println!("{json}");
             ExitCode::SUCCESS

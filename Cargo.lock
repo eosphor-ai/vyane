@@ -2570,6 +2570,7 @@ name = "vyane-agent"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "criterion",
  "fs4",
  "getrandom 0.4.3",
  "libc",
@@ -2581,6 +2582,7 @@ dependencies = [
  "thiserror",
  "uuid",
  "vyane-core",
+ "vyane-store",
 ]
 
 [[package]]
@@ -2699,6 +2701,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
+ "criterion",
  "rusqlite",
  "rustix",
  "serde",
@@ -2710,6 +2713,7 @@ dependencies = [
  "tokio-util",
  "uuid",
  "vyane-core",
+ "vyane-store",
 ]
 
 [[package]]
@@ -2805,6 +2809,7 @@ name = "vyane-message"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "criterion",
  "fs4",
  "getrandom 0.4.3",
  "libc",
@@ -2816,6 +2821,7 @@ dependencies = [
  "thiserror",
  "uuid",
  "vyane-core",
+ "vyane-store",
 ]
 
 [[package]]

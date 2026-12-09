@@ -265,3 +265,150 @@ fn lock_timeout_returns_within_one_second() {
     assert!(!stdout.contains("没有人在线"));
     assert!(!stderr.contains("没有人在线"));
 }
+
+fn presence_json(table: &str, command: &str, now: &str, extra: &[&str]) -> Value {
+    let mut args = vec!["presence", command, "--path", table, "--json", "--now", now];
+    args.extend_from_slice(extra);
+    json_ok(&args)
+}
+
+#[test]
+fn hook_flags_and_checkout_alias_follow_the_session_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let table = path_arg(&dir.path().join("presence.json"));
+    let started = presence_json(
+        &table,
+        "checkin",
+        "1000",
+        &[
+            "--session",
+            "alpha",
+            "--session-start",
+            "--pid",
+            "4242",
+            "--activity",
+            "busy",
+            "--activity-ts",
+            "999.5",
+        ],
+    );
+    assert_eq!(started["written"], true);
+    assert_eq!(started["agent"]["activity"], "busy");
+    assert_eq!(started["agent"]["activity_ts"], 999.5);
+    assert_eq!(started["agent"]["pid"], 4242);
+
+    // An empty activity keeps the stored one.
+    let kept = presence_json(
+        &table,
+        "checkin",
+        "1001",
+        &["--session", "alpha", "--activity", ""],
+    );
+    assert_eq!(kept["written"], true);
+
+    let listed = presence_json(&table, "list", "1002", &["--all"]);
+    assert_eq!(listed["count"], 1);
+    let row = &listed["agents"][0];
+    assert_eq!(row["session_id"], "alpha");
+    assert_eq!(row["activity"], "busy");
+    assert_eq!(row["activity_ts"], 999.5);
+    assert_eq!(row["pid"], 4242);
+
+    let checkout = presence_json(&table, "checkout", "1003", &["--session", "alpha"]);
+    assert_eq!(checkout["removed"], true);
+
+    // A hook that fires after the session ended must not bring it back, even
+    // when its own clock reads later than the checkout.
+    let late = presence_json(
+        &table,
+        "checkin",
+        "1010",
+        &["--session", "alpha", "--activity", "idle", "--pid", "4242"],
+    );
+    assert_eq!(late["written"], false);
+    assert_eq!(late["blocked_by_leave"], true);
+    let after_late = presence_json(&table, "list", "1011", &["--all"]);
+    assert_eq!(after_late["count"], 0);
+
+    let restarted = presence_json(
+        &table,
+        "checkin",
+        "1020",
+        &["--session", "alpha", "--session-start"],
+    );
+    assert_eq!(restarted["written"], true);
+    let after_restart = presence_json(&table, "list", "1021", &["--all"]);
+    assert_eq!(after_restart["count"], 1);
+    assert_eq!(after_restart["agents"][0]["pid"], Value::Null);
+}
+
+#[test]
+fn checkin_and_checkout_keep_keys_they_do_not_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("presence.json");
+    fs::write(
+        &path,
+        r#"{
+  "agents": {
+    "alpha": {"session_id": "alpha", "card": "c-1", "status": "s-1", "first_seen": 900,
+              "start_ts": 900, "last_checkin": 1000, "device": "box-a",
+              "proc_starttime": 12345, "extra_obj": {"nested": [1, 2]}},
+    "beta": {"session_id": "beta", "start_ts": 950, "last_checkin": 1000, "color": "teal"},
+    "gamma": {"session_id": "gamma", "start_ts": 950, "last_checkin": 1000, "note": "kept"}
+  },
+  "ended_sessions": {"omega": 800.5},
+  "process_owners": {"4242": ["alpha", 12345]},
+  "schema_hint": 3
+}"#,
+    )
+    .unwrap();
+    let before: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let table = path_arg(&path);
+
+    let checked = presence_json(
+        &table,
+        "checkin",
+        "1010",
+        &["--session", "alpha", "--pid", "4242", "--activity", "idle"],
+    );
+    assert_eq!(checked["written"], true);
+    let left = presence_json(&table, "checkout", "1020", &["--session", "beta"]);
+    assert_eq!(left["removed"], true);
+
+    let after: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for key in ["ended_sessions", "process_owners", "schema_hint"] {
+        assert_eq!(after[key], before[key], "top-level key {key}");
+    }
+    assert_eq!(after["agents"]["gamma"], before["agents"]["gamma"]);
+    assert!(after["agents"].get("beta").is_none());
+    let alpha_before = before["agents"]["alpha"].as_object().unwrap();
+    let alpha_after = after["agents"]["alpha"].as_object().unwrap();
+    for (key, value) in alpha_before {
+        if key != "last_checkin" {
+            assert_eq!(&alpha_after[key], value, "session field {key}");
+        }
+    }
+    assert_eq!(alpha_after["pid"], 4242);
+    assert_eq!(alpha_after["activity"], "idle");
+    assert_eq!(alpha_after["activity_ts"], 1010.0);
+}
+
+#[test]
+fn unknown_activity_is_a_usage_error_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("presence.json");
+    let table = path_arg(&path);
+    let output = run(&[
+        "presence",
+        "checkin",
+        "--path",
+        &table,
+        "--session",
+        "alpha",
+        "--activity",
+        "working",
+    ]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(text(&output.stderr).contains("expected busy, idle"));
+    assert!(!path.exists());
+}
