@@ -35,6 +35,7 @@ use crate::cli::{
     WorkflowSubmitArgs,
 };
 use crate::daemon_client::DaemonWorkflowClient;
+use crate::dispatch_input::TargetSelection;
 use crate::output::{BroadcastJson, BroadcastRow, DurableTaskStatusJson, RunJson, TaskRow};
 use crate::task::proc::{
     IdentityCheck, SIGKILL, SIGTERM, pgid_of, process_birth_fingerprint, process_group_alive,
@@ -568,8 +569,11 @@ impl vyane_kernel::ExecutorFactory for ExplicitAssemblerFactory {
     }
 }
 
-fn explicit_harness_flag_rejection(args: &DispatchArgs) -> Option<ExitCode> {
-    if args.resume.is_some() && args.target.trim().eq_ignore_ascii_case("auto") {
+fn explicit_harness_flag_rejection(
+    args: &DispatchArgs,
+    selection: &TargetSelection,
+) -> Option<ExitCode> {
+    if args.resume.is_some() && selection.is_auto() {
         // A native handle belongs to one harness; routing could pick another.
         report_input_error(
             args.events.is_some(),
@@ -580,7 +584,7 @@ fn explicit_harness_flag_rejection(args: &DispatchArgs) -> Option<ExitCode> {
     if !args.allow_explicit_harness {
         return None;
     }
-    let message = if args.target.trim().eq_ignore_ascii_case("auto") {
+    let message = if selection.is_auto() {
         "--allow-explicit-harness cannot be combined with --target auto"
     } else if args.detach {
         "--allow-explicit-harness cannot be combined with --detach"
@@ -704,8 +708,20 @@ fn finish_foreground_dispatch(
     Ok(exit_for_completed_dispatch(status, &persistence))
 }
 
-async fn run_dispatch(config_path: Option<PathBuf>, args: DispatchArgs) -> Result<ExitCode> {
-    if let Some(code) = explicit_harness_flag_rejection(&args) {
+async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> Result<ExitCode> {
+    let selection = match TargetSelection::from_flags(
+        args.target.as_deref(),
+        args.provider.as_deref(),
+        args.model.as_deref(),
+        args.profile.as_deref(),
+    ) {
+        Ok(selection) => selection,
+        Err(error) => {
+            report_input_error(args.events.is_some(), &format!("{error:#}"));
+            return Ok(ExitCode::from(2));
+        }
+    };
+    if let Some(code) = explicit_harness_flag_rejection(&args, &selection) {
         return Ok(code);
     }
     let rules_request = match resolve_rules_manifest_request(
@@ -716,6 +732,16 @@ async fn run_dispatch(config_path: Option<PathBuf>, args: DispatchArgs) -> Resul
         Ok(request) => request,
         Err(error) => {
             report_input_error(args.events.is_some(), &format!("{error:#}"));
+            return Ok(ExitCode::from(2));
+        }
+    };
+    // The task is read here, in the submitting process, even for `--detach`:
+    // the worker receives it inside the private request envelope and never
+    // reads this process's standard input.
+    let task_text = match crate::dispatch_input::resolve_task(args.task.take()) {
+        Ok(task) => task,
+        Err(error) => {
+            report_input_error(args.events.is_some(), &error.to_string());
             return Ok(ExitCode::from(2));
         }
     };
@@ -731,8 +757,9 @@ async fn run_dispatch(config_path: Option<PathBuf>, args: DispatchArgs) -> Resul
         .and_then(|loaded| {
             // Build once so auto-routing sees the exact labels/task that the kernel
             // will record. Explicit selectors pass through the same plan boundary.
+            let selector = selection.selector(&loaded)?;
             let mut task = vyane_service::build_task_spec(
-                args.task.clone(),
+                task_text.clone(),
                 args.workdir.clone(),
                 args.sandbox.into(),
                 args.system.clone(),
@@ -754,7 +781,7 @@ async fn run_dispatch(config_path: Option<PathBuf>, args: DispatchArgs) -> Resul
             task.native_resume = args.resume.clone();
             let plan = vyane_service::plan_dispatch_with(
                 &loaded,
-                &args.target,
+                &selector,
                 &mut task,
                 args.quota_snapshot.as_deref(),
             )?;
@@ -843,14 +870,17 @@ async fn run_dispatch(config_path: Option<PathBuf>, args: DispatchArgs) -> Resul
             .map(|bound| TargetSnapshot::from_bound(bound, &loaded.config))
             .collect::<Result<Vec<_>>>()?;
         let mut frozen = args;
-        frozen.target = plan.selector;
         frozen.system = task.system.clone();
         frozen.label = task
             .labels
             .iter()
             .map(|(key, value)| format!("{key}={value}"))
             .collect();
-        return spawn_detached_dispatch(config_path, frozen, target_snapshot, prepared);
+        let request = DetachedRequest {
+            task: task_text,
+            target: plan.selector,
+        };
+        return spawn_detached_dispatch(config_path, frozen, request, target_snapshot, prepared);
     }
 
     let mode = DispatchOutputMode::from_args(&args);
@@ -1054,6 +1084,12 @@ async fn run_dispatch_streaming(
     }
 }
 
+/// The task text and resolved target selector a detached run is frozen with.
+struct DetachedRequest {
+    task: String,
+    target: String,
+}
+
 /// Freeze the dispatch request into a one-shot in-memory envelope and spawn a
 /// detached worker to run it. Prints the run id and returns without waiting.
 ///
@@ -1064,6 +1100,7 @@ async fn run_dispatch_streaming(
 fn spawn_detached_dispatch(
     config_path: Option<PathBuf>,
     args: DispatchArgs,
+    request: DetachedRequest,
     target_snapshot: Vec<TargetSnapshot>,
     prepared: vyane_kernel::PreparedDispatch,
 ) -> Result<ExitCode> {
@@ -1072,8 +1109,8 @@ fn spawn_detached_dispatch(
     let store = SqliteTaskStore::open(storage.task_metadata_db_path())
         .context("open durable task metadata store")?;
     let run_id = uuid::Uuid::now_v7().to_string();
-    let task_digest = vyane_kernel::task_digest(&args.task);
-    let target_key = args.target.clone();
+    let task_digest = vyane_kernel::task_digest(&request.task);
+    let target_key = request.target.clone();
     let created = store.create(
         LOCAL_TASK_OWNER,
         NewTask {
@@ -1087,8 +1124,8 @@ fn spawn_detached_dispatch(
     )?;
     let job = JobSpec {
         run_id: run_id.clone(),
-        task: args.task,
-        target: args.target,
+        task: request.task,
+        target: request.target,
         workdir: args.workdir,
         sandbox: vyane_core::Sandbox::from(args.sandbox).into(),
         system: args.system,
@@ -3015,7 +3052,7 @@ fn watch_durable_cancel_request(
     });
 }
 
-async fn run_broadcast(config_path: Option<PathBuf>, args: BroadcastArgs) -> Result<ExitCode> {
+async fn run_broadcast(config_path: Option<PathBuf>, mut args: BroadcastArgs) -> Result<ExitCode> {
     let rules_request = match resolve_rules_manifest_request(
         args.rules_manifest.as_deref(),
         std::env::var_os(RULES_MANIFEST_ENV),
@@ -3026,6 +3063,16 @@ async fn run_broadcast(config_path: Option<PathBuf>, args: BroadcastArgs) -> Res
             eprintln!(
                 "{}",
                 crate::output::format_config_error_line(&format!("{error:#}"))
+            );
+            return Ok(ExitCode::from(2));
+        }
+    };
+    let task_text = match crate::dispatch_input::resolve_task(args.task.take()) {
+        Ok(task) => task,
+        Err(error) => {
+            eprintln!(
+                "{}",
+                crate::output::format_config_error_line(&error.to_string())
             );
             return Ok(ExitCode::from(2));
         }
@@ -3056,7 +3103,7 @@ async fn run_broadcast(config_path: Option<PathBuf>, args: BroadcastArgs) -> Res
     };
     let json = args.json;
     let compare = args.compare;
-    let mut task = task_from_broadcast(args)?;
+    let mut task = task_from_broadcast(task_text, args)?;
     vyane_service::validate_user_routing_labels(&task.labels)?;
     let runtime = if let Some((manifest_path, explicit_target)) = rules_request {
         let rules_target = explicit_target.as_deref().unwrap_or(DEFAULT_RULES_TARGET);
@@ -4197,9 +4244,9 @@ async fn list_workflows(args: crate::cli::WorkflowListArgs) -> Result<ExitCode> 
     Ok(ExitCode::SUCCESS)
 }
 
-fn task_from_broadcast(args: BroadcastArgs) -> Result<TaskSpec> {
+fn task_from_broadcast(task: String, args: BroadcastArgs) -> Result<TaskSpec> {
     vyane_service::build_task_spec(
-        args.task,
+        task,
         args.workdir,
         args.sandbox.into(),
         args.system,

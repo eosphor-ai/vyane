@@ -603,6 +603,80 @@ async fn detached_auto_route_freezes_profile_effort_and_labels() {
     assert_eq!(records[0]["labels"]["routing.effort"], "low");
 }
 
+/// `--detach` with the task on standard input: the submitter reads it, freezes
+/// it into the private request envelope, and the worker runs that exact text
+/// against the target the `--provider`/`--model` spelling resolved to. The
+/// worker never reads the submitter's standard input, so the submitter returns
+/// and the task text stays out of the task directory and metadata database.
+// MockServer-backed detached CLI fixtures use two workers so delayed or
+// concurrent wire paths stay schedulable under suite load.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detach_reads_stdin_task_in_the_submitter() {
+    let server = MockServer::start().await;
+    mock_openai_delayed(&server, "stdin detached", Duration::ZERO).await;
+    let config_dir = common::private_tempdir();
+    let data_dir = common::private_tempdir();
+    let config = write_config(&config_dir, &config_for(&server));
+    const TASK_CANARY: &str = "DETACH-STDIN-TASK-CANARY-90b3";
+
+    let output = vyane()
+        .env("VYANE_CLI_TEST_KEY", "sk-test")
+        .env("VYANE_DATA_DIR", data_dir.path())
+        .env_remove("VYANE_RULES_MANIFEST")
+        .arg("--config")
+        .arg(&config)
+        .args(["dispatch", "-p", "test", "-m", "test-model", "--detach"])
+        .write_stdin(format!("{TASK_CANARY}\n"))
+        .timeout(Duration::from_secs(30))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let id = String::from_utf8(output)
+        .expect("utf8 id")
+        .trim()
+        .to_string();
+    let status = poll_until_terminal(data_dir.path(), &id, Duration::from_secs(15));
+    assert_eq!(status["state"], "succeeded");
+
+    let requests = server.received_requests().await.expect("received requests");
+    assert_eq!(requests.len(), 1);
+    let body = String::from_utf8_lossy(&requests[0].body);
+    assert!(
+        body.contains(TASK_CANARY),
+        "worker did not run the stdin task"
+    );
+    let body: Value = serde_json::from_slice(&requests[0].body).expect("request json");
+    assert_eq!(body["model"], "test-model");
+
+    let records = ledger_records(data_dir.path());
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["target"]["provider"], "test");
+    assert_eq!(records[0]["target"]["model"], "test-model");
+    #[cfg(unix)]
+    {
+        assert_private_request_absent(data_dir.path(), &id, &[TASK_CANARY]);
+        assert_task_database_excludes(data_dir.path(), &[TASK_CANARY]);
+    }
+
+    // Empty standard input is refused in the submitter before any task row.
+    let empty_data_dir = common::private_tempdir();
+    vyane()
+        .env("VYANE_CLI_TEST_KEY", "sk-test")
+        .env("VYANE_DATA_DIR", empty_data_dir.path())
+        .env_remove("VYANE_RULES_MANIFEST")
+        .arg("--config")
+        .arg(&config)
+        .args(["dispatch", "--target", "review", "--detach", "-"])
+        .write_stdin("")
+        .timeout(Duration::from_secs(30))
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("is empty"));
+    assert_no_task_dir(empty_data_dir.path());
+}
+
 // MockServer-backed detached CLI fixtures use two workers so delayed or
 // concurrent wire paths stay schedulable under suite load.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

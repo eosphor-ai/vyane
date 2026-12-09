@@ -131,6 +131,11 @@ struct ToolResultBody<'a> {
 struct ResultBody<'a> {
     run_id: &'a str,
     status: vyane_core::RunStatus,
+    /// Convenience copy of `target.provider`, so a reader of the final line
+    /// does not need to descend into `target`.
+    provider: &'a str,
+    /// Convenience copy of `target.model`.
+    model: &'a str,
     target: &'a Target,
     #[serde(skip_serializing_if = "Option::is_none")]
     output: Option<&'a str>,
@@ -159,6 +164,8 @@ pub(crate) fn emit_outcome(outcome: &DispatchOutcome) {
         ResultBody {
             run_id: &record.run_id,
             status: record.status,
+            provider: record.target.provider.as_str(),
+            model: record.target.model.as_str(),
             target: &record.target,
             output: outcome.output.as_deref(),
             usage: record.usage.as_ref(),
@@ -175,13 +182,23 @@ pub(crate) fn emit_outcome(outcome: &DispatchOutcome) {
 #[derive(Serialize)]
 struct ErrorBody<'a> {
     message: &'a str,
+    /// The same text as `message`, under the field name a failed `result`
+    /// uses, so a reader of the final line can check `error` either way.
+    error: &'a str,
     /// Process exit status that follows this event.
     exit_code: u8,
 }
 
 /// Emit the terminal `error` event for a failure that left no run record.
 pub(crate) fn emit_error(message: &str, exit_code: u8) {
-    emit("error", ErrorBody { message, exit_code });
+    emit(
+        "error",
+        ErrorBody {
+            message,
+            error: message,
+            exit_code,
+        },
+    );
 }
 
 #[cfg(test)]
@@ -209,6 +226,7 @@ mod tests {
             kind: "error",
             body: ErrorBody {
                 message: "bad target",
+                error: "bad target",
                 exit_code: 2,
             },
         };
@@ -218,5 +236,6 @@ mod tests {
         assert_eq!(value["type"], "error");
         assert_eq!(value["exit_code"], 2);
         assert_eq!(value["message"], "bad target");
+        assert_eq!(value["error"], "bad target");
     }
 }

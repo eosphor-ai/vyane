@@ -56,6 +56,42 @@ workdirs and sandboxes above read-only are rejected before daemon contact. This 
 workflow control, not general task, board, collaboration, or multi-principal
 MCP parity.
 
+## Task input and target shortcuts
+
+`vyane dispatch` and `vyane broadcast` take the task as the `TASK` argument.
+Omit it, or pass `-`, to read the task from standard input instead:
+
+```sh
+git diff | vyane dispatch --target review
+cat prompt.md | vyane broadcast --targets fast,careful -
+```
+
+Standard input is read only when it is not a terminal, up to 4 MiB (the same
+bound the MCP `vyane_dispatch` and `vyane_broadcast` tools apply to `task`),
+and must be valid UTF-8. The text is used as read, trailing newline included.
+Each of these exits 2 before anything runs: standard input is a terminal (the
+command does not wait for typed input), the input is empty or only whitespace,
+it exceeds the limit, or it is not UTF-8. With `--detach`, the submitting
+process reads the task and hands it to the background worker inside the
+private request envelope; the worker never reads the submitter's standard
+input.
+
+`dispatch` also accepts three spellings of an explicit `--target`. Each
+resolves to exactly the selector shown, so run records, rules-manifest
+matching and detached runs are the same as with `--target`:
+
+| flags | same as |
+|-------|---------|
+| `--provider P --model M` (`-p P -m M`) | `--target P/M` |
+| `--provider P` | `--target P/<default_model of P>`; exits 2 when P has no `default_model` |
+| `--provider auto` | `--target auto` |
+| `--profile N` | `--target profile:N` |
+
+`--target`, `--provider` and `--profile` are mutually exclusive, `--model`
+requires `--provider`, and one of the three is required: there is no implicit
+`auto`. A provider id containing `/` is refused. `-w` and `-t` are short for
+`--workdir` and `--timeout` on both commands.
+
 ## Machine-readable dispatch events
 
 `vyane dispatch ... --events ndjson` prints one JSON event per stdout line
