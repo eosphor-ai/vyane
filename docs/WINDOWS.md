@@ -95,17 +95,29 @@ CLI contracts. The platform split in source is:
   `OrphanReapPolicy`, `VYANE_ACP_JOB`). Closing a kill-on-close `JobObject`
   reaps remaining descendants after the direct child exits unless
   `VYANE_ACP_JOB=0` opts into stopping only the direct child.
-- `vyane task cancel` does not terminate a Windows worker.
-  `kill_exact_process_by_fingerprint` is not on this path. A durable SQLite
-  record is checked with `verify_controller_identity` (the recorded birth
-  fingerprint). A legacy status file is checked with `verify_identity` (start
-  time, not that fingerprint). Nested-harness cleanup uses
-  `verify_controller_identity` as well. After a match, those paths call
-  `signal_group`. Off Unix, `signal_group` and `signal_process` are empty:
-  they do not deliver a signal. Windows cancellation that actually kills a
-  detached task is not implemented.
-- The only production call of `kill_exact_process_by_fingerprint` is
-  `vyane daemon stop`. The fingerprint form is
+- `vyane task cancel` terminates a Windows worker recorded in the durable
+  SQLite store. The record is first checked with `verify_controller_identity`
+  (the recorded birth fingerprint); a mismatched fingerprint is refused, the
+  row becomes `interrupted` (`control_unavailable`), the command exits
+  nonzero, and no process is terminated. After a match the canceller writes
+  `cancelling`. Windows has no SIGTERM, so the detached worker polls its own
+  durable row (`watch_durable_cancel_request`) and cancels its dispatch when
+  it reads `cancelling` under its executor epoch; it then settles `cancelled`
+  and exits. If the worker has not exited after the grace period, or the row
+  was already terminal while the worker still runs, the canceller re-verifies
+  the identity and calls `signal_verified_controller`, which on Windows is
+  `kill_exact_process_by_fingerprint` on the recorded pid. Descendants are
+  never killed by numeric pid: harness children live in a kill-on-close
+  `JobObject` owned by the worker, so they end when it does. Detached CLI
+  harness runs are still refused on Windows before spawn ("durable harness
+  lifecycle control requires a Unix start gate"), so the Windows worker that
+  reaches this path is a direct-HTTP dispatch. A legacy status file is
+  checked with `verify_identity` (start time, not a birth fingerprint) and is
+  not terminated on Windows: off Unix, `signal_group` and `signal_process`
+  are empty and do not deliver a signal.
+- Production calls of `kill_exact_process_by_fingerprint` are `vyane daemon
+  stop` and `vyane task cancel` (through `signal_verified_controller`). The
+  fingerprint form is
   `windows:<boot id>:<creation FILETIME>`. A mismatched boot id or creation
   time does not kill. `process_birth_fingerprint` records that identity.
   On non-Windows hosts the function returns false and does not kill.
