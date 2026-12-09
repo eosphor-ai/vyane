@@ -14,7 +14,8 @@ use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_SUCCESS, GetLastError, HANDLE, STILL_ACTIVE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_SUCCESS, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+    SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
 use windows_sys::Win32::System::JobObjects::{
@@ -365,6 +366,26 @@ fn open_running(pid: u32) -> Result<OwnedHandle, ProcError> {
         Ok(false) => Err(not_found(format!("process {pid} has exited"))),
         Err(error) => Err(error),
     }
+}
+
+/// Clear `HANDLE_FLAG_INHERIT` on one handle of this process.
+///
+/// Only the flag in this process's handle table changes; the handle stays
+/// open and owned by its current owner, and the caller's own parent is not
+/// affected. A null or `INVALID_HANDLE_VALUE` standard handle (no stream
+/// attached) is skipped.
+pub(crate) fn clear_handle_inherit(handle: RawHandle) -> io::Result<()> {
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Ok(());
+    }
+    // SAFETY: `handle` is a live handle borrowed from a standard stream for the
+    // duration of this call. SetHandleInformation neither closes it nor takes
+    // ownership; it only updates this process's inheritance flag.
+    let ok = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn open_process(pid: u32, access: u32) -> Result<OwnedHandle, ProcError> {

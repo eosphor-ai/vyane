@@ -54,7 +54,7 @@ use std::sync::OnceLock;
 #[cfg(windows)]
 #[allow(
     unsafe_code,
-    reason = "Win32 job, process, registry, and console calls have no safe wrapper in this workspace. POSIX passthrough and the decision helpers stay in this module."
+    reason = "Win32 job, process, handle-inheritance, registry, and console calls have no safe wrapper in this workspace. POSIX passthrough and the decision helpers stay in this module."
 )]
 mod win;
 
@@ -817,6 +817,48 @@ pub fn boot_id() -> Result<Option<String>, ProcError> {
     #[cfg(not(windows))]
     {
         Err(unsupported("use the platform boot id reader on POSIX"))
+    }
+}
+
+/// Stop children created from now on from inheriting this process's standard
+/// input, output, and error handles.
+///
+/// Windows `CreateProcess` with handle inheritance (which `std::process`
+/// always requests) hands every inheritable handle of the parent to the
+/// child, not only the handles chosen for the child's stdio. A process whose
+/// own stdout is a caller's pipe therefore leaks that pipe into a background
+/// child, and the caller does not see EOF until the child exits. Call this
+/// before spawning a process that must outlive the caller's pipes.
+///
+/// This clears `HANDLE_FLAG_INHERIT` on the three standard handles of this
+/// process only. A child configured with an inherited stdio stream still gets
+/// it: `std::process` duplicates the chosen handles for each spawn. Null or
+/// invalid standard handles are skipped. Every handle is attempted; the first
+/// failure is returned.
+///
+/// On POSIX this is a no-op: Rust opens descriptors close-on-exec and a
+/// spawned child's descriptors 0 to 2 are replaced by its configured stdio.
+pub fn disinherit_standard_handles() -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle as _;
+
+        let handles = [
+            io::stdin().as_raw_handle(),
+            io::stdout().as_raw_handle(),
+            io::stderr().as_raw_handle(),
+        ];
+        let mut first_error = None;
+        for handle in handles {
+            if let Err(error) = win::clear_handle_inherit(handle) {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
     }
 }
 
