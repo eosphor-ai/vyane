@@ -1967,6 +1967,193 @@ fn detached_task_status_exits_zero_when_persistence_succeeds() {
         .stderr(predicate::str::contains("persistence failed").not());
 }
 
+/// Liveness of a worker pid the test just read from its own running task row.
+fn worker_pid_alive(pid: i32) -> bool {
+    #[cfg(unix)]
+    {
+        unix_pid_alive(pid)
+    }
+    #[cfg(windows)]
+    {
+        vyane_core::proc::pid_running(i64::from(pid)).unwrap_or(false)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Cleans up after [`detach_releases_captured_stdio_while_worker_runs`] when an
+/// assertion fails: kills the exact submitter child this test spawned, then
+/// cancels every task in the test's private data dir through `task cancel`
+/// (which only terminates a worker whose recorded birth fingerprint matches).
+struct DetachedSubmitCleanup {
+    data_dir: std::path::PathBuf,
+    submitter: Option<std::process::Child>,
+    armed: bool,
+}
+
+impl Drop for DetachedSubmitCleanup {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.submitter.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if !self.armed {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(self.data_dir.join("tasks")) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let id = entry.file_name().to_string_lossy().into_owned();
+            let _ = std::process::Command::new(assert_cmd::cargo::cargo_bin("vyane"))
+                .env("VYANE_DATA_DIR", &self.data_dir)
+                .args(["task", "cancel", &id])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+/// `--detach` hands the run to a background worker, so a caller that captures
+/// the submitter's stdout and stderr through pipes (`$(vyane dispatch
+/// --detach …)`, a pipeline, a parent reading to EOF) must see both pipes close
+/// as soon as the submitter exits. The worker must not hold any of the
+/// submitter's stdio handles; it is still running (its target answers only
+/// after 90 s) when the caller reaches EOF.
+// Detached long-delay MockServer fixtures need independent Tokio workers so
+// the delayed target stays schedulable while the parent CLI returns/cancels.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detach_releases_captured_stdio_while_worker_runs() {
+    use std::io::Read as _;
+    use std::process::Stdio;
+
+    // Generous for a loaded machine, far below the target delay: a submitter
+    // whose pipes are held by the worker reaches EOF only when the worker exits.
+    const SUBMIT_BUDGET: Duration = Duration::from_secs(30);
+    const TARGET_DELAY: Duration = Duration::from_secs(90);
+
+    let server = MockServer::start().await;
+    mock_openai_delayed(&server, "never delivered", TARGET_DELAY).await;
+    let config_dir = common::private_tempdir();
+    let data_dir = common::private_tempdir();
+    let config = write_config(&config_dir, &config_for(&server));
+
+    let started = Instant::now();
+    let mut submitter = std::process::Command::new(assert_cmd::cargo::cargo_bin("vyane"))
+        .env("VYANE_CLI_TEST_KEY", "sk-test")
+        .env("VYANE_DATA_DIR", data_dir.path())
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "dispatch",
+            "hold no stdio",
+            "--target",
+            "review",
+            "--detach",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn detached dispatch");
+    let stdout = submitter.stdout.take().expect("stdout pipe");
+    let stderr = submitter.stderr.take().expect("stderr pipe");
+    let mut cleanup = DetachedSubmitCleanup {
+        data_dir: data_dir.path().to_path_buf(),
+        submitter: Some(submitter),
+        armed: true,
+    };
+
+    let (sender, receiver) = std::sync::mpsc::channel();
+    for (name, mut pipe) in [
+        ("stdout", Box::new(stdout) as Box<dyn std::io::Read + Send>),
+        ("stderr", Box::new(stderr)),
+    ] {
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            let _ = sender.send((name, bytes));
+        });
+    }
+    drop(sender);
+
+    let mut captured_stdout = Vec::new();
+    let mut captured_stderr = Vec::new();
+    for _ in 0..2 {
+        let remaining = SUBMIT_BUDGET.saturating_sub(started.elapsed());
+        let (name, bytes) = receiver.recv_timeout(remaining).unwrap_or_else(|_| {
+            panic!(
+                "captured submitter stdio did not reach EOF within {SUBMIT_BUDGET:?}; \
+                 the detached worker still holds an inherited stdio handle"
+            )
+        });
+        if name == "stdout" {
+            captured_stdout = bytes;
+        } else {
+            captured_stderr = bytes;
+        }
+    }
+    let eof_after = started.elapsed();
+
+    let mut submitter = cleanup.submitter.take().expect("submitter child");
+    let status = loop {
+        if let Some(status) = submitter.try_wait().expect("poll submitter") {
+            break status;
+        }
+        if started.elapsed() >= SUBMIT_BUDGET {
+            cleanup.submitter = Some(submitter);
+            panic!("submitter did not exit within {SUBMIT_BUDGET:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        status.success(),
+        "detached dispatch failed: {}",
+        String::from_utf8_lossy(&captured_stderr)
+    );
+    let id = String::from_utf8(captured_stdout)
+        .expect("utf8 id")
+        .trim()
+        .to_string();
+    assert!(!id.is_empty(), "expected a run id on captured stdout");
+
+    // The worker is alive after the caller already saw EOF, so EOF did not
+    // wait on the worker's exit.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let pid = loop {
+        if let Some(status) = task_status_json(data_dir.path(), &id)
+            && status["state"] == "running"
+            && let Some(pid) = status["controller"]["pid"].as_i64()
+        {
+            break pid as i32;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "worker never reached running; status = {:?}",
+            task_status_json(data_dir.path(), &id)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        worker_pid_alive(pid),
+        "worker pid {pid} must still be running after the caller reached EOF ({eof_after:?})"
+    );
+
+    vyane()
+        .env("VYANE_DATA_DIR", data_dir.path())
+        .args(["task", "cancel", &id])
+        .timeout(Duration::from_secs(60))
+        .assert()
+        .success();
+    cleanup.armed = false;
+}
+
 /// Windows `task cancel` acceptance against real detached workers. Windows has
 /// no SIGTERM and no POSIX process group, so graceful cancel goes through the
 /// durable `cancelling` state and forced cleanup terminates the exact recorded
@@ -2030,10 +2217,6 @@ mod windows_cancel {
 
     /// Submit a detached direct-HTTP dispatch whose upstream answer is delayed
     /// far beyond the test, then wait until its worker is running.
-    ///
-    /// stdout and stderr go to files: Windows `CreateProcess` hands every
-    /// inheritable handle of the submitting process to the detached worker, so
-    /// a captured stdout pipe would not reach EOF until the worker exits.
     fn spawn_running_worker(
         config_dir: &TempDir,
         data_dir: &TempDir,
@@ -2041,28 +2224,19 @@ mod windows_cancel {
         task: &str,
     ) -> DetachedWorker {
         let config = write_config(config_dir, &config_for(server));
-        let stdout_path = config_dir.path().join("dispatch.stdout");
-        let stderr_path = config_dir.path().join("dispatch.stderr");
-        let status = std::process::Command::new(assert_cmd::cargo::cargo_bin("vyane"))
+        let out = vyane()
             .env("VYANE_CLI_TEST_KEY", "sk-test")
             .env("VYANE_DATA_DIR", data_dir.path())
             .arg("--config")
             .arg(&config)
             .args(["dispatch", task, "--target", "review", "--detach"])
-            .stdin(std::process::Stdio::null())
-            .stdout(fs::File::create(&stdout_path).expect("create dispatch stdout"))
-            .stderr(fs::File::create(&stderr_path).expect("create dispatch stderr"))
-            .status()
-            .expect("run detached dispatch");
-        assert!(
-            status.success(),
-            "detached dispatch failed: {}",
-            fs::read_to_string(&stderr_path).unwrap_or_default()
-        );
-        let id = fs::read_to_string(&stdout_path)
-            .expect("read dispatch stdout")
-            .trim()
-            .to_string();
+            .timeout(Duration::from_secs(60))
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let id = String::from_utf8(out).expect("utf8 id").trim().to_string();
 
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
