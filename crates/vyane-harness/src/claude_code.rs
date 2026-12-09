@@ -145,6 +145,7 @@ impl ClaudeCodeHarness {
                         text: parsed.text,
                         native_session_id: parsed.native_session_id,
                         usage: parsed.usage,
+                        model: parsed.model,
                         exit_code: code,
                         duration: result.duration,
                     })

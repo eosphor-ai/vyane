@@ -726,10 +726,12 @@ fn classify_exit(
     if !parsed.error.is_empty() {
         return Err(VyaneError::new(ErrorKind::HarnessFailed, parsed.error));
     }
+    let model = parse_agy_metadata(&lines).model;
     Ok(HarnessOutcome {
         text: parsed.text,
         native_session_id: (!parsed.session_id.is_empty()).then_some(parsed.session_id),
         usage: parsed.usage,
+        model,
         exit_code: code,
         duration,
     })

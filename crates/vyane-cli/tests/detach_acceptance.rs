@@ -1321,13 +1321,15 @@ async fn cancel_finalizes_cancelled_and_kills_group() {
     assert!(pgid > 0, "worker must record a real pgid");
 
     // Cancel — SIGTERM group, wait for finalize; the worker's SIGTERM handler
-    // cancels the kernel so the run records `cancelled` and finalizes.
+    // cancels the kernel so the run records `cancelled` and finalizes. This
+    // call did the cancelling, so it must not say the task was "already"
+    // cancelled.
     vyane()
         .env("VYANE_DATA_DIR", data_dir.path())
         .args(["task", "cancel", &id])
         .assert()
         .success()
-        .stdout(predicate::str::contains("cancelled"));
+        .stdout(format!("{id} cancelled\n"));
 
     // Durable task metadata is cancelled.
     let status = task_status_json(data_dir.path(), &id).expect("status exists after cancel");
@@ -1356,6 +1358,14 @@ async fn cancel_finalizes_cancelled_and_kills_group() {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0]["status"], "cancelled");
     assert_eq!(records[0]["run_id"], ledger_run_id.as_str());
+
+    // Only a later call finds the task already terminal.
+    vyane()
+        .env("VYANE_DATA_DIR", data_dir.path())
+        .args(["task", "cancel", &id])
+        .assert()
+        .success()
+        .stdout(format!("{id} already cancelled\n"));
 }
 
 /// Exact Linux boot-id/start-ticks identity is authoritative and must not

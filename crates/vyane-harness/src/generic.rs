@@ -211,6 +211,7 @@ impl GenericCliHarness {
                         text: parsed.text,
                         native_session_id: None,
                         usage: None,
+                        model: None,
                         exit_code: code,
                         duration: result.duration,
                     })

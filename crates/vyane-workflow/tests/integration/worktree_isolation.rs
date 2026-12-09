@@ -1326,6 +1326,7 @@ impl Harness for RecordingHarness {
             text: format!("{}-out", self.model),
             native_session_id: None,
             usage: None,
+            model: None,
             exit_code: 0,
             duration: Duration::from_millis(1),
         })

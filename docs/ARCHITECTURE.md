@@ -490,6 +490,22 @@ recorded persistence is incomplete. A task with no persistence field is
 **unrecorded**: the query succeeds, the field is omitted, and the command does
 not exit 3 and does not claim the writes landed.
 
+For a task that ended unsuccessfully, `vyane task status` also reads the run
+ledger record named by `ledger_run_id` and shows why it failed: the last failed
+attempt's error class and message (or the record's top-level error), with
+credentials masked, best-effort masking of absolute paths (including `file://`
+URLs, quoted and JSON values, and paths with spaces where detectable), control
+and bidirectional formatting characters removed, and the text cut to 512
+characters. Text output adds `error:` and a `hint:` line pointing at
+the full record; `--json` adds an optional `failure_summary` object
+(`error_kind`, `message`, `ledger_run_id`) and leaves every other field as it
+was. A missing ledger record leaves the output unchanged.
+
+`vyane task cancel` prints `<id> cancelled` when its own request cancelled the
+task, `<id> already <state>` when the task was terminal before the call, and
+`<id> <state> before the cancellation took effect` when the run finished first.
+Exit codes are unchanged.
+
 Workflow and goal settlements do not record this field yet. Those completions
 stay unrecorded.
 
@@ -797,6 +813,7 @@ do not manufacture a record. Fields mirror `crates/vyane-core/src/run.rs`.
 | `session_id` | `Option<String>` | session this run belonged to / created |
 | `output_chars` | `Option<u64>` | length of the produced answer |
 | `error` | `Option<String>` | terminal error message on failure |
+| `effective_model` | `Option<String>` | model a CLI harness reported it used, when it names exactly one; `target.model` stays the requested model (empty = harness default) — never guessed |
 | `labels` | `BTreeMap<String,String>` | free-form labels copied from the task spec |
 
 Each `Attempt` records its own `target`, `transport`, `started_at`,

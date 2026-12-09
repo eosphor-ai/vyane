@@ -145,9 +145,32 @@ pub struct RunRecord {
     pub output_chars: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The model the CLI harness reported it actually used, when its result
+    /// envelope says so. `target.model` stays the requested model (empty when
+    /// the harness picked its own default); this is never guessed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_model: Option<String>,
     /// Free-form labels copied from the task spec.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub labels: std::collections::BTreeMap<String, String>,
+}
+
+/// Longest model id kept as [`RunRecord::effective_model`], in characters.
+pub const MAX_EFFECTIVE_MODEL_CHARS: usize = 128;
+
+/// A harness-reported model id fit to record as [`RunRecord::effective_model`]:
+/// non-empty, at most [`MAX_EFFECTIVE_MODEL_CHARS`] characters, and only
+/// printable non-whitespace characters. Anything else is left unrecorded
+/// rather than trimmed or repaired.
+#[must_use]
+pub fn bounded_effective_model(reported: Option<String>) -> Option<String> {
+    reported.filter(|model| {
+        !model.is_empty()
+            && model.chars().count() <= MAX_EFFECTIVE_MODEL_CHARS
+            && model
+                .chars()
+                .all(|ch| !ch.is_control() && !ch.is_whitespace())
+    })
 }
 
 fn default_owner() -> String {
@@ -173,6 +196,24 @@ pub struct RunQuery {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effective_model_is_kept_only_when_bounded_and_printable() {
+        let keep = |raw: &str| bounded_effective_model(Some(raw.to_owned()));
+        assert_eq!(keep("claude-model-1").as_deref(), Some("claude-model-1"));
+        let longest = "m".repeat(MAX_EFFECTIVE_MODEL_CHARS);
+        assert_eq!(keep(&longest), Some(longest.clone()));
+        for rejected in [
+            String::new(),
+            "m".repeat(MAX_EFFECTIVE_MODEL_CHARS + 1),
+            "model\u{1b}[31m".to_owned(),
+            "model\nnext".to_owned(),
+            "two words".to_owned(),
+        ] {
+            assert_eq!(keep(&rejected), None, "{rejected:?}");
+        }
+        assert_eq!(bounded_effective_model(None), None);
+    }
 
     #[test]
     fn usage_add_accumulates_every_field() {
@@ -255,6 +296,7 @@ mod tests {
             session_id: None,
             output_chars: Some(2),
             error: None,
+            effective_model: None,
             labels: Default::default(),
         };
         let json = serde_json::to_string(&rec).unwrap();

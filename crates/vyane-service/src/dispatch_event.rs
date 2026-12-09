@@ -195,6 +195,7 @@ mod tests {
             session_id: Some("CANARY_SESSION".into()),
             output_chars: Some(9),
             error: Some("CANARY_ERROR".into()),
+            effective_model: None,
             labels: BTreeMap::from([("CANARY_LABEL".into(), "CANARY_VALUE".into())]),
         }
     }

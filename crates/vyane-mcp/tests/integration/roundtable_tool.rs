@@ -397,3 +397,65 @@ async fn roundtable_deadlock_and_path_topic_stay_structured_and_redacted() -> an
     handle.await??;
     Ok(())
 }
+
+/// A participant on a provider with no HTTP endpoint would run through a CLI
+/// harness. Roundtable refuses it before any turn instead.
+#[tokio::test]
+async fn harness_backed_participant_is_refused_before_any_turn() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let server = StanceServer::start(Script::Support).await;
+    let config = root.path().join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+            [providers.local]
+            base_url = "{}"
+            auth_style = "bearer"
+            protocol = "openai_chat"
+            default_model = "model-a"
+
+            [providers.cli]
+            base_url = ""
+            auth_style = "x_api_key"
+            protocol = "anthropic_messages"
+            default_model = ""
+
+            [profiles.default]
+            provider = "local"
+            model = "model-a"
+
+            [profiles.cli]
+            provider = "cli"
+            protocol = "anthropic_messages"
+            harness = "claude-code"
+            model = ""
+            "#,
+            server.base_url
+        ),
+    )?;
+    let loaded = vyane_service::load_config(Some(&config))?;
+    let service = VyaneService::from_loaded_with_paths(
+        loaded,
+        StoragePaths::from_data_dir(root.path().join("data")),
+    )?;
+    let (client, handle) = connect(service).await?;
+
+    let (payload, _) = call(
+        &client,
+        json!({ "task": "ship it", "targets": ["ada=local/model-a", "grace=cli/sonnet"] }),
+    )
+    .await?;
+    assert_eq!(payload["status"], "error", "{payload}");
+    assert_eq!(payload["error"]["code"], "invalid_argument", "{payload}");
+    assert_eq!(
+        payload["error"]["message"],
+        vyane_service::ROUNDTABLE_HARNESS_PARTICIPANT
+    );
+    assert_eq!(server.hits(), 0, "a refused roundtable must not dispatch");
+    assert!(!root.path().join("data").join("ledger.jsonl").exists());
+
+    client.cancel().await?;
+    handle.await??;
+    Ok(())
+}

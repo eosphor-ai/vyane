@@ -103,11 +103,56 @@ pub fn duration_ms(record: &RunRecord) -> i64 {
     (record.finished_at - record.started_at).num_milliseconds()
 }
 
+/// Human text for an empty model: a CLI harness picked its own default.
+pub const HARNESS_DEFAULT_MODEL: &str = "(harness default)";
+
+/// Human `provider/model` for a run. An empty model reads
+/// `(harness default)`, with the model the harness reported in the same
+/// parentheses when the run recorded one.
 pub fn target_selector(record: &RunRecord) -> String {
-    format!("{}/{}", record.target.provider, record.target.model)
+    let model = record.target.model.as_str();
+    if !model.is_empty() {
+        return format!("{}/{}", record.target.provider, model);
+    }
+    match record.effective_model.as_deref() {
+        Some(effective) => format!(
+            "{}/(harness default: {})",
+            record.target.provider,
+            terminal_safe(effective)
+        ),
+        None => format!("{}/{HARNESS_DEFAULT_MODEL}", record.target.provider),
+    }
 }
 
+/// Human target label, as [`vyane_core::Target`]'s `Display` but with an
+/// empty model shown as `(harness default)`.
+pub fn format_target_label(target: &vyane_core::Target) -> String {
+    if !target.model.as_str().is_empty() {
+        return target.to_string();
+    }
+    match &target.harness {
+        Some(harness) => format!(
+            "{}/{HARNESS_DEFAULT_MODEL} via {} ({})",
+            target.provider, harness, target.protocol
+        ),
+        None => format!(
+            "{}/{HARNESS_DEFAULT_MODEL} ({})",
+            target.provider, target.protocol
+        ),
+    }
+}
+
+/// Short display form of a run id for one-line human output.
+///
+/// Run ids are UUIDv7, whose leading hex digits are a millisecond timestamp:
+/// a prefix repeats for every run started within about a minute. The last
+/// group (12 hex digits) is the random tail, so it tells runs apart. Ids that
+/// are not hyphenated UUIDs keep their first 8 characters. No command takes a
+/// short id as input; use the full id from `--json` output.
 pub fn short_run_id(run_id: &str) -> &str {
+    if run_id.len() == 36 && uuid::Uuid::try_parse(run_id).is_ok() {
+        return &run_id[24..];
+    }
     run_id.get(..8).unwrap_or(run_id)
 }
 
@@ -442,6 +487,25 @@ pub fn format_task_final_state_line(id: &str, state: &str) -> String {
 /// already settled; no further control needed).
 pub fn format_task_already_state_line(id: &str, state: impl std::fmt::Display) -> String {
     format!("{} already {}", terminal_safe(id), state)
+}
+
+/// Human `task cancel` for a task this call asked to cancel: `<id> cancelled`
+/// when the request took effect, otherwise the terminal state the run reached
+/// before it did.
+pub fn format_task_cancel_settled_line(
+    id: &str,
+    cancelled: bool,
+    state: impl std::fmt::Display,
+) -> String {
+    if cancelled {
+        format!("{} cancelled", terminal_safe(id))
+    } else {
+        format!(
+            "{} {} before the cancellation took effect",
+            terminal_safe(id),
+            state
+        )
+    }
 }
 
 /// Human `vyane daemon start` when a live daemon is already owned.
@@ -2132,6 +2196,15 @@ pub fn format_check_provider_line(
     )
 }
 
+/// Human `vyane check` profile body for a chain with an explicit-only CLI
+/// harness, which a plain dispatch refuses.
+pub fn format_check_explicit_only_profile_body(body: &str) -> String {
+    format!(
+        "{body} [explicit-only: dispatch it alone in the foreground with --allow-explicit-harness; \
+         never used by auto routing, failover, broadcast or --detach]"
+    )
+}
+
 /// Human `vyane check` one profile row (resolved chain or warning).
 pub fn format_check_profile_line(name: &str, body: &str) -> String {
     format!("  {}: {}\n", terminal_safe(name), terminal_safe(body))
@@ -2566,6 +2639,10 @@ pub struct DurableTaskStatusJson<'a> {
     #[serde(flatten)]
     pub task: &'a TaskRecord,
     pub log_tail: &'a [String],
+    /// Redacted reason an unsuccessful run failed, read from its run ledger
+    /// record. Absent when the run succeeded or no record was found.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_summary: Option<&'a TaskFailureSummary>,
 }
 
 fn task_duration(row_ms: Option<i64>) -> String {
@@ -2623,9 +2700,209 @@ pub fn print_task_table(rows: &[TaskRow]) {
     print!("{}", format_task_table(rows));
 }
 
+/// Longest failure message `task status` prints, in characters.
+pub const TASK_FAILURE_MESSAGE_MAX_CHARS: usize = 512;
+
+/// Text that replaces an absolute filesystem path in a failure summary.
+const REDACTED_PATH: &str = "[path]";
+
+/// Why a detached run failed, read back from its run ledger record.
+///
+/// The message is redacted ([`sanitize_failure_message`]): credentials are
+/// masked, absolute paths get best-effort masking, control and bidirectional
+/// formatting characters are removed, and the length is bounded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TaskFailureSummary {
+    /// The run's error class (for example `harness_failed`), when an attempt
+    /// recorded one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<&'static str>,
+    pub message: String,
+    /// The run ledger record this summary was read from.
+    pub ledger_run_id: String,
+}
+
+impl TaskFailureSummary {
+    /// Summary of an unsuccessful run, from its last failed attempt or else
+    /// its top-level error. `None` for a successful run or a record that
+    /// carries no error text.
+    #[must_use]
+    pub fn from_run(record: &RunRecord) -> Option<Self> {
+        if record.status == RunStatus::Success {
+            return None;
+        }
+        let attempt = record
+            .attempts
+            .iter()
+            .rev()
+            .find_map(|attempt| match &attempt.outcome {
+                vyane_core::AttemptOutcome::Err { kind, message, .. } => Some((*kind, message)),
+                vyane_core::AttemptOutcome::Ok => None,
+            });
+        let (error_kind, raw) = match (attempt, record.error.as_ref()) {
+            (Some((kind, message)), _) => (Some(kind.as_str()), message.as_str()),
+            (None, Some(error)) => (None, error.as_str()),
+            (None, None) => return None,
+        };
+        let message = sanitize_failure_message(raw);
+        (!message.is_empty()).then(|| Self {
+            error_kind,
+            message,
+            ledger_run_id: record.run_id.clone(),
+        })
+    }
+}
+
+/// Redact and bound a run failure message for display.
+///
+/// Credentials go through [`vyane_core::text::redact_credentials`]. Paths get
+/// best-effort masking as `[path]`: absolute and home-relative forms (`/a/b`,
+/// `~/a`, `~user/a`, `C:\a`, `\a\b`, `\server\share`) and `file://` URLs,
+/// including inside quotes, JSON string values and after a `key=` or
+/// `--flag=` prefix, which is kept. A path with spaces is masked through the
+/// following words while they still look like path segments. This is not a
+/// guarantee that no host detail survives. Control and bidirectional
+/// formatting characters become spaces, whitespace runs collapse, and the
+/// result is cut to [`TASK_FAILURE_MESSAGE_MAX_CHARS`] characters.
+#[must_use]
+pub fn sanitize_failure_message(raw: &str) -> String {
+    let redacted = vyane_core::text::redact_credentials(raw);
+    let cleaned: String = redacted
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || is_bidi_control(ch) {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let mut words: Vec<String> = Vec::new();
+    // Whether the last masked path ran to the end of its word, so a following
+    // word may still belong to it (a path containing spaces).
+    let mut open_path = false;
+    for word in cleaned.split_whitespace() {
+        if open_path && is_path_continuation(word) {
+            let end = word.find(PATH_TERMINATORS).unwrap_or(word.len());
+            let rest = &word[end..];
+            if !rest.is_empty()
+                && let Some(last) = words.last_mut()
+            {
+                last.push_str(rest);
+                open_path = false;
+            }
+            continue;
+        }
+        let (masked, open) = mask_paths_in_word(word);
+        open_path = open;
+        words.push(masked);
+    }
+    let joined = words.join(" ");
+    if joined.chars().count() <= TASK_FAILURE_MESSAGE_MAX_CHARS {
+        return joined;
+    }
+    let mut cut: String = joined
+        .chars()
+        .take(TASK_FAILURE_MESSAGE_MAX_CHARS.saturating_sub(3))
+        .collect();
+    cut.push_str("...");
+    cut
+}
+
+/// Characters that end a path inside a word (quotes, brackets, separators).
+const PATH_TERMINATORS: &[char] = &['"', '\'', '`', ')', ']', '>', '}', ',', ';', '|'];
+/// Characters after which a path may start inside a word.
+const PATH_LEADERS: &[char] = &['"', '\'', '`', '(', '[', '<', '{', '=', ':', ','];
+
+fn is_bidi_control(ch: char) -> bool {
+    matches!(ch, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Mask every path that starts at the beginning of `word` or right after a
+/// [`PATH_LEADERS`] character. Returns the masked word and whether the last
+/// path ran to the end of the word.
+fn mask_paths_in_word(word: &str) -> (String, bool) {
+    let mut out = String::with_capacity(word.len());
+    let mut open = false;
+    let mut index = 0;
+    let mut previous: Option<char> = None;
+    while index < word.len() {
+        let rest = &word[index..];
+        let at_start = previous.is_none_or(|ch| PATH_LEADERS.contains(&ch));
+        if at_start && starts_path(rest) {
+            let end = rest.find(PATH_TERMINATORS).unwrap_or(rest.len());
+            // A trailing `.` or `:` is sentence punctuation, not the path.
+            let path = rest[..end].trim_end_matches(['.', ':']);
+            out.push_str(REDACTED_PATH);
+            out.push_str(&rest[path.len()..end]);
+            open = end == rest.len() && path.len() == end;
+            index += end;
+            previous = rest[..end].chars().last();
+            continue;
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        open = false;
+        previous = Some(ch);
+        index += ch.len_utf8();
+    }
+    (out, open)
+}
+
+/// Whether `text` begins with something that looks like a host path.
+fn starts_path(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let file_url = text
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"));
+    // `//host` after a scheme is a URL authority, not a path.
+    let unix = text.starts_with('/') && !text.starts_with("//") && text[1..].contains('/');
+    let home = text.strip_prefix('~').is_some_and(|after| {
+        let user = after
+            .find(PATH_SEPARATORS)
+            .map_or("", |separator| &after[..separator]);
+        after.starts_with(PATH_SEPARATORS)
+            || (!user.is_empty()
+                && user
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-')))
+    });
+    let drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && PATH_SEPARATORS.contains(&char::from(bytes[2]));
+    let unc = text.starts_with(r"\\");
+    let root_relative = text.starts_with(BACKSLASH)
+        && bytes.get(1).is_some_and(u8::is_ascii_alphanumeric)
+        && text[1..].contains(BACKSLASH);
+    file_url || unix || home || drive || unc || root_relative
+}
+
+const BACKSLASH: char = '\\';
+const PATH_SEPARATORS: [char; 2] = ['/', BACKSLASH];
+
+/// Whether `word` reads as the next segment of a path that contained a space.
+fn is_path_continuation(word: &str) -> bool {
+    let segment = &word[..word.find(PATH_TERMINATORS).unwrap_or(word.len())];
+    !word.contains("://") && segment.contains(PATH_SEPARATORS)
+}
+
+#[cfg(test)]
+fn format_durable_task_status(task: &TaskRecord, log_tail: &[String]) -> String {
+    format_durable_task_status_with_failure(task, None, log_tail)
+}
+
 /// Human durable `task status` body. Surfaces durable `failure_code` as
 /// `failure: <snake_case>` only when set — no invented failure line when absent.
-pub fn format_durable_task_status(task: &TaskRecord, log_tail: &[String]) -> String {
+/// For an unsuccessful run it adds the redacted failure summary read from the
+/// run ledger (`error:`) and a pointer to the full record (`hint:`).
+pub fn format_durable_task_status_with_failure(
+    task: &TaskRecord,
+    failure: Option<&TaskFailureSummary>,
+    log_tail: &[String],
+) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::new();
@@ -2649,6 +2926,27 @@ pub fn format_durable_task_status(task: &TaskRecord, log_tail: &[String]) -> Str
     if let Some(code) = task.failure_code {
         let _ = writeln!(out, "failure:    {code}");
     }
+    if let Some(failure) = failure {
+        match failure.error_kind {
+            Some(kind) => {
+                let _ = writeln!(
+                    out,
+                    "error:      {kind}: {}",
+                    terminal_safe(&failure.message)
+                );
+            }
+            None => {
+                let _ = writeln!(out, "error:      {}", terminal_safe(&failure.message));
+            }
+        }
+        let _ = writeln!(
+            out,
+            "hint:       full run record: run_id {} in `vyane history --json --since {}`",
+            terminal_safe(&failure.ledger_run_id),
+            task.created_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        );
+    }
     if log_tail.is_empty() {
         let _ = writeln!(out, "log:        (empty)");
     } else {
@@ -2660,7 +2958,11 @@ pub fn format_durable_task_status(task: &TaskRecord, log_tail: &[String]) -> Str
     out
 }
 
-pub fn print_durable_task_status(task: &TaskRecord, log_tail: &[String]) {
+pub fn print_durable_task_status(
+    task: &TaskRecord,
+    failure: Option<&TaskFailureSummary>,
+    log_tail: &[String],
+) {
     // Kind-only pure task state/origin/kind on durable status print (WP-431/432).
     tracing::info!(
         state = task.state.as_str(),
@@ -2679,7 +2981,10 @@ pub fn print_durable_task_status(task: &TaskRecord, log_tail: &[String]) {
             format_task_failure_code_line(code)
         );
     }
-    print!("{}", format_durable_task_status(task, log_tail));
+    print!(
+        "{}",
+        format_durable_task_status_with_failure(task, failure, log_tail)
+    );
 }
 
 /// Human legacy detached `task status` body (status.json + displayed state).
@@ -2746,11 +3051,12 @@ mod tests {
     use vyane_harness::native::{NativeTurnStop, ToolInvocationStatus};
 
     use super::{
-        BroadcastRow, TaskRow, format_a2a_error_line, format_a2a_http_card_line,
-        format_a2a_http_listening_line, format_a2a_http_stream_artifact_line,
-        format_a2a_http_stream_status_line, format_a2a_http_task_line,
-        format_a2a_more_messages_line, format_adapter_failure_line, format_adapter_outcome_line,
-        format_adapter_transport_line, format_agent_completion_projection_status_line,
+        BroadcastRow, TASK_FAILURE_MESSAGE_MAX_CHARS, TaskFailureSummary, TaskRow,
+        format_a2a_error_line, format_a2a_http_card_line, format_a2a_http_listening_line,
+        format_a2a_http_stream_artifact_line, format_a2a_http_stream_status_line,
+        format_a2a_http_task_line, format_a2a_more_messages_line, format_adapter_failure_line,
+        format_adapter_outcome_line, format_adapter_transport_line,
+        format_agent_completion_projection_status_line,
         format_agent_completion_sink_observation_line,
         format_agent_completion_sink_transition_line, format_agent_execution_item_status_line,
         format_agent_execution_settlement_line, format_agent_executor_outcome_line,
@@ -2775,11 +3081,12 @@ mod tests {
         format_daemon_workflow_control_error_kind_line, format_daemon_workflow_view,
         format_delivery_status_line, format_dispatch_broadcast_error_line,
         format_dispatch_label_error_line, format_dispatch_stream_error_line,
-        format_durable_task_status, format_effort_line, format_empty_task_list_line,
-        format_error_kind_line_token, format_error_line, format_event_log_error_kind_line,
-        format_execution_backend_line, format_external_task_label_error_line,
-        format_goal_continuity_authority_error_kind_line, format_goal_continuity_mode_line,
-        format_goal_continuity_next_action_kind_line, format_goal_continuity_operator_command_line,
+        format_durable_task_status, format_durable_task_status_with_failure, format_effort_line,
+        format_empty_task_list_line, format_error_kind_line_token, format_error_line,
+        format_event_log_error_kind_line, format_execution_backend_line,
+        format_external_task_label_error_line, format_goal_continuity_authority_error_kind_line,
+        format_goal_continuity_mode_line, format_goal_continuity_next_action_kind_line,
+        format_goal_continuity_operator_command_line,
         format_goal_continuity_runner_error_kind_line, format_goal_continuity_signal_kind_line,
         format_goal_continuity_status_line, format_goal_continuity_step_status_line,
         format_goal_error_line, format_goal_event_kind_line, format_goal_next_action_kind_line,
@@ -2828,17 +3135,17 @@ mod tests {
         format_stream_route_error_line, format_stream_tool_use_line,
         format_stream_unsupported_fallback_line, format_takeover_approval_status_line,
         format_takeover_decision_line, format_takeover_run_status_line,
-        format_takeover_sandbox_line, format_task_already_cleanup_failed_line,
-        format_task_already_state_line, format_task_dispatch_failed_line,
-        format_task_dispatch_panicked_line, format_task_duplicate_runtime_dispatch_line,
-        format_task_failure_code_line, format_task_final_state_line,
-        format_task_init_cleanup_contended_line, format_task_init_cleanup_failed_line,
-        format_task_init_cleanup_read_failed_line, format_task_kind_line,
-        format_task_legacy_output_read_failed_line, format_task_metadata_error_line,
-        format_task_metadata_settlement_retry_line, format_task_origin_line,
-        format_task_output_artifact_failed_line, format_task_output_read_failed_line,
-        format_task_settlement_line, format_task_state_line, format_task_status,
-        format_task_store_error_kind_line, format_task_table,
+        format_takeover_sandbox_line, format_target_label, format_task_already_cleanup_failed_line,
+        format_task_already_state_line, format_task_cancel_settled_line,
+        format_task_dispatch_failed_line, format_task_dispatch_panicked_line,
+        format_task_duplicate_runtime_dispatch_line, format_task_failure_code_line,
+        format_task_final_state_line, format_task_init_cleanup_contended_line,
+        format_task_init_cleanup_failed_line, format_task_init_cleanup_read_failed_line,
+        format_task_kind_line, format_task_legacy_output_read_failed_line,
+        format_task_metadata_error_line, format_task_metadata_settlement_retry_line,
+        format_task_origin_line, format_task_output_artifact_failed_line,
+        format_task_output_read_failed_line, format_task_settlement_line, format_task_state_line,
+        format_task_status, format_task_store_error_kind_line, format_task_table,
         format_tool_chat_validation_error_kind_line, format_tool_invocation_status_line,
         format_web_search_context_size_line, format_worker_error_line,
         format_worker_gone_nested_cleanup_complete_line,
@@ -2850,7 +3157,7 @@ mod tests {
         format_workflow_state_line, format_workflow_step_cancelled_line,
         format_workflow_step_failed_line, format_workflow_step_skipped_line,
         format_workflow_step_started_line, format_workflow_step_succeeded_line,
-        format_workflow_submit_error_kind_line, format_workflow_summary,
+        format_workflow_submit_error_kind_line, format_workflow_summary, sanitize_failure_message,
         session_control_error_view, short_run_id, status_name, target_selector, terminal_safe,
         workflow_status_name,
     };
@@ -3205,6 +3512,7 @@ mod tests {
             session_id: None,
             output_chars: None,
             error: None,
+            effective_model: None,
             labels: Default::default(),
         }
     }
@@ -3280,6 +3588,206 @@ mod tests {
         assert!(text.contains(status_name(RunStatus::Error)), "{text}");
         assert!(text.contains("10ms"), "{text}");
         assert!(!text.contains('$'), "no cost when None:\n{text}");
+    }
+
+    #[test]
+    fn short_run_ids_tell_apart_runs_started_in_the_same_minute() {
+        // Two UUIDv7 ids generated in the same minute share their leading
+        // timestamp digits; the short form must still differ.
+        let first = "019bbbbb-1111-7aaa-8aaa-0123456789ab";
+        let second = "019bbbbb-2222-7bbb-9bbb-ba9876543210";
+        assert_eq!(&first[..8], &second[..8]);
+        assert_eq!(short_run_id(first), "0123456789ab");
+        assert_eq!(short_run_id(second), "ba9876543210");
+        assert_ne!(short_run_id(first), short_run_id(second));
+        // The line carries the distinguishing tail, not the shared prefix.
+        let mut record = sample_run_record(RunStatus::Success, 1);
+        record.run_id = first.into();
+        let line = format_record_line(&record);
+        assert!(line.starts_with("0123456789ab "), "{line}");
+        // Ids that are not UUIDs keep the old 8-character form.
+        assert_eq!(short_run_id("legacy-run-identifier"), "legacy-r");
+        assert_eq!(short_run_id("short"), "short");
+    }
+
+    #[test]
+    fn empty_harness_model_reads_harness_default_with_any_reported_model() {
+        let mut record = sample_run_record(RunStatus::Success, 1);
+        record.target.provider = ProviderId::new("claude-code");
+        record.target.harness = Some(HarnessKind::ClaudeCode);
+        record.target.model = ModelId::new("");
+        assert_eq!(target_selector(&record), "claude-code/(harness default)");
+        assert!(
+            format_record_line(&record).contains(" claude-code/(harness default) "),
+            "{}",
+            format_record_line(&record)
+        );
+        assert_eq!(
+            format_target_label(&record.target),
+            "claude-code/(harness default) via claude-code (openai_chat)"
+        );
+        record.effective_model = Some("model-\u{1b}x".into());
+        assert_eq!(
+            target_selector(&record),
+            "claude-code/(harness default: model-\\u{1b}x)"
+        );
+        // A requested model is shown as requested.
+        record.target.model = ModelId::new("sonnet");
+        assert_eq!(target_selector(&record), "claude-code/sonnet");
+        assert_eq!(
+            format_target_label(&record.target),
+            record.target.to_string()
+        );
+    }
+
+    #[test]
+    fn cancel_settled_line_distinguishes_this_call_from_an_earlier_terminal() {
+        assert_eq!(
+            format_task_cancel_settled_line("t1", true, "cancelled"),
+            "t1 cancelled"
+        );
+        assert_eq!(
+            format_task_cancel_settled_line("t1", false, "succeeded"),
+            "t1 succeeded before the cancellation took effect"
+        );
+        assert_eq!(
+            format_task_already_state_line("t1", "cancelled"),
+            "t1 already cancelled"
+        );
+    }
+
+    #[test]
+    fn failure_summary_redacts_paths_and_secrets_and_is_bounded() {
+        let raw = "claude-code exited with code 1: open /home/alice/project/x.rs failed; \
+                   C:\\Users\\Alice\\repo\\y.toml (\"~/secret/z\") token=sk-live-abcdefghijklmnop \
+                   \u{1b}[31mred";
+        let text = sanitize_failure_message(raw);
+        for leaked in ["alice", "Alice", "/home", "C:\\", "~/", "sk-live", "\u{1b}"] {
+            assert!(!text.contains(leaked), "leaked {leaked:?}: {text}");
+        }
+        assert!(
+            text.contains("claude-code exited with code 1: open [path] failed;"),
+            "{text}"
+        );
+        assert!(text.contains("(\"[path]\")"), "{text}");
+        let long = "word ".repeat(400);
+        let bounded = sanitize_failure_message(&long);
+        assert_eq!(bounded.chars().count(), TASK_FAILURE_MESSAGE_MAX_CHARS);
+        assert!(bounded.ends_with("..."));
+        // URLs and ordinary text are not paths.
+        assert_eq!(
+            sanitize_failure_message("invalid endpoint base URL https://api.example.invalid/v1"),
+            "invalid endpoint base URL https://api.example.invalid/v1"
+        );
+    }
+
+    #[test]
+    fn failure_summary_masks_path_forms_case_by_case() {
+        for (raw, expected) in [
+            // file:// URLs.
+            ("open file:///home/u/x failed", "open [path] failed"),
+            ("see <FILE://C:/Users/u/x>", "see <[path]>"),
+            // Paths inside JSON string values.
+            (
+                r#"bad {"cwd":"/home/u/p","n":1}"#,
+                r#"bad {"cwd":"[path]","n":1}"#,
+            ),
+            // The rest of a path that contains spaces.
+            (
+                r"cannot read C:\Users\John Smith\cfg.toml now",
+                "cannot read [path] now",
+            ),
+            (
+                r#"missing "C:\Program Files\Tool\bin\x.exe": gone"#,
+                r#"missing "[path]": gone"#,
+            ),
+            // Root-relative Windows and `~user` forms.
+            (r"under \Users\u\repo here", "under [path] here"),
+            ("in ~alice/notes and ~/x", "in [path] and [path]"),
+            // A `--flag=` or `key=` prefix stays.
+            ("ran --config=/a/b ok", "ran --config=[path] ok"),
+            ("path=/srv/data.", "path=[path]."),
+            // Ordinary words and URLs are left alone.
+            ("w/o and/or 3/4 /v1", "w/o and/or 3/4 /v1"),
+            (
+                "see https://example.invalid/a/b",
+                "see https://example.invalid/a/b",
+            ),
+        ] {
+            assert_eq!(sanitize_failure_message(raw), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn failure_summary_strips_bidi_controls_and_the_error_line_is_terminal_safe() {
+        let text = sanitize_failure_message("safe\u{202E}txt.exe \u{2066}x\u{2069} \u{200F}y");
+        for bidi in ['\u{202E}', '\u{2066}', '\u{2069}', '\u{200F}'] {
+            assert!(!text.contains(bidi), "{text:?}");
+        }
+        assert_eq!(text, "safe txt.exe x y");
+
+        let summary = TaskFailureSummary {
+            error_kind: Some("harness_failed"),
+            message: "say \u{7f}\u{e9}".into(),
+            ledger_run_id: "019bbbbb-1111-7aaa-8aaa-0123456789ab".into(),
+        };
+        let task = sample_durable_task(
+            vyane_task::TaskState::Failed,
+            Some(FailureCode::DispatchFailed),
+        );
+        let body = format_durable_task_status_with_failure(&task, Some(&summary), &[]);
+        let line = body
+            .lines()
+            .find(|line| line.starts_with("error:"))
+            .expect("error line");
+        assert!(!line.contains('\u{7f}'), "{line:?}");
+        assert_eq!(
+            line,
+            format!(
+                "error:      harness_failed: {}",
+                terminal_safe("say \u{7f}\u{e9}")
+            )
+        );
+    }
+
+    #[test]
+    fn failure_summary_uses_the_last_failed_attempt_and_skips_success() {
+        let mut record = sample_run_record(RunStatus::Error, 1);
+        assert_eq!(TaskFailureSummary::from_run(&record), None);
+        record.error = Some("error: top level /tmp/a/b".into());
+        let summary = TaskFailureSummary::from_run(&record).expect("failed run has a summary");
+        assert_eq!(summary.error_kind, None);
+        assert_eq!(summary.message, "error: top level [path]");
+        record.attempts.push(vyane_core::Attempt {
+            target: record.target.clone(),
+            transport: AdapterTransport::CliWrap,
+            started_at: record.started_at,
+            duration_ms: 1,
+            outcome: vyane_core::AttemptOutcome::Err {
+                kind: ErrorKind::HarnessFailed,
+                message: "harness said no".into(),
+                failed_over: false,
+            },
+        });
+        let summary = TaskFailureSummary::from_run(&record).expect("failed run has a summary");
+        assert_eq!(summary.error_kind, Some("harness_failed"));
+        assert_eq!(summary.message, "harness said no");
+        assert_eq!(summary.ledger_run_id, record.run_id);
+        let task = sample_durable_task(
+            vyane_task::TaskState::Failed,
+            Some(FailureCode::DispatchFailed),
+        );
+        let text = format_durable_task_status_with_failure(&task, Some(&summary), &[]);
+        assert!(
+            text.contains("error:      harness_failed: harness said no\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("run_id {}", record.run_id)),
+            "{text}"
+        );
+        record.status = RunStatus::Success;
+        assert_eq!(TaskFailureSummary::from_run(&record), None);
     }
 
     fn sample_target() -> Target {

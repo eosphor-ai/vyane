@@ -273,11 +273,12 @@ pub use roundtable::{
     MAX_ROUNDTABLE_ROLE_BYTES, MAX_ROUNDTABLE_TARGET_PART_BYTES, MAX_ROUNDTABLE_TOPIC_BYTES,
     MAX_ROUNDTABLE_TURN_TIMEOUT_SECS, MAX_SERVICE_ROUNDTABLE_PARTICIPANTS,
     MAX_SERVICE_ROUNDTABLE_ROUNDS, PARTICIPANT_UNAVAILABLE_REASON, ParticipantRunStatus,
-    ParticipantStatus, RoundTranscript, RoundtableConsensusState, RoundtableError,
-    RoundtableOutcome, RoundtableParticipant, RoundtablePriorBallot, RoundtableRequest,
-    RoundtableRequestError, RoundtableRunError, RoundtableRunner, RoundtableStance,
-    RoundtableTurnContext, RoundtableTurnExecutor, RoundtableTurnFault, RoundtableTurnProposal,
-    ServiceRoundtableExecutor, TurnRecord, UNUSABLE_OUTPUT_REASON,
+    ParticipantStatus, ROUNDTABLE_HARNESS_PARTICIPANT, RoundTranscript, RoundtableConsensusState,
+    RoundtableError, RoundtableOutcome, RoundtableParticipant, RoundtablePriorBallot,
+    RoundtableRequest, RoundtableRequestError, RoundtableRunError, RoundtableRunner,
+    RoundtableStance, RoundtableTurnContext, RoundtableTurnExecutor, RoundtableTurnFault,
+    RoundtableTurnProposal, ServiceRoundtableExecutor, TurnRecord, UNUSABLE_OUTPUT_REASON,
+    harness_backed_roundtable_participant,
 };
 pub use routing::{
     CallerExclusionPolicy, DispatchPlan, RouteParams, RouteResult, UnsupportedRequestEffort,
@@ -288,7 +289,7 @@ pub use routing::{
 };
 pub use rules::ServiceRulesConfig;
 pub use secret_hook::{RunCredentialOffer, RunSecretError, RunSecretLease};
-pub use selector::{resolve_target_chain, split_targets};
+pub use selector::{harness_backed_provider, resolve_target_chain, split_targets};
 pub use service::{
     BroadcastParams, DispatchParams, HarnessStreamParams, HistoryFilter, OwnerScopedService,
     PreparedHarnessDispatch, RUN_VIEW_SCHEMA, RunAttemptOutcomeView, RunAttemptView, RunView,

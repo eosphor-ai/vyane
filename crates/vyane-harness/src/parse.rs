@@ -22,6 +22,8 @@ pub(crate) struct Parsed {
     pub usage: Option<Usage>,
     pub is_error: bool,
     pub subtype: Option<String>,
+    /// The model the CLI reported it used; `None` unless it names exactly one.
+    pub model: Option<String>,
 }
 
 fn as_u64(v: Option<&Value>) -> u64 {
@@ -95,6 +97,20 @@ pub(crate) fn parse_claude_json(stdout: &str) -> Parsed {
         usage,
         is_error,
         subtype,
+        model: single_model_usage_key(obj.get("modelUsage")),
+    }
+}
+
+/// The model named by a Claude result envelope's `modelUsage` map, only when
+/// it names exactly one non-empty model. Several entries (for example a
+/// helper model next to the main one) are left unreported rather than
+/// guessed.
+fn single_model_usage_key(value: Option<&Value>) -> Option<String> {
+    let models = value?.as_object()?;
+    let mut keys = models.keys().filter(|key| !key.trim().is_empty());
+    match (keys.next(), keys.next()) {
+        (Some(model), None) => Some(model.clone()),
+        _ => None,
     }
 }
 
@@ -114,8 +130,10 @@ fn missing_claude_result(detail: &'static str) -> Parsed {
 /// and error status; preceding `assistant`/tool events are live telemetry and
 /// must not be returned as the final answer text.
 pub(crate) fn parse_claude_stream_json(stdout: &str) -> Parsed {
-    let mut terminal = None;
+    let mut terminal: Option<Parsed> = None;
     let mut last_assistant_text = None;
+    // The `system`/`init` event names the session's model.
+    let mut init_model = None;
 
     for line in stdout.lines() {
         let line = line.trim();
@@ -127,6 +145,10 @@ pub(crate) fn parse_claude_stream_json(stdout: &str) -> Parsed {
         };
         if event.get("type").and_then(Value::as_str) == Some("result") {
             terminal = Some(parse_claude_json(line));
+        } else if event.get("type").and_then(Value::as_str) == Some("system")
+            && event.get("subtype").and_then(Value::as_str) == Some("init")
+        {
+            init_model = nonempty_string(event.get("model"));
         } else if event.get("type").and_then(Value::as_str) == Some("assistant") {
             let text = event
                 .pointer("/message/content")
@@ -143,18 +165,22 @@ pub(crate) fn parse_claude_stream_json(stdout: &str) -> Parsed {
         }
     }
 
-    terminal.unwrap_or_else(|| {
-        let detail = last_assistant_text
-            .map(|text| text.chars().take(512).collect::<String>())
-            .map(|text| format!("; last assistant text: {text}"))
-            .unwrap_or_default();
-        Parsed {
-            text: format!("stream ended without a terminal result envelope{detail}"),
-            is_error: true,
-            subtype: Some("missing_result".to_string()),
-            ..Default::default()
+    if let Some(mut terminal) = terminal {
+        if init_model.is_some() {
+            terminal.model = init_model;
         }
-    })
+        return terminal;
+    }
+    let detail = last_assistant_text
+        .map(|text| text.chars().take(512).collect::<String>())
+        .map(|text| format!("; last assistant text: {text}"))
+        .unwrap_or_default();
+    Parsed {
+        text: format!("stream ended without a terminal result envelope{detail}"),
+        is_error: true,
+        subtype: Some("missing_result".to_string()),
+        ..Default::default()
+    }
 }
 
 /// Parse Codex `--json` JSONL events for the native session id and token usage.
@@ -279,6 +305,41 @@ mod tests {
         assert_eq!(u.input_tokens, 18); // 10 + 5 + 3
         assert_eq!(u.output_tokens, 7);
         assert_eq!(u.cached_input_tokens, Some(3));
+    }
+
+    #[test]
+    fn claude_json_reports_the_model_only_when_model_usage_names_one() {
+        let one = r#"{"result":"ok","modelUsage":{"claude-model-a":{"inputTokens":1}}}"#;
+        assert_eq!(
+            parse_claude_json(one).model.as_deref(),
+            Some("claude-model-a")
+        );
+        let two = r#"{"result":"ok","modelUsage":{"a":{},"b":{}}}"#;
+        assert_eq!(parse_claude_json(two).model, None);
+        for absent in [
+            r#"{"result":"ok"}"#,
+            r#"{"result":"ok","modelUsage":{}}"#,
+            r#"{"result":"ok","modelUsage":"x"}"#,
+        ] {
+            assert_eq!(parse_claude_json(absent).model, None, "{absent}");
+        }
+    }
+
+    #[test]
+    fn claude_stream_json_prefers_the_init_model() {
+        let out = concat!(
+            "{\"type\":\"system\",\"subtype\":\"init\",\"model\":\"init-model\"}\n",
+            "{\"type\":\"result\",\"result\":\"ok\",\"modelUsage\":{\"a\":{},\"b\":{}}}\n"
+        );
+        assert_eq!(
+            parse_claude_stream_json(out).model.as_deref(),
+            Some("init-model")
+        );
+        let no_init = "{\"type\":\"result\",\"result\":\"ok\",\"modelUsage\":{\"a\":{}}}\n";
+        assert_eq!(
+            parse_claude_stream_json(no_init).model.as_deref(),
+            Some("a")
+        );
     }
 
     #[test]

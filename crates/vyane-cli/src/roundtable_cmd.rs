@@ -68,6 +68,15 @@ async fn run_service(
             return Ok(ExitCode::from(2));
         }
     };
+    if let Some(participant) =
+        vyane_service::harness_backed_roundtable_participant(&loaded.config, &request.participants)
+    {
+        return fail_input(&format!(
+            "{} (participant `{}`); a CLI harness can be dispatched with `vyane dispatch --profile <name>`",
+            vyane_service::ROUNDTABLE_HARNESS_PARTICIPANT,
+            participant.id.trim().escape_default()
+        ));
+    }
     let service = match VyaneService::from_loaded(loaded) {
         Ok(service) => service,
         Err(error) => {
