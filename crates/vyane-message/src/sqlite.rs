@@ -291,14 +291,20 @@ impl SqliteMessageStore {
         normalize_timestamp(self.clock.now())
     }
 
-    /// Run a read on a pooled WAL connection after the current schema check:
-    /// the engine verifies `user_version`, then the full schema manifest is
-    /// revalidated whenever the database schema cookie differs from the one
-    /// last validated.
+    /// Run a read in one read transaction on a pooled WAL connection after the
+    /// current schema check: the engine verifies `user_version`, then the full
+    /// schema manifest is revalidated whenever the database schema cookie
+    /// differs from the one last validated.
     fn read<T>(&self, operation: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         self.engine.read(|connection| {
-            self.require_validated_schema(connection)?;
-            operation(connection)
+            // One read transaction per call: every statement of a multi-query
+            // read sees the same committed snapshot, even when a same-process
+            // write commits between two of its statements.
+            let snapshot = connection.transaction()?;
+            self.require_validated_schema(&snapshot)?;
+            let value = operation(&snapshot)?;
+            snapshot.commit()?;
+            Ok(value)
         })
     }
 
@@ -5389,6 +5395,43 @@ mod tests {
         // `memory` from `PRAGMA journal_mode = WAL`; strict readback must reject it.
         let memory_connection = Connection::open_in_memory().expect("open in-memory SQLite");
         assert!(vyane_store::enable_wal(&memory_connection).is_err());
+    }
+
+    #[test]
+    fn multi_statement_reads_see_one_snapshot_across_a_concurrent_commit() {
+        let directory = crate::test_support::private_tempdir();
+        let path = directory.path().join("snapshot.sqlite3");
+        let store = SqliteMessageStore::open(&path).expect("open message store");
+        let external = Connection::open(&path).expect("open external writer");
+        let count = |connection: &Connection| -> Result<i64> {
+            Ok(
+                connection.query_row("SELECT COUNT(*) FROM owner_event_sequences", [], |row| {
+                    row.get(0)
+                })?,
+            )
+        };
+
+        let (before, during) = store
+            .read(|connection| {
+                let before = count(connection)?;
+                external
+                    .execute(
+                        "INSERT INTO owner_event_sequences (owner, next_sequence) VALUES ('external', 2)",
+                        [],
+                    )
+                    .expect("commit a write between two statements of one read");
+                Ok((before, count(connection)?))
+            })
+            .expect("snapshot read");
+        assert_eq!(
+            during, before,
+            "one read call must not see a mid-call commit"
+        );
+        assert_eq!(
+            store.read(count).expect("next read"),
+            before + 1,
+            "the next read sees the committed row"
+        );
     }
 
     #[test]

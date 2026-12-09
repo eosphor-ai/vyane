@@ -48,8 +48,12 @@ pub struct SchemaSpec {
     /// (requiring post-migration sidecar validation), or `Ok(false)` if
     /// already at the current schema.
     pub migrate_and_validate: fn(&mut Connection, &Path) -> Result<bool>,
-    /// Fast schema version check run on reads and inside `BEGIN IMMEDIATE`
-    /// write transactions so an out-of-process schema upgrade fails closed.
+    /// Fast schema version check so an out-of-process schema upgrade fails
+    /// closed. The engine runs it before every [`SqliteEngine::read`] and
+    /// inside the `BEGIN IMMEDIATE` transaction of every
+    /// [`SqliteEngine::write`] batch. [`SqliteEngine::write_inline`] does not
+    /// run it: inline operations own their transaction and must check the
+    /// schema inside it themselves.
     pub require_current_schema: SchemaCheckFn,
 }
 
@@ -140,6 +144,44 @@ pub fn process_lifecycle_lock(path: &Path) -> Result<Arc<RwLock<()>>> {
     Ok(lookup_entry(&key).lifecycle)
 }
 
+/// Identity of the main database file the resident connections opened.
+///
+/// On Unix a database replaced at its path (for example by renaming a new
+/// file over it) keeps serving the old inode to open descriptors while other
+/// processes open the new file. Comparing `(dev, ino)` on every at-rest
+/// recheck makes the engine fail closed instead. Windows refuses to delete or
+/// replace a file SQLite holds open, so no identity is tracked there.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Result<FileIdentity> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let metadata = std::fs::symlink_metadata(path)?;
+    Ok(FileIdentity {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_COLD_READONLY_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_before_cold_readonly_lock_hook() {
+    if let Some(hook) = BEFORE_COLD_READONLY_LOCK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
+}
+
 struct SecurityMonitor {
     origin: Instant,
     recheck_interval_ms: u64,
@@ -174,7 +216,7 @@ impl SecurityMonitor {
         self.tainted.store(true, Ordering::Release);
     }
 
-    fn ensure_fresh(&self, path: &Path) -> Result<()> {
+    fn ensure_fresh(&self, validate: impl FnOnce() -> Result<()>) -> Result<()> {
         if !self.tainted.load(Ordering::Acquire) {
             let now = self.elapsed_ms();
             let last = self.last_validated_ms.load(Ordering::Acquire);
@@ -190,7 +232,7 @@ impl SecurityMonitor {
                 return Ok(());
             }
         }
-        match validate_path_strict(path) {
+        match validate() {
             Ok(()) => {
                 self.mark_validated();
                 Ok(())
@@ -333,8 +375,21 @@ impl Drop for BorrowedConnection<'_> {
                     *slot = WriterSlot::Idle(None);
                     engine.writer_cv.notify_all();
                 } else {
+                    // An operation that returns with a transaction still open
+                    // (for example after a failed rollback) must not leave it
+                    // on the shared writer: close the connection, which rolls
+                    // the transaction back, and reopen lazily on next use.
+                    let returned = match conn.take() {
+                        Some(connection) if connection.is_autocommit() => Some(connection),
+                        Some(connection) => {
+                            let _oc = acquire_mutex(&engine.open_close_lock);
+                            drop(connection);
+                            None
+                        }
+                        None => None,
+                    };
                     let mut slot = acquire_mutex(&engine.writer_slot);
-                    *slot = WriterSlot::Idle(conn.take());
+                    *slot = WriterSlot::Idle(returned);
                     engine.writer_cv.notify_all();
                 }
             }
@@ -346,7 +401,15 @@ impl Drop for BorrowedConnection<'_> {
                     }
                     engine.readers.discard();
                 } else if let Some(c) = conn.take() {
-                    engine.readers.checkin(c);
+                    if c.is_autocommit() {
+                        engine.readers.checkin(c);
+                    } else {
+                        {
+                            let _oc = acquire_mutex(&engine.open_close_lock);
+                            drop(c);
+                        }
+                        engine.readers.discard();
+                    }
                 }
             }
         }
@@ -417,6 +480,8 @@ pub struct SqliteEngine {
     writer_cv: Condvar,
     readers: ReaderPool,
     security: SecurityMonitor,
+    #[cfg(unix)]
+    identity: FileIdentity,
 }
 
 impl std::fmt::Debug for SqliteEngine {
@@ -483,6 +548,8 @@ impl SqliteEngine {
 
         prepare_database_path(path)?;
         let mut connection = open_database_unchecked(path)?;
+        #[cfg(unix)]
+        let identity = file_identity(path)?;
         connection.busy_timeout(config.busy_timeout)?;
 
         // Check version / identity before mutating persistent PRAGMAs.
@@ -519,6 +586,8 @@ impl SqliteEngine {
             writer_cv: Condvar::new(),
             readers: ReaderPool::new(config.max_readers),
             security: SecurityMonitor::new(config.security_recheck_interval),
+            #[cfg(unix)]
+            identity,
         });
 
         {
@@ -562,7 +631,9 @@ impl SqliteEngine {
         F: FnOnce(&mut Connection) -> std::result::Result<T, E>,
     {
         let _life = acquire_read(&self.lifecycle);
-        self.security.ensure_fresh(&self.path).map_err(E::from)?;
+        self.security
+            .ensure_fresh(|| self.validate_resident_files())
+            .map_err(E::from)?;
         self.read_inner(operation)
     }
 
@@ -587,7 +658,9 @@ impl SqliteEngine {
         F: FnOnce(&Connection) -> std::result::Result<T, E> + Send + 'static,
     {
         let _life = acquire_read(&self.lifecycle);
-        self.security.ensure_fresh(&self.path).map_err(E::from)?;
+        self.security
+            .ensure_fresh(|| self.validate_resident_files())
+            .map_err(E::from)?;
         let writer = self.ensure_writer_thread().map_err(E::from)?;
         writer.execute(operation)
     }
@@ -628,24 +701,34 @@ impl SqliteEngine {
         let lookup = lookup_entry(&key);
 
         if let Some(engine) = lookup.engine {
-            let _life = acquire_read(&engine.lifecycle);
-            if !regular_database_file_exists(path).map_err(E::from)? {
-                return Ok(None);
-            }
-            if let Err(error) = validate_path_strict(path) {
-                engine.security.taint();
-                return Err(E::from(error));
-            }
-            engine.security.mark_validated();
-            if engine.schema_tag != expected_schema_tag {
-                return Err(E::from(StoreError::CorruptData(
-                    schema_mismatch_message.into(),
-                )));
-            }
-            return engine.read_inner(|conn| read_fn(conn)).map(Some);
+            return Self::read_existing_engine(
+                &engine,
+                path,
+                expected_schema_tag,
+                schema_mismatch_message,
+                read_fn,
+            );
         }
 
-        let _life = acquire_write(&lookup.lifecycle);
+        #[cfg(test)]
+        run_before_cold_readonly_lock_hook();
+        let life = acquire_write(&lookup.lifecycle);
+        // A concurrent cold open may have published a resident engine between
+        // the lookup above and this lock. Never open a raw descriptor beside
+        // it: on Unix, closing any descriptor for the inode releases every
+        // POSIX lock this process holds on it, including the resident
+        // connections' WAL locks.
+        if let Some(engine) = lookup_entry(&key).engine {
+            drop(life);
+            return Self::read_existing_engine(
+                &engine,
+                path,
+                expected_schema_tag,
+                schema_mismatch_message,
+                read_fn,
+            );
+        }
+        let _life = life;
         let _oc = acquire_mutex(&lookup.open_close_lock);
         if !regular_database_file_exists(path).map_err(E::from)? {
             return Ok(None);
@@ -661,6 +744,33 @@ impl SqliteEngine {
         let value = read_fn(&connection)?;
         drop(connection);
         Ok(Some(value))
+    }
+
+    fn read_existing_engine<T, E>(
+        engine: &Arc<Self>,
+        path: &Path,
+        expected_schema_tag: &'static str,
+        schema_mismatch_message: &'static str,
+        read_fn: impl FnOnce(&Connection) -> std::result::Result<T, E>,
+    ) -> std::result::Result<Option<T>, E>
+    where
+        E: From<StoreError>,
+    {
+        let _life = acquire_read(&engine.lifecycle);
+        if !regular_database_file_exists(path).map_err(E::from)? {
+            return Ok(None);
+        }
+        if let Err(error) = engine.validate_files_at(path) {
+            engine.security.taint();
+            return Err(E::from(error));
+        }
+        engine.security.mark_validated();
+        if engine.schema_tag != expected_schema_tag {
+            return Err(E::from(StoreError::CorruptData(
+                schema_mismatch_message.into(),
+            )));
+        }
+        engine.read_inner(|conn| read_fn(conn)).map(Some)
     }
 
     /// Open a dedicated exclusive connection holding the per-path lifecycle
@@ -680,6 +790,24 @@ impl SqliteEngine {
             open_close_lock: &self.open_close_lock,
             _life: life,
         })
+    }
+
+    /// Strict at-rest validation of `path` plus, on Unix, a check that it still
+    /// names the file the resident connections opened.
+    fn validate_files_at(&self, path: &Path) -> Result<()> {
+        validate_path_strict(path)?;
+        #[cfg(unix)]
+        if file_identity(path)? != self.identity {
+            return Err(StoreError::InvalidInput(
+                "database file was replaced while the store was open; close every handle and reopen it"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_resident_files(&self) -> Result<()> {
+        self.validate_files_at(&self.path)
     }
 
     fn checkout_reader(&self) -> Result<BorrowedConnection<'_>> {
@@ -753,7 +881,9 @@ impl SqliteEngine {
         F: FnOnce(&mut Connection) -> std::result::Result<T, E>,
     {
         let _life = acquire_read(&self.lifecycle);
-        self.security.ensure_fresh(&self.path).map_err(E::from)?;
+        self.security
+            .ensure_fresh(|| self.validate_resident_files())
+            .map_err(E::from)?;
         let mut borrowed = self.checkout_inline_writer().map_err(E::from)?;
         let value = operation(borrowed.conn_mut())?;
         if self.tighten_inline_sidecars {
@@ -853,7 +983,7 @@ fn attach_existing(
             engine.security.taint();
             return Err(error);
         }
-        if let Err(error) = validate_path_strict(path) {
+        if let Err(error) = engine.validate_files_at(path) {
             engine.security.taint();
             return Err(error);
         }
@@ -1089,6 +1219,130 @@ mod tests {
             .write_inline::<(), StoreError, _>(|_conn| Ok(()))
             .unwrap_err();
         assert!(matches!(error, StoreError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn readonly_read_uses_engine_published_before_its_lifecycle_lock() {
+        let dir = private_tempdir();
+        let path = dir.path().join("readonly-race.sqlite3");
+        drop(SqliteEngine::open(&path, test_spec(), EngineConfig::default()).unwrap());
+
+        // Publish a resident engine after the read-only path looked the path
+        // up (and found none) but before it takes the lifecycle lock.
+        let published = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let hook_published = std::rc::Rc::clone(&published);
+        let hook_path = path.clone();
+        BEFORE_COLD_READONLY_LOCK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let engine =
+                    SqliteEngine::open(&hook_path, test_spec(), EngineConfig::default()).unwrap();
+                *hook_published.borrow_mut() = Some(engine);
+            }));
+        });
+
+        let cache_size = SqliteEngine::read_readonly_without_create::<i64, StoreError>(
+            &path,
+            "test-kv",
+            "database is not a test-kv database",
+            |_| Ok(()),
+            test_spec().require_current_schema,
+            |conn| Ok(conn.pragma_query_value(None, "cache_size", |row| row.get(0))?),
+        )
+        .unwrap()
+        .expect("database exists");
+
+        assert!(
+            published.borrow().is_some(),
+            "test hook must have published a resident engine"
+        );
+        // Engine connections carry the engine's page cache setting; a raw
+        // read-only connection opened beside the engine would not.
+        assert_eq!(
+            cache_size,
+            crate::pragma::DEFAULT_CACHE_SIZE_KIB,
+            "read-only read must use the resident engine instead of a raw connection"
+        );
+    }
+
+    #[test]
+    fn write_inline_discards_connection_left_inside_a_transaction() {
+        let dir = private_tempdir();
+        let path = dir.path().join("inline-open-transaction.sqlite3");
+        let engine = SqliteEngine::open(&path, test_spec(), EngineConfig::default()).unwrap();
+
+        // Leave a transaction open, as a failed rollback would.
+        engine
+            .write_inline::<_, StoreError, _>(|conn| {
+                conn.execute_batch(
+                    "BEGIN IMMEDIATE; INSERT INTO kv (k, v) VALUES ('leaked', 'x');",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        engine
+            .write_inline::<_, StoreError, _>(|conn| {
+                let tx =
+                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                tx.execute("INSERT INTO kv (k, v) VALUES ('next', 'ok')", [])?;
+                tx.commit()?;
+                Ok(())
+            })
+            .expect("a later inline write must start on a clean connection");
+        let keys: Vec<String> = engine
+            .read::<_, StoreError, _>(|conn| {
+                let mut stmt = conn.prepare_cached("SELECT k FROM kv ORDER BY k")?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+            })
+            .unwrap();
+        assert_eq!(
+            keys,
+            vec!["next"],
+            "the abandoned transaction must roll back"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_database_file_fails_closed_on_next_recheck() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = private_tempdir();
+        let path = dir.path().join("replaced.sqlite3");
+        let engine = SqliteEngine::open(&path, test_spec(), EngineConfig::default()).unwrap();
+        engine
+            .write_inline::<_, StoreError, _>(|conn| {
+                conn.execute("INSERT INTO kv (k, v) VALUES ('old', '1')", [])?;
+                Ok(())
+            })
+            .unwrap();
+
+        let replacement = dir.path().join("replacement.sqlite3");
+        {
+            let other = Connection::open(&replacement).unwrap();
+            other
+                .execute_batch(
+                    "CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT NOT NULL); PRAGMA user_version = 1;",
+                )
+                .unwrap();
+        }
+        std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+
+        std::thread::sleep(
+            crate::pragma::DEFAULT_SECURITY_RECHECK_INTERVAL + Duration::from_millis(20),
+        );
+        let error = engine
+            .read::<i64, StoreError, _>(|conn| {
+                Ok(conn.query_row("SELECT COUNT(*) FROM kv", [], |row| row.get(0))?)
+            })
+            .expect_err("a replaced database file must fail closed");
+        assert!(matches!(error, StoreError::InvalidInput(_)), "{error:?}");
+        assert!(matches!(
+            SqliteEngine::open(&path, test_spec(), EngineConfig::default()),
+            Err(StoreError::InvalidInput(_))
+        ));
     }
 
     #[test]
