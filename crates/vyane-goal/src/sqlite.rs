@@ -12,8 +12,8 @@ use rusqlite::{
     Connection, ErrorCode, OptionalExtension as _, Row, Transaction, TransactionBehavior, params,
     params_from_iter,
 };
-use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
+use vyane_core::text::sha256_hex as hex_digest;
 use vyane_store::{EngineConfig, SchemaSpec, SqliteEngine, StoreError};
 
 use crate::{
@@ -2861,13 +2861,6 @@ fn row_to_pursuit_checkpoint(row: &Row<'_>) -> rusqlite::Result<GoalPursuitCheck
         rusqlite::Error::FromSqlConversionFailure(5, Type::Text, Box::new(error))
     })?;
     Ok(checkpoint)
-}
-
-fn hex_digest(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 const TAKEOVER_COLUMNS: &str = "\

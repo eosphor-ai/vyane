@@ -315,9 +315,7 @@ fn lane(id: &str, mailbox: DeliveryMailbox, adapter: Arc<dyn DeliveryAdapter>) -
     DeliveryLane::new(id, query(mailbox), lease(id), adapter, pump()).unwrap()
 }
 
-fn digest(byte: char) -> String {
-    std::iter::repeat_n(byte, 64).collect()
-}
+use crate::common::digest;
 
 fn add_agent_root(store: &dyn AgentStore, owner: &str) {
     store

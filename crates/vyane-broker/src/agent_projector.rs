@@ -221,9 +221,7 @@ mod tests {
 
     use super::*;
 
-    fn digest(byte: char) -> String {
-        std::iter::repeat_n(byte, 64).collect()
-    }
+    use crate::test_support::digest;
 
     fn add_root(store: &dyn AgentStore, owner: &str) {
         store

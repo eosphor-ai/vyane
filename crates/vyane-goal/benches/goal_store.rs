@@ -5,30 +5,16 @@ use std::time::Duration;
 
 use chrono::Utc;
 use criterion::{Criterion, criterion_group, criterion_main};
-use tempfile::TempDir;
 use vyane_goal::{GoalStore as _, NewGoal, SqliteGoalStore};
 
 const OWNER: &str = "local";
 const SEED_COUNT: usize = 1_000;
 
-fn private_tempdir() -> TempDir {
-    let dir = tempfile::tempdir().expect("create benchmark tempdir");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
-            .expect("restrict unix benchmark tempdir");
-    }
-    #[cfg(windows)]
-    {
-        vyane_core::securefile::make_private(
-            dir.path(),
-            Some(vyane_core::securefile::PRIVATE_DIR_MODE),
-        )
-        .expect("restrict windows benchmark tempdir");
-    }
-    dir
-}
+#[allow(unused_imports)]
+#[path = "../../../test-support/fixtures.rs"]
+mod fixtures;
+
+use fixtures::private_tempdir;
 
 fn new_goal(index: u64) -> NewGoal {
     let mut goal = NewGoal::new(format!("benchmark goal {index}"), Utc::now());

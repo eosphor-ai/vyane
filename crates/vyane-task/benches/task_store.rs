@@ -4,31 +4,17 @@ use std::time::Duration;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use rusqlite::{Connection, params};
-use tempfile::TempDir;
 use vyane_task::{SqliteTaskStore, TaskStore as _};
 
 const OWNER: &str = "local";
 const SEED_COUNT: usize = 1_000;
 const BASE_TS_MS: i64 = 1_781_640_000_000;
 
-fn private_tempdir() -> TempDir {
-    let dir = tempfile::tempdir().expect("create benchmark tempdir");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
-            .expect("restrict unix benchmark tempdir");
-    }
-    #[cfg(windows)]
-    {
-        vyane_core::securefile::make_private(
-            dir.path(),
-            Some(vyane_core::securefile::PRIVATE_DIR_MODE),
-        )
-        .expect("restrict windows benchmark tempdir");
-    }
-    dir
-}
+#[allow(unused_imports)]
+#[path = "../../../test-support/fixtures.rs"]
+mod fixtures;
+
+use fixtures::private_tempdir;
 
 fn seed_task_database(path: &Path, count: usize) {
     // Initialize the authoritative v3 schema via SqliteTaskStore::open first.

@@ -39,9 +39,7 @@ impl AgentClock for TestClock {
     }
 }
 
-fn digest(byte: char) -> String {
-    std::iter::repeat_n(byte, 64).collect()
-}
+use crate::common::digest;
 
 fn new_run(id: &str, worker_id: &str, now: DateTime<Utc>, timeout_seconds: u64) -> NewAgentRun {
     NewAgentRun {
@@ -69,24 +67,7 @@ fn controller() -> ControllerRef {
     }
 }
 
-fn private_tempdir() -> TempDir {
-    let directory = tempfile::tempdir().expect("tempdir");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
-            .expect("restrict tempdir permissions");
-    }
-    #[cfg(windows)]
-    {
-        vyane_core::securefile::make_private(
-            directory.path(),
-            Some(vyane_core::securefile::PRIVATE_DIR_MODE),
-        )
-        .expect("restrict tempdir permissions");
-    }
-    directory
-}
+use crate::common::private_tempdir;
 
 fn store() -> (TempDir, Arc<TestClock>, SqliteAgentStore) {
     let directory = private_tempdir();

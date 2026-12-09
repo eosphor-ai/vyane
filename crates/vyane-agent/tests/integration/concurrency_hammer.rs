@@ -23,7 +23,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use tempfile::TempDir;
 use vyane_agent::{
     AgentStore, ExecutionBackend, NewAgentRun, NewWorker, RunMode, SqliteAgentStore,
 };
@@ -78,9 +77,7 @@ fn elapsed_ms(origin: Instant) -> u64 {
     u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-fn digest(byte: char) -> String {
-    std::iter::repeat_n(byte, 64).collect()
-}
+use crate::common::digest;
 
 fn run(id: &str) -> NewAgentRun {
     NewAgentRun {
@@ -288,24 +285,7 @@ fn check_stall(shared: &Shared, probes: &[Arc<Probe>]) -> bool {
     false
 }
 
-fn private_tempdir() -> TempDir {
-    let directory = TempDir::new().expect("tempdir");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700))
-            .expect("restrict tempdir permissions");
-    }
-    #[cfg(windows)]
-    {
-        vyane_core::securefile::make_private(
-            directory.path(),
-            Some(vyane_core::securefile::PRIVATE_DIR_MODE),
-        )
-        .expect("restrict tempdir permissions");
-    }
-    directory
-}
+use crate::common::private_tempdir;
 
 fn hammer(threads: usize, duration: Duration, stall: Duration) {
     let directory = private_tempdir();

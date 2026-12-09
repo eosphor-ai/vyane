@@ -15,7 +15,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use tokio::time::Instant;
 use vyane_agent::{ControllerKind, ControllerRef};
 use vyane_service::{
@@ -617,7 +616,7 @@ fn is_lower_hex(byte: u8) -> bool {
 }
 
 fn hex_digest(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    vyane_core::text::sha256_hex(bytes)
 }
 
 fn ensure_private_directory(path: &Path) -> Result<(), ProcessControllerError> {

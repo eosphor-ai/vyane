@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-mod common;
+use crate::common;
 use std::fs;
 use std::sync::{Arc, Barrier};
 
@@ -79,7 +79,7 @@ fn create_v1_database(path: &std::path::Path) {
         .pragma_update(None, "foreign_keys", "ON")
         .unwrap();
     connection
-        .execute_batch(include_str!("../migrations/0001_tasks.sql"))
+        .execute_batch(include_str!("../../migrations/0001_tasks.sql"))
         .unwrap();
     connection.pragma_update(None, "user_version", 1).unwrap();
     drop(connection);
@@ -1166,10 +1166,10 @@ fn v2_task_without_persistence_opens_as_unrecorded() {
         .pragma_update(None, "journal_mode", "DELETE")
         .unwrap();
     connection
-        .execute_batch(include_str!("../migrations/0001_tasks.sql"))
+        .execute_batch(include_str!("../../migrations/0001_tasks.sql"))
         .unwrap();
     connection
-        .execute_batch(include_str!("../migrations/0002_owner_scope.sql"))
+        .execute_batch(include_str!("../../migrations/0002_owner_scope.sql"))
         .unwrap();
     connection
         .execute(
@@ -2040,7 +2040,7 @@ fn matching_user_version_rejects_views_and_damaged_integrity_contracts() {
         Err(TaskStoreError::CorruptData(_))
     ));
 
-    let migration = include_str!("../migrations/0001_tasks.sql");
+    let migration = include_str!("../../migrations/0001_tasks.sql");
     let damaged = [
         (
             "primary-key",
@@ -2299,7 +2299,11 @@ fn spawn_contract_child(
 ) -> std::process::Child {
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
-        .args(["--exact", "contract_child_process", "--nocapture"])
+        .args([
+            "--exact",
+            "store_contract::contract_child_process",
+            "--nocapture",
+        ])
         .env(CHILD_MODE_ENV, mode)
         .env(CHILD_DB_ENV, database);
     if let Some(instance) = instance {

@@ -41,9 +41,7 @@ impl AgentClock for TestClock {
     }
 }
 
-fn digest(byte: char) -> String {
-    std::iter::repeat_n(byte, 64).collect()
-}
+use crate::common::digest;
 
 fn worker(id: &str, logical_session_id: Option<&str>) -> NewWorker {
     NewWorker {
@@ -107,26 +105,7 @@ fn complete(store: &dyn AgentStore, owner: &str, claimed: &vyane_agent::ClaimedR
     store.commit_completion(owner, &prepared.permit).unwrap();
 }
 
-fn private_tempdir() -> TempDir {
-    let directory = TempDir::new().expect("tempdir");
-    // Callers may use umask 002, which makes a new temp directory group-writable.
-    // The store rejects that parent. The fixture tightens it itself.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
-            .expect("restrict tempdir permissions");
-    }
-    #[cfg(windows)]
-    {
-        vyane_core::securefile::make_private(
-            directory.path(),
-            Some(vyane_core::securefile::PRIVATE_DIR_MODE),
-        )
-        .expect("restrict tempdir permissions");
-    }
-    directory
-}
+use crate::common::private_tempdir;
 
 fn store() -> (TempDir, Arc<TestClock>, SqliteAgentStore) {
     let directory = private_tempdir();
