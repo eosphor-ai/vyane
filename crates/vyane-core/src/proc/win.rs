@@ -449,9 +449,14 @@ fn terminate_process(handle: RawHandle, pid: u32, exit_code: u32) -> Result<(), 
     Ok(())
 }
 
-fn resume_suspended(handle: RawHandle, pid: u32) -> Result<(), ProcError> {
+pub(crate) fn resume_suspended(handle: RawHandle, pid: u32) -> Result<(), ProcError> {
+    if handle.is_null() {
+        return Err(invalid("NtResumeProcess requires a process handle"));
+    }
     // SAFETY: `handle` is the creator's process handle for a CREATE_SUSPENDED child.
     // NtResumeProcess resumes every thread; ResumeThread cannot see that thread.
+    // The call reads no caller memory, and a stale or foreign handle value is
+    // rejected by the kernel with a failure status rather than dereferenced.
     let status = unsafe { NtResumeProcess(handle) };
     if status < 0 {
         let bits = u32::from_ne_bytes(status.to_ne_bytes());

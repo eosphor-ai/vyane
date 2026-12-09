@@ -532,8 +532,10 @@ sentinel starts under a fixed minimal environment, while the complete target
 environment crosses a private descriptor and is sourced only after the parent
 revalidates cancellation, the absolute deadline, and `HarnessSpawnAuthority`.
 The same live authority is checked before every physical wrapper spawn attempt.
-Denial leaves the real target unstarted and kills/reaps the gated group. The
-callback is trusted synchronous runtime code and must remain bounded. This
+Denial leaves the real target unstarted and kills/reaps the gated group. On
+Windows the gate is a leader created suspended inside its kill-on-close Job
+Object and resumed only after the same checks; see [WINDOWS.md](WINDOWS.md).
+The callback is trusted synchronous runtime code and must remain bounded. This
 [WP-55](plan/WP-55.md) seam has no production AgentRun caller yet; it is not a
 Process backend, host sandbox, durable controller, or resume mechanism.
 
