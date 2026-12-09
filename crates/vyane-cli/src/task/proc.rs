@@ -16,8 +16,9 @@
 //! On Windows, liveness, birth time, and exact termination delegate to
 //! `vyane_core::proc` with no `unsafe` in this module. A bare PID is never
 //! killed here; exact termination goes through
-//! [`kill_exact_process_by_fingerprint`]. Targets that are neither Unix nor
-//! Windows keep fail-closed stubs.
+//! [`kill_exact_process_by_fingerprint`], which `task cancel` reaches through
+//! [`signal_verified_controller`]. Targets that are neither Unix nor Windows
+//! keep fail-closed stubs.
 
 #[cfg(unix)]
 use std::process::Command;
@@ -171,6 +172,41 @@ pub fn signal_group(_pgid: i32, _sig: i32) {
     // be killed without creation-time proof. Exact Windows termination is
     // [`kill_exact_process_by_fingerprint`]. Other targets cannot signal a
     // process group either; this stub does not pretend a signal was delivered.
+}
+
+/// Deliver `sig` to a recorded controller whose identity the caller has just
+/// verified with [`verify_controller_identity`].
+///
+/// On Unix this is exactly [`signal_group`]; the fingerprint is not used.
+///
+/// Windows has no POSIX process group and no POSIX signals. A [`SIGKILL`]
+/// terminates only the recorded `pid`, and only through
+/// [`kill_exact_process_by_fingerprint`], which re-reads the boot id and
+/// creation time on one process handle before terminating it. A missing or
+/// mismatched fingerprint kills nothing. Descendants are not enumerated or
+/// killed by PID: harness children live in a kill-on-close Job Object owned by
+/// the terminated process, so the kernel ends that tree when the last job
+/// handle closes. Any other signal (including [`SIGTERM`]) is a no-op on
+/// Windows; a detached worker observes graceful cancellation through its
+/// durable `cancelling` state instead.
+///
+/// Targets that are neither Unix nor Windows keep the fail-closed
+/// [`signal_group`] stub.
+pub fn signal_verified_controller(pid: i32, pgid: i32, sig: i32, birth_fingerprint: Option<&str>) {
+    #[cfg(windows)]
+    {
+        let _ = pgid;
+        if sig == SIGKILL
+            && let Some(fingerprint) = birth_fingerprint
+        {
+            let _ = kill_exact_process_by_fingerprint(pid, fingerprint);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, birth_fingerprint);
+        signal_group(pgid, sig);
+    }
 }
 
 /// Send `sig` to one exact process id. Callers must verify the recorded birth
