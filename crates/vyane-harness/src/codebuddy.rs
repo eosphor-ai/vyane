@@ -780,6 +780,7 @@ fn classify_exit(
         text: parsed.text,
         native_session_id: (!parsed.session_id.is_empty()).then_some(parsed.session_id),
         usage: parsed.usage,
+        model: None,
         exit_code: code,
         duration,
     })

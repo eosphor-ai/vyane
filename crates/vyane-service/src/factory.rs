@@ -357,6 +357,15 @@ impl AssemblerFactory {
     }
 }
 
+/// Refusal for an explicit-only CLI harness (`cursor-cli`, `grok-build`,
+/// `agy`, ...) reached through the default executor pool. It keeps the
+/// generic prefix and names the only opt-in, without echoing any target or
+/// configuration text.
+pub const EXPLICIT_ONLY_HARNESS_MESSAGE: &str = "CLI harness is not supported by this assembler: \
+     it is explicit-only and runs only as a single foreground target opted in with \
+     `vyane dispatch --allow-explicit-harness` (not with --detach or a failover chain); \
+     automatic routing, failover and broadcast never use it";
+
 /// Closed rejection taxonomy for the assembler's pure support matrix.
 ///
 /// This contains no target/config strings so callers can safely map it to a
@@ -367,6 +376,8 @@ pub(crate) enum AssemblerSupportError {
     HarnessRequired,
     HarnessNotAllowed,
     UnsupportedHarness,
+    /// A known CLI harness that only the explicit opt-in pool assembles.
+    ExplicitOnlyHarness,
     UnsupportedProtocol,
 }
 
@@ -377,6 +388,7 @@ impl AssemblerSupportError {
             Self::HarnessRequired => "CLI transport requires a supported harness",
             Self::HarnessNotAllowed => "direct HTTP transport cannot use a harness",
             Self::UnsupportedHarness => "CLI harness is not supported by this assembler",
+            Self::ExplicitOnlyHarness => EXPLICIT_ONLY_HARNESS_MESSAGE,
             Self::UnsupportedProtocol => {
                 "transport, protocol, and harness combination is not supported"
             }
@@ -410,6 +422,9 @@ pub(crate) fn validate_assembler_combo(
             Some(HarnessKind::CodexCli),
             Protocol::OpenaiChat | Protocol::OpenaiResponses,
         ) => Ok(()),
+        (AdapterTransport::CliWrap, Some(kind), _) if kind.is_explicit_only() => {
+            Err(AssemblerSupportError::ExplicitOnlyHarness)
+        }
         (AdapterTransport::CliWrap, Some(HarnessKind::OpenCode | HarnessKind::Other(_)), _) => {
             Err(AssemblerSupportError::UnsupportedHarness)
         }
@@ -431,15 +446,7 @@ pub(crate) fn validate_explicit_assembler_combo(
     harness: Option<&HarnessKind>,
 ) -> std::result::Result<(), AssemblerSupportError> {
     match validate_assembler_combo(transport, protocol, harness) {
-        Ok(()) => Ok(()),
-        Err(AssemblerSupportError::UnsupportedHarness)
-            if matches!(
-                (transport, harness),
-                (AdapterTransport::CliWrap, Some(kind)) if kind.is_explicit_only()
-            ) =>
-        {
-            Ok(())
-        }
+        Ok(()) | Err(AssemblerSupportError::ExplicitOnlyHarness) => Ok(()),
         Err(error) => Err(error),
     }
 }
@@ -932,6 +939,7 @@ mod tests {
                 text: "final".into(),
                 native_session_id: Some("session-1".into()),
                 usage: None,
+                model: None,
                 exit_code: 0,
                 duration: Duration::ZERO,
             })
@@ -1113,10 +1121,7 @@ mod tests {
             panic!("assembler constructed a cursor executor");
         };
         assert_eq!(error.kind, ErrorKind::Unsupported);
-        assert_eq!(
-            error.message,
-            "CLI harness is not supported by this assembler"
-        );
+        assert_eq!(error.message, EXPLICIT_ONLY_HARNESS_MESSAGE);
         assert!(!error.message.contains("must-not-matter"));
         assert!(!error.message.contains("cursor-cli"));
         assert!(!error.message.contains("https://endpoint.example"));
@@ -1161,10 +1166,7 @@ mod tests {
             panic!("assembler constructed a kimi-code executor");
         };
         assert_eq!(error.kind, ErrorKind::Unsupported);
-        assert_eq!(
-            error.message,
-            "CLI harness is not supported by this assembler"
-        );
+        assert_eq!(error.message, EXPLICIT_ONLY_HARNESS_MESSAGE);
         assert!(!error.message.contains("endpoint-canary-secret"));
         assert!(!error.message.contains("kimi-code"));
         assert!(!error.message.contains("https://kimi.example"));
@@ -1512,7 +1514,7 @@ mod tests {
 
         assert_eq!(
             factory.make(&agy).err().unwrap().message,
-            "CLI harness is not supported by this assembler"
+            EXPLICIT_ONLY_HARNESS_MESSAGE
         );
         assert_eq!(
             factory.capability_manifest(&agy),

@@ -145,6 +145,11 @@ pub struct RunRecord {
     pub output_chars: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The model the CLI harness reported it actually used, when its result
+    /// envelope says so. `target.model` stays the requested model (empty when
+    /// the harness picked its own default); this is never guessed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_model: Option<String>,
     /// Free-form labels copied from the task spec.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub labels: std::collections::BTreeMap<String, String>,
@@ -255,6 +260,7 @@ mod tests {
             session_id: None,
             output_chars: Some(2),
             error: None,
+            effective_model: None,
             labels: Default::default(),
         };
         let json = serde_json::to_string(&rec).unwrap();

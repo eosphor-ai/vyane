@@ -737,6 +737,7 @@ impl CodexCliHarness {
                         text: parsed.text,
                         native_session_id: parsed.native_session_id,
                         usage: parsed.usage,
+                        model: None,
                         exit_code: code,
                         duration: result.duration,
                     })
@@ -862,6 +863,7 @@ impl CodexCliHarness {
                         text: parsed.text,
                         native_session_id: parsed.native_session_id,
                         usage: parsed.usage,
+                        model: None,
                         exit_code: code,
                         duration: result.duration,
                     })

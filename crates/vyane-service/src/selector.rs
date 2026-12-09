@@ -21,8 +21,14 @@ use crate::config::LoadedConfig;
 ///   for a profile literally named `auto`, which otherwise selects routing.
 /// - `target:<provider>/<model>` → force provider/model resolution, including a
 ///   provider id that itself begins with the reserved `profile:` prefix.
-/// - `provider/model` → a synthetic single direct-HTTP profile (no failover,
-///   no harness — the CLI/API/MCP cannot guess which harness you meant).
+/// - `target:<provider>/` (empty model) → only for a CLI-harness provider (see
+///   below): the harness runs with its own default model.
+/// - `provider/model` → a synthetic single target with no failover. A
+///   provider with an HTTP endpoint resolves to direct HTTP, as before. A
+///   provider with no endpoint (empty `base_url`) is only usable through a CLI
+///   harness, so the target uses the one harness the configured profiles bind
+///   to that provider; when no single harness is bound, resolution fails and
+///   names `--profile` instead of falling back to direct HTTP.
 /// - anything else → treated as a profile name and resolved through
 ///   [`ResolvedConfig::resolve_failover_with`], expanding the profile's
 ///   declared failover legs.
@@ -36,6 +42,14 @@ pub fn resolve_target_chain(loaded: &LoadedConfig, raw: &str) -> Result<Vec<Boun
             .resolve_failover_with(profile, &|key| loaded.env_lookup(key))?);
     }
     if let Some(explicit) = raw.strip_prefix("target:") {
+        if let Some(provider) = explicit
+            .strip_suffix('/')
+            .filter(|provider| !provider.is_empty() && !provider.contains('/'))
+            && harness_backed_provider(&loaded.config, provider)
+        {
+            let root = provider_model_config(&loaded.config, provider, "")?;
+            return resolve_temp_profile(root, "__cli_target", loaded);
+        }
         let (provider, model) = parse_provider_model(explicit).ok_or_else(|| {
             anyhow::anyhow!(
                 "target selector must be `target:<provider>/<model>` with non-empty parts"
@@ -75,12 +89,61 @@ pub fn split_targets(raw: &str) -> Result<Vec<String>> {
     Ok(targets)
 }
 
+/// Whether `provider` is configured without an HTTP endpoint (empty
+/// `base_url`), so it can only run through a CLI harness. Unknown providers
+/// are not harness-backed; their lookup error is reported by the caller.
+#[must_use]
+pub fn harness_backed_provider(config: &ResolvedConfig, provider: &str) -> bool {
+    config
+        .providers
+        .get(provider)
+        .is_ok_and(|provider| provider.base_url.trim().is_empty())
+}
+
+/// The CLI harness a `provider/model` selector runs through, or `None` for
+/// direct HTTP.
+///
+/// The harness binding lives on profiles, not on providers, so a provider
+/// with an HTTP endpoint keeps the documented direct-HTTP meaning of
+/// `provider/model`. A provider with no endpoint cannot be reached over
+/// direct HTTP: it uses the single harness its profiles bind, and fails when
+/// there is none or more than one rather than silently changing the
+/// execution layer.
+fn provider_harness(config: &ResolvedConfig, provider: &str) -> Result<Option<String>> {
+    if !harness_backed_provider(config, provider) {
+        return Ok(None);
+    }
+    let harnesses = config
+        .profiles
+        .values()
+        .filter(|profile| profile.provider.as_deref() == Some(provider))
+        .filter_map(|profile| profile.harness.as_deref().map(str::trim))
+        .filter(|harness| !harness.is_empty() && *harness != "none")
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut iter = harnesses.iter();
+    match (iter.next(), iter.next()) {
+        (Some(harness), None) => Ok(Some((*harness).to_string())),
+        (None, _) => bail!(
+            "provider `{provider}` has no HTTP endpoint (empty base_url) and no profile binds it \
+             to a CLI harness, so a provider/model target cannot run; select a profile that \
+             sets `harness` with --profile <name>"
+        ),
+        (Some(_), Some(_)) => bail!(
+            "provider `{provider}` has no HTTP endpoint (empty base_url) and its profiles bind \
+             different CLI harnesses ({}), so a provider/model target is ambiguous; select one \
+             profile with --profile <name>",
+            harnesses.iter().copied().collect::<Vec<_>>().join(", ")
+        ),
+    }
+}
+
 fn provider_model_config(config: &ResolvedConfig, provider: &str, model: &str) -> Result<RawRoot> {
     let provider_config = config.providers.get(provider)?;
+    let harness = provider_harness(config, provider)?;
     let profile = ProfilePatch {
         provider: Some(provider.to_string()),
         protocol: Some(provider_config.protocol),
-        harness: Some("none".to_string()),
+        harness: Some(harness.unwrap_or_else(|| "none".to_string())),
         model: Some(ModelId::new(model)),
         sandbox: None,
         params: None,
@@ -171,5 +234,125 @@ mod tests {
     fn split_targets_drops_empties_then_errors() {
         assert!(split_targets(" , , ").is_err());
         assert_eq!(split_targets("a,,b").unwrap(), vec!["a", "b"]);
+    }
+
+    /// The shape `vyane init --detect-harnesses` writes: endpoint-free
+    /// providers whose profiles bind a CLI harness, next to an ordinary
+    /// direct-HTTP provider that also has a harness profile.
+    fn loaded(extend: impl FnOnce(&mut serde_json::Value)) -> LoadedConfig {
+        let provider = |base_url: &str, auth_style: &str, protocol: &str, model: &str| {
+            serde_json::json!({
+                "base_url": base_url,
+                "auth_style": auth_style,
+                "protocol": protocol,
+                "default_model": model,
+            })
+        };
+        let profile = |provider: &str, protocol: &str, harness: &str, model: &str| {
+            serde_json::json!({
+                "provider": provider,
+                "protocol": protocol,
+                "harness": harness,
+                "model": model,
+            })
+        };
+        let mut value = serde_json::json!({
+            "providers": {
+                "claude-code": provider("", "x_api_key", "anthropic_messages", ""),
+                "grok-build": provider("", "bearer", "openai_chat", ""),
+                "http": provider(
+                    "https://api.example.invalid/v1",
+                    "bearer",
+                    "anthropic_messages",
+                    "http-default",
+                ),
+            },
+            "profiles": {
+                "claude-code": profile("claude-code", "anthropic_messages", "claude-code", ""),
+                "grok-build": profile("grok-build", "openai_chat", "grok-build", ""),
+                "http-cli": profile("http", "anthropic_messages", "claude-code", "m"),
+            },
+        });
+        extend(&mut value);
+        let root: RawRoot = serde_json::from_value(value).unwrap();
+        let mut layers = ConfigLayers::new();
+        layers.merge(&root).unwrap();
+        LoadedConfig {
+            config: ResolvedConfig::from(layers),
+            files: Vec::new(),
+            secrets: BTreeMap::new(),
+        }
+    }
+
+    fn single(loaded: &LoadedConfig, selector: &str) -> BoundTarget {
+        let mut chain = resolve_target_chain(loaded, selector).unwrap();
+        assert_eq!(chain.len(), 1, "{selector}");
+        chain.remove(0)
+    }
+
+    #[test]
+    fn provider_model_on_a_harness_provider_keeps_the_harness() {
+        use vyane_core::{AdapterTransport, HarnessKind};
+        let loaded = loaded(|_| {});
+        for selector in ["claude-code/sonnet", "target:claude-code/sonnet"] {
+            let bound = single(&loaded, selector);
+            assert_eq!(
+                bound.target.harness,
+                Some(HarnessKind::ClaudeCode),
+                "{selector}"
+            );
+            assert_eq!(bound.transport, AdapterTransport::CliWrap, "{selector}");
+            assert_eq!(bound.target.model.as_str(), "sonnet", "{selector}");
+        }
+        // Empty model: the harness picks its own default.
+        let bound = single(&loaded, "target:claude-code/");
+        assert_eq!(bound.target.harness, Some(HarnessKind::ClaudeCode));
+        assert_eq!(bound.target.model.as_str(), "");
+
+        // An explicit-only harness resolves to that harness; admission
+        // (`--allow-explicit-harness`) is enforced by the assembler, not here.
+        let bound = single(&loaded, "grok-build/grok-model");
+        assert_eq!(
+            bound.target.harness,
+            Some(HarnessKind::Other("grok-build".into()))
+        );
+        assert!(bound.target.harness.as_ref().unwrap().is_explicit_only());
+    }
+
+    #[test]
+    fn provider_model_on_an_http_provider_stays_direct_http() {
+        use vyane_core::AdapterTransport;
+        let loaded = loaded(|_| {});
+        let bound = single(&loaded, "http/other-model");
+        assert_eq!(bound.target.harness, None);
+        assert_eq!(bound.transport, AdapterTransport::DirectHttp);
+        assert_eq!(bound.target.model.as_str(), "other-model");
+        // The empty-model form is reserved for harness providers.
+        let error = resolve_target_chain(&loaded, "target:http/").unwrap_err();
+        assert!(error.to_string().contains("non-empty parts"), "{error:#}");
+    }
+
+    #[test]
+    fn harness_provider_without_a_single_harness_names_profile_instead_of_http() {
+        let unbound = loaded(|value| {
+            value["providers"]["bare-cli"] = serde_json::json!({
+                "base_url": "", "auth_style": "bearer", "protocol": "openai_chat",
+            });
+        });
+        let error = resolve_target_chain(&unbound, "bare-cli/m").unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("no profile binds it"), "{text}");
+        assert!(text.contains("--profile"), "{text}");
+
+        let ambiguous = loaded(|value| {
+            value["profiles"]["claude-via-codex"] = serde_json::json!({
+                "provider": "claude-code", "protocol": "anthropic_messages",
+                "harness": "codex-cli", "model": "",
+            });
+        });
+        let error = resolve_target_chain(&ambiguous, "claude-code/m").unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("claude-code, codex-cli"), "{text}");
+        assert!(text.contains("--profile"), "{text}");
     }
 }

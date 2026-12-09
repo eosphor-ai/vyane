@@ -298,6 +298,7 @@ impl Harness for ScriptedHarness {
                     text: "fixture reply".into(),
                     native_session_id: None,
                     usage: None,
+                    model: None,
                     exit_code: 0,
                     duration: Duration::ZERO,
                 });

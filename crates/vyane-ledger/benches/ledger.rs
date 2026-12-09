@@ -65,6 +65,7 @@ fn seed_large_ledger(path: &Path, target_bytes: usize) -> usize {
             session_id: None,
             output_chars: Some(1_800),
             error: None,
+            effective_model: None,
             labels: BTreeMap::new(),
         };
         let mut line = serde_json::to_vec(&record).expect("serialize benchmark record");

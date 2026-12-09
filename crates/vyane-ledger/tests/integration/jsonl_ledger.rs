@@ -45,6 +45,7 @@ fn record(run_id: &str) -> RunRecord {
         session_id: None,
         output_chars: Some(2),
         error: None,
+        effective_model: None,
         labels: Default::default(),
     }
 }

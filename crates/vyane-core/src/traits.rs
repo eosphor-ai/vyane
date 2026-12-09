@@ -203,6 +203,9 @@ pub struct HarnessOutcome {
     /// Native session id for future resumes, when the harness reports one.
     pub native_session_id: Option<String>,
     pub usage: Option<Usage>,
+    /// The model the CLI reported it used, read from its own result output.
+    /// `None` when the CLI does not report one unambiguously.
+    pub model: Option<String>,
     pub exit_code: i32,
     pub duration: Duration,
 }
@@ -683,6 +686,7 @@ mod tests {
                 text: String::new(),
                 native_session_id: None,
                 usage: None,
+                model: None,
                 exit_code: 0,
                 duration: Duration::ZERO,
             })

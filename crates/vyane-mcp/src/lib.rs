@@ -3057,6 +3057,7 @@ mod tests {
             session_id: None,
             output_chars: Some(2_000_000),
             error: None,
+            effective_model: None,
             labels: Default::default(),
         })
     }

@@ -83,7 +83,7 @@ matching and detached runs are the same as with `--target`:
 | flags | same as |
 |-------|---------|
 | `--provider P --model M` (`-p P -m M`) | `--target P/M` |
-| `--provider P` | `--target P/<default_model of P>`; exits 2 when P has no `default_model` |
+| `--provider P` | `--target P/<default_model of P>`; for a CLI-harness provider without a `default_model`, `--target target:P/` (the harness's own default model); otherwise exits 2 when P has no `default_model` |
 | `--provider auto` | `--target auto` |
 | `--profile N` | `--target profile:N` |
 
@@ -91,6 +91,27 @@ matching and detached runs are the same as with `--target`:
 requires `--provider`, and one of the three is required: there is no implicit
 `auto`. A provider id containing `/` is refused. `-w` and `-t` are short for
 `--workdir` and `--timeout` on both commands.
+
+A `provider/model` target on a provider with an HTTP endpoint is a direct HTTP
+call, as before. A provider with an empty `base_url` (what
+`vyane init --detect-harnesses` writes) has no HTTP endpoint, so its
+`provider/model` target runs through the one CLI harness that the configured
+profiles bind to that provider, with the given model; `-p P -m M` and
+`-p P` therefore keep the harness that `--profile P` uses. When no profile, or
+more than one distinct harness, is bound to such a provider, the target exits 2
+and asks for `--profile <name>` instead of falling back to direct HTTP. The
+harness admission rules are unchanged: an explicit-only harness (`cursor-cli`,
+`grok-build`, `agy`, ...) still needs `--allow-explicit-harness`, runs only as a
+single foreground target, and is never used by automatic routing, failover or
+broadcast. `vyane check --json` reports `has_default_model: false` for an empty
+`default_model`, and `vyane check` prints it as `default_model=-`.
+
+An empty model in human output reads `(harness default)`. When the harness
+reports the model it actually used (Claude Code's result envelope naming one
+model in `modelUsage`, or the `system`/`init` event in stream mode; `agy`'s
+`init.model`), the run record carries it as the additive `effective_model`
+field and `vyane history` shows `provider/(harness default: <model>)`. Nothing
+is recorded when the CLI reports no model or several.
 
 ## Machine-readable dispatch events
 
@@ -493,7 +514,10 @@ CLI keeps its own sign-in; models are empty so each CLI uses its own default,
 except `agy`, which requires an explicit model and gets a placeholder. The
 default profile binds `claude-code` or `codex-cli`; `cursor-cli`, `grok-build`
 and `agy` get named profiles only and stay out of automatic routing, failover
-and broadcast pools. `--dry-run`, `--json`, `--force` backups and atomic writes
+and broadcast pools. Each of those profiles carries a comment naming the opt-in
+(`vyane dispatch --profile <name> --allow-explicit-harness`), `vyane check`
+lists it with `target_unsupported` and a message that says the target is
+explicit-only, and a plain dispatch refuses it with the same hint. `--dry-run`, `--json`, `--force` backups and atomic writes
 behave as for the presets, and the JSON report adds the path-free `harnesses`
 probe. When no supported CLI is usable the command exits 2 without writing.
 

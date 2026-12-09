@@ -287,7 +287,7 @@ pub use routing::{
 };
 pub use rules::ServiceRulesConfig;
 pub use secret_hook::{RunCredentialOffer, RunSecretError, RunSecretLease};
-pub use selector::{resolve_target_chain, split_targets};
+pub use selector::{harness_backed_provider, resolve_target_chain, split_targets};
 pub use service::{
     BroadcastParams, DispatchParams, HarnessStreamParams, HistoryFilter, OwnerScopedService,
     PreparedHarnessDispatch, RUN_VIEW_SCHEMA, RunAttemptOutcomeView, RunAttemptView, RunView,

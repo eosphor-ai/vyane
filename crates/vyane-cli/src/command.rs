@@ -380,7 +380,12 @@ async fn run_check(config_path: Option<PathBuf>, args: CheckArgs) -> Result<Exit
 
     println!("{}", crate::output::format_check_providers_header());
     for (id, provider) in &loaded.config.providers.providers {
-        let default_model = provider.default_model.as_ref().map(ToString::to_string);
+        // An empty default model is no default model, as in `check --json`.
+        let default_model = provider
+            .default_model
+            .as_ref()
+            .map(ToString::to_string)
+            .filter(|model| !model.trim().is_empty());
         // Kind-only pure protocol token per configured provider (WP-413).
         tracing::info!(
             protocol = provider.protocol.as_str(),
@@ -403,11 +408,25 @@ async fn run_check(config_path: Option<PathBuf>, args: CheckArgs) -> Result<Exit
             .config
             .resolve_failover_with(name, &|key| loaded.env_lookup(key))
         {
-            Ok(chain) => chain
-                .iter()
-                .map(|bound| bound.target.to_string())
-                .collect::<Vec<_>>()
-                .join(" -> "),
+            Ok(chain) => {
+                let body = chain
+                    .iter()
+                    .map(|bound| crate::output::format_target_label(&bound.target))
+                    .collect::<Vec<_>>()
+                    .join(" -> ");
+                let explicit_only = chain.iter().any(|bound| {
+                    bound
+                        .target
+                        .harness
+                        .as_ref()
+                        .is_some_and(HarnessKind::is_explicit_only)
+                });
+                if explicit_only {
+                    crate::output::format_check_explicit_only_profile_body(&body)
+                } else {
+                    body
+                }
+            }
             Err(error) => crate::output::format_check_profile_warning_body(&error.message),
         };
         print!("{}", crate::output::format_check_profile_line(name, &body));
@@ -1915,6 +1934,36 @@ fn reconcile_detached_process(
     interrupt_current_task(store, &record.id, Some(record.executor_epoch), failure_code)
 }
 
+/// The redacted reason a settled, unsuccessful durable task failed, read from
+/// the run ledger record it names. Best effort: a missing ledger, an
+/// unreadable line or an absent record leaves the status output unchanged.
+async fn durable_failure_summary(
+    storage: &StoragePaths,
+    record: &TaskRecord,
+) -> Option<crate::output::TaskFailureSummary> {
+    use vyane_core::Ledger as _;
+
+    if !record.state.is_terminal() || record.state == DurableTaskState::Succeeded {
+        return None;
+    }
+    let run_id = record.ledger_run_id.as_deref()?;
+    // The run started after the task row was created; allow for clock skew.
+    let since = record.created_at - chrono::Duration::minutes(5);
+    let records = vyane_ledger::JsonlLedger::new(&storage.ledger_path)
+        .query(RunQuery {
+            owner: Some(LOCAL_TASK_OWNER.to_owned()),
+            since: Some(since),
+            limit: Some(usize::MAX),
+            ..RunQuery::default()
+        })
+        .await
+        .ok()?;
+    records
+        .iter()
+        .find(|run| run.run_id == run_id)
+        .and_then(crate::output::TaskFailureSummary::from_run)
+}
+
 async fn run_task_status(args: TaskStatusArgs) -> Result<ExitCode> {
     let (storage, tasks_dir) = crate::app::resolve_paths_with_tasks()?;
     let paths = TaskPaths::new(&tasks_dir, &args.id);
@@ -1948,16 +1997,18 @@ async fn run_task_status(args: TaskStatusArgs) -> Result<ExitCode> {
             };
         }
         let log_tail = paths.tail_log(10);
+        let failure = durable_failure_summary(&storage, &record).await;
         if args.json {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&DurableTaskStatusJson {
                     task: &record,
                     log_tail: &log_tail,
+                    failure_summary: failure.as_ref(),
                 })?
             );
         } else {
-            crate::output::print_durable_task_status(&record, &log_tail);
+            crate::output::print_durable_task_status(&record, failure.as_ref(), &log_tail);
         }
         return Ok(exit_for_observed_task(&record));
     }
@@ -2239,7 +2290,8 @@ async fn run_durable_task_cancel(
     if record.state == DurableTaskState::Queued {
         record = request_cancel_current(store, id, record.executor_epoch)?;
         if record.state.is_terminal() {
-            return Ok(finish_observed_terminal_cancel(id, paths, &record).await);
+            // A queued task has no worker yet: this request settles it.
+            return Ok(finish_requested_cancel(id, paths, &record).await);
         }
         // An attach may win the queued cancellation CAS. In that case continue
         // through controller verification instead of reporting false success.
@@ -2539,7 +2591,7 @@ async fn run_durable_task_cancel(
         let current = store
             .get(LOCAL_TASK_OWNER, id)?
             .ok_or_else(|| anyhow!("durable task `{id}` disappeared after cancellation"))?;
-        Ok(finish_observed_terminal_cancel(id, paths, &current).await)
+        Ok(finish_requested_cancel(id, paths, &current).await)
     } else {
         let interrupted = interrupt_current_task(
             store,
@@ -2631,6 +2683,25 @@ async fn finish_observed_terminal_cancel(
     println!(
         "{}",
         crate::output::format_task_already_state_line(id, record.state)
+    );
+    ExitCode::SUCCESS
+}
+
+/// Report a task that settled after this call requested its cancellation:
+/// `cancelled` when the request took effect, otherwise the state the run
+/// reached first. A task that was already terminal before the request goes
+/// through [`finish_observed_terminal_cancel`] instead.
+async fn finish_requested_cancel(id: &str, paths: &TaskPaths, record: &TaskRecord) -> ExitCode {
+    if !cleanup_observed_terminal(id, paths, record).await {
+        return ExitCode::from(1);
+    }
+    println!(
+        "{}",
+        crate::output::format_task_cancel_settled_line(
+            id,
+            record.state == DurableTaskState::Cancelled,
+            record.state
+        )
     );
     ExitCode::SUCCESS
 }
