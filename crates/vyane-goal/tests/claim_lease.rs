@@ -831,7 +831,7 @@ const CLAIM_CHILD_DB_ENV: &str = "VYANE_GOAL_CLAIM_CHILD_DB";
 const CLAIM_CHILD_WORKER_ENV: &str = "VYANE_GOAL_CLAIM_CHILD_WORKER";
 
 #[test]
-fn same_process_goal_connections_serialize_across_aliased_and_readonly_handles() {
+fn same_process_goal_handles_share_one_engine_across_aliased_and_readonly_handles() {
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::Duration;
 
@@ -950,21 +950,35 @@ fn same_process_goal_connections_serialize_across_aliased_and_readonly_handles()
     // cleanly even when a pre-fix baseline fails the overlap assertions below.
     drop(external_guard.0.take());
 
-    assert!(
-        matches!(rw_read_overlap, Err(RecvTimeoutError::Timeout)),
-        "aliased same-process read opened an overlapping SQLite connection while another handle was live: {rw_read_overlap:?}"
+    // Writable handles share one resident engine: reads use pooled WAL
+    // readers and complete against the last committed snapshot while the
+    // aliased writer waits for the external lock. Read-only handles reuse the
+    // same resident engine. Neither opens a short-lived connection, so the
+    // former per-call serialization is no longer needed for VFS lock safety.
+    let rw_loaded = rw_read_overlap
+        .expect("aliased read must not wait behind a blocked writer")
+        .expect("aliased read succeeded")
+        .expect("seeded goal exists");
+    assert_eq!(
+        rw_loaded.claim_generation, 0,
+        "read sees the pre-claim snapshot"
     );
-    assert!(
-        matches!(ro_read_overlap, Err(RecvTimeoutError::Timeout)),
-        "readonly same-process read opened an overlapping SQLite connection while another handle was live: {ro_read_overlap:?}"
+    let ro_loaded = ro_read_overlap
+        .expect("readonly read must not wait behind a blocked writer")
+        .expect("readonly read succeeded")
+        .expect("seeded goal exists");
+    assert_eq!(
+        ro_loaded.claim_generation, 0,
+        "read sees the pre-claim snapshot"
     );
+    ro_open_overlap
+        .expect("readonly open must not wait behind a blocked writer")
+        .expect("readonly open succeeded");
+    // An aliased writable open repeats its locked schema validation on the
+    // resident writer connection, so it still waits for the in-flight write.
     assert!(
         matches!(reopen_overlap, Err(RecvTimeoutError::Timeout)),
-        "aliased same-process open ran while another handle to the same database was live: {reopen_overlap:?}"
-    );
-    assert!(
-        matches!(ro_open_overlap, Err(RecvTimeoutError::Timeout)),
-        "readonly same-process open ran while another handle to the same database was live: {ro_open_overlap:?}"
+        "aliased same-process open ran while another handle's write was in flight: {reopen_overlap:?}"
     );
 
     let claimed = writer_done_rx
@@ -973,28 +987,15 @@ fn same_process_goal_connections_serialize_across_aliased_and_readonly_handles()
         .expect("writer claim must succeed");
     assert_eq!(claimed.claim_generation, 1);
 
-    let rw_loaded = rw_read_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("aliased read must unblock once held connection closes")
-        .expect("aliased read succeeded")
-        .expect("seeded goal exists");
-    assert_eq!(rw_loaded.claim_generation, 1);
-
-    let ro_loaded = ro_read_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("readonly read must unblock once held connection closes")
-        .expect("readonly read succeeded")
-        .expect("seeded goal exists");
-    assert_eq!(ro_loaded.claim_generation, 1);
-
     reopen_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("aliased open must unblock once held connection closes")
+        .expect("aliased open must unblock once the write commits")
         .expect("aliased open succeeded");
-    ro_open_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("readonly open must unblock once held connection closes")
-        .expect("readonly open succeeded");
+    let after = store_direct
+        .get(OWNER, "seeded-1")
+        .expect("read after claim")
+        .expect("seeded goal exists");
+    assert_eq!(after.claim_generation, 1);
 
     writer.join().expect("join writer");
     reader.join().expect("join aliased reader");

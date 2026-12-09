@@ -50,6 +50,40 @@ pub enum AgentStoreError {
     Io(#[from] std::io::Error),
 }
 
+impl From<vyane_store::StoreError> for AgentStoreError {
+    fn from(error: vyane_store::StoreError) -> Self {
+        use vyane_store::StoreError;
+
+        match error {
+            StoreError::InvalidInput(message) => Self::InvalidInput(message),
+            StoreError::UnsupportedSchema { found, supported } => {
+                Self::UnsupportedSchema { found, supported }
+            }
+            StoreError::CorruptData(message) => Self::CorruptData(message),
+            StoreError::Sqlite(error) => Self::Sqlite(error),
+            StoreError::Io(error) => {
+                // Store hooks box agent errors without a direct `StoreError`
+                // counterpart inside `Io`; recover them unchanged.
+                if error
+                    .get_ref()
+                    .is_some_and(|inner| inner.is::<AgentStoreError>())
+                {
+                    match error
+                        .into_inner()
+                        .map(|inner| inner.downcast::<AgentStoreError>())
+                    {
+                        Some(Ok(agent)) => *agent,
+                        Some(Err(other)) => Self::Io(std::io::Error::other(other)),
+                        None => Self::Io(std::io::Error::other("agent store error")),
+                    }
+                } else {
+                    Self::Io(error)
+                }
+            }
+        }
+    }
+}
+
 impl AgentStoreError {
     /// Stable snake_case *kind* token; ids/reasons/IO payloads stay out.
     #[must_use]

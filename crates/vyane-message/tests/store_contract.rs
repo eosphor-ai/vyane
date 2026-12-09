@@ -137,6 +137,53 @@ fn exact_lease(consumer: &str) -> LeaseRequest {
 }
 
 #[test]
+fn resident_store_rejects_out_of_process_schema_drift_and_upgrade() {
+    let (directory, _clock, store) = test_store();
+    let path = directory.path().join("messages.sqlite3");
+    let seeded = store
+        .enqueue("alice", &message("before-drift", "body", "worker-a"))
+        .unwrap();
+    let id = seeded.bundle.message.id;
+    // Warm the resident reader so later reads reuse the cached schema check.
+    assert!(store.get("alice", &id).unwrap().is_some());
+
+    // Same `user_version`, different schema: every read and write must still
+    // compare the full schema manifest after the drift commits.
+    let external = Connection::open(&path).unwrap();
+    external
+        .execute_batch("CREATE TABLE unexpected_schema_drift (value TEXT);")
+        .unwrap();
+    assert!(matches!(
+        store.get("alice", &id),
+        Err(MessageStoreError::CorruptData(_))
+    ));
+    assert!(matches!(
+        store.enqueue("alice", &message("after-drift", "body", "worker-a")),
+        Err(MessageStoreError::CorruptData(_))
+    ));
+
+    // Restoring the schema makes the same resident handle usable again.
+    external
+        .execute_batch("DROP TABLE unexpected_schema_drift;")
+        .unwrap();
+    assert!(store.get("alice", &id).unwrap().is_some());
+
+    // A newer schema version is rejected by resident reads and writes.
+    external
+        .pragma_update(None, "user_version", vyane_message::SCHEMA_VERSION + 1)
+        .unwrap();
+    drop(external);
+    assert!(matches!(
+        store.get("alice", &id),
+        Err(MessageStoreError::UnsupportedSchema { .. })
+    ));
+    assert!(matches!(
+        store.enqueue("alice", &message("after-upgrade", "body", "worker-a")),
+        Err(MessageStoreError::UnsupportedSchema { .. })
+    ));
+}
+
+#[test]
 fn enqueue_restart_dedupe_and_body_free_events() {
     let (directory, _clock, store) = test_store();
     let canary = "PRIVATE-BODY-CANARY";
@@ -167,7 +214,12 @@ fn enqueue_restart_dedupe_and_body_free_events() {
     let events = reopened.events("alice", &first.bundle.message.id).unwrap();
     assert_eq!(events.len(), 1);
     assert!(!serde_json::to_string(&events).unwrap().contains(canary));
-    let raw = std::fs::read(directory.path().join("messages.sqlite3")).unwrap();
+    // The resident engine keeps its WAL open, so committed pages may still sit
+    // in the `-wal` sidecar rather than the main file until a checkpoint.
+    let mut raw = std::fs::read(directory.path().join("messages.sqlite3")).unwrap();
+    if let Ok(wal) = std::fs::read(directory.path().join("messages.sqlite3-wal")) {
+        raw.extend_from_slice(&wal);
+    }
     assert!(String::from_utf8_lossy(&raw).contains(canary));
 }
 
