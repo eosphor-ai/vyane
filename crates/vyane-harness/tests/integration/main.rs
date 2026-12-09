@@ -40,3 +40,5 @@ mod trusted_web_fetch;
 mod trusted_web_search;
 #[cfg(windows)]
 mod windows_job_containment;
+#[cfg(windows)]
+mod windows_start_gate;

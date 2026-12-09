@@ -65,6 +65,17 @@ use crate::sandbox::{SandboxError, SandboxWrapConfig, prepare_sandboxed_command}
 /// Win32 `CREATE_NEW_PROCESS_GROUP` flag passed via `Command::creation_flags`.
 #[cfg(windows)]
 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+/// Win32 `CREATE_SUSPENDED`: the new process's initial thread does not run
+/// until the creator resumes it. This is the Windows lifecycle start gate.
+#[cfg(windows)]
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
+
+/// Whether the lifecycle start gate is the Unix shell sentinel, which reads its
+/// release token from piped stdin and receives the target environment over a
+/// private descriptor. The Windows gate is a suspended leader instead: its
+/// stdin stays null and it is created with its final environment, because no
+/// code in it runs before the parent resumes it.
+const SENTINEL_START_GATE: bool = cfg!(unix);
 
 /// How the child terminated, before error classification.
 #[derive(Debug)]
@@ -795,11 +806,54 @@ fn prepare_start_gate(child: &mut Child) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new().write(true).open(path)
 }
 
-#[cfg(not(unix))]
+#[cfg(unix)]
+fn release_start_gate(gate: &mut std::fs::File) -> std::io::Result<()> {
+    std::io::Write::write_all(gate, b"vyane-start\n")
+}
+
+/// The Windows start gate: the leader was created with `CREATE_SUSPENDED`
+/// and assigned to its kill-on-close Job Object before any of its code ran.
+/// Releasing the gate resumes it through the creator's process handle.
+#[cfg(windows)]
+struct SuspendedLeaderGate {
+    process: std::os::windows::io::RawHandle,
+    pid: u32,
+}
+
+#[cfg(windows)]
+fn prepare_start_gate(child: &mut Child) -> std::io::Result<SuspendedLeaderGate> {
+    let (Some(process), Some(pid)) = (child.raw_handle(), child.id()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "suspended harness leader has no process handle",
+        ));
+    };
+    Ok(SuspendedLeaderGate { process, pid })
+}
+
+#[cfg(windows)]
+fn release_start_gate(gate: &mut SuspendedLeaderGate) -> std::io::Result<()> {
+    vyane_core::proc::resume_suspended_process(gate.process, gate.pid).map_err(
+        |error| match error {
+            vyane_core::proc::ProcError::Os(error) => error,
+            other => std::io::Error::other(other.to_string()),
+        },
+    )
+}
+
+#[cfg(not(any(unix, windows)))]
 fn prepare_start_gate(_child: &mut Child) -> std::io::Result<std::fs::File> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "lifecycle start gates require Unix file descriptors",
+        "lifecycle start gates require Unix file descriptors or a Windows suspended leader",
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn release_start_gate(_gate: &mut std::fs::File) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "lifecycle start gates require Unix file descriptors or a Windows suspended leader",
     ))
 }
 
@@ -839,7 +893,7 @@ async fn authorize_and_release_start_gate(
                     "harness timed out during target release authorization",
                 ));
             }
-            std::io::Write::write_all(&mut gate, b"vyane-start\n").map_err(|source| {
+            release_start_gate(&mut gate).map_err(|source| {
                 VyaneError::with_source(
                     ErrorKind::SpawnFailed,
                     format!("failed to release lifecycle start gate for `{program}`"),
@@ -1006,12 +1060,20 @@ async fn spawn_controlled_harness_child(
 
     #[cfg(not(unix))]
     {
-        let _ = control.reporter;
         let _ = control.pinned_workdir_fd;
         let _ = control.target_env_fd;
         let _ = control.network_channel_fd;
         let _ = control.native_mount_fds;
         install_process_group(command, control.seccomp_filter_fd)?;
+        // A lifecycle-controlled Windows leader is created suspended. It runs
+        // no code until `authorize_and_release_start_gate` resumes it, which
+        // happens only after it is in its Job Object and `Started` is durable.
+        #[cfg(windows)]
+        if control.reporter.is_some() {
+            command.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED);
+        }
+        #[cfg(not(windows))]
+        let _ = control.reporter;
         let _ = control.native_spawn_gate;
         spawn_harness_child(
             command,
@@ -1079,9 +1141,18 @@ async fn spawn_with_job(
             source,
         )
     })?;
+    let start_gated = control.reporter.is_some();
     let (mut child, sentinel_status) =
         spawn_controlled_harness_child(command, program, control).await?;
     let attached = attach_child_to_job(&mut child, job, program).await?;
+    if start_gated && attached.is_none() {
+        // A suspended leader cannot exit on its own. Without a job there is no
+        // whole-tree control, so the gate must never be released.
+        return Err(VyaneError::new(
+            ErrorKind::SpawnFailed,
+            format!("suspended harness `{program}` exited before Job Object containment"),
+        ));
+    }
     Ok((child, sentinel_status, attached))
 }
 
@@ -1538,11 +1609,11 @@ async fn run_capture_with_pinned_limit_confined(
         ));
     }
     let control_deadline = control_deadline(timeout)?;
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     if lifecycle_reporter.is_some() {
         return Err(VyaneError::new(
             ErrorKind::Unsupported,
-            "durable harness lifecycle control requires a Unix start gate",
+            "durable harness lifecycle control requires a Unix or Windows start gate",
         ));
     }
     #[cfg(not(unix))]
@@ -1620,11 +1691,13 @@ async fn run_capture_with_pinned_limit_confined(
         ));
     }
     let mut cmd = harness_command(program, args, start_gated, sandbox.as_ref())?;
-    cmd.stdin(if start_gated || stdin_payload.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    });
+    cmd.stdin(
+        if (start_gated && SENTINEL_START_GATE) || stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        },
+    );
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     // On platforms without POSIX process groups, dropping the async run still
@@ -1633,9 +1706,10 @@ async fn run_capture_with_pinned_limit_confined(
 
     // The trusted sentinel starts without target loader/startup variables. The
     // target receives its full environment from private descriptor 6 only
-    // after the start gate is authorized.
+    // after the start gate is authorized. A Windows gated leader is created
+    // suspended, so it is given its final environment directly.
     cmd.env_clear();
-    if start_gated {
+    if start_gated && SENTINEL_START_GATE {
         cmd.env("PATH", "/usr/bin:/bin");
     } else {
         cmd.envs(env);
@@ -2045,11 +2119,11 @@ async fn run_stream_capture_inner(
         ));
     }
     let control_deadline = control_deadline(timeout)?;
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     if lifecycle_reporter.is_some() {
         return Err(VyaneError::new(
             ErrorKind::Unsupported,
-            "durable harness lifecycle control requires a Unix start gate",
+            "durable harness lifecycle control requires a Unix or Windows start gate",
         ));
     }
     #[cfg(not(unix))]
@@ -2083,17 +2157,19 @@ async fn run_stream_capture_inner(
     #[cfg(not(unix))]
     let inherited_target_env_fd = None;
     let mut cmd = harness_command(program, args, start_gated, sandbox.as_ref())?;
-    cmd.stdin(if start_gated || stdin_payload.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    });
+    cmd.stdin(
+        if (start_gated && SENTINEL_START_GATE) || stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        },
+    );
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     cmd.kill_on_drop(true);
 
     cmd.env_clear();
-    if start_gated {
+    if start_gated && SENTINEL_START_GATE {
         cmd.env("PATH", "/usr/bin:/bin");
     } else {
         cmd.envs(env);
