@@ -1098,7 +1098,7 @@ impl GoalStore for SqliteGoalStore {
     fn get(&self, owner: &str, id: &str) -> Result<Option<GoalRecord>> {
         validate_owner(owner)?;
         validate_goal_id(id)?;
-        self.read(|connection| get_in_connection(&connection, owner, id))
+        self.read(|connection| get_in_connection(connection, owner, id))
     }
 
     fn continuity_projection_snapshot(
@@ -2420,7 +2420,7 @@ impl GoalStore for SqliteGoalStore {
     ) -> Result<Option<TakeoverApproval>> {
         validate_owner(owner)?;
         validate_goal_id(approval_id)?;
-        self.read(|connection| select_takeover_approval_by_id(&connection, owner, approval_id))
+        self.read(|connection| select_takeover_approval_by_id(connection, owner, approval_id))
     }
 
     fn list_takeover_approvals(
@@ -2432,7 +2432,7 @@ impl GoalStore for SqliteGoalStore {
         if let Some(goal_id) = goal_id {
             validate_goal_id(goal_id)?;
         }
-        self.read(|connection| list_takeover_approvals_in_connection(&connection, owner, goal_id))
+        self.read(|connection| list_takeover_approvals_in_connection(connection, owner, goal_id))
     }
 }
 

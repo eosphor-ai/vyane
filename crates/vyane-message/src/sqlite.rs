@@ -467,12 +467,12 @@ impl MessageStore for SqliteMessageStore {
         validate_owner(owner)?;
         validate_text("message id", message_id, 64)?;
         self.read(|connection| {
-            if publication_status(&connection, owner, message_id)?
+            if publication_status(connection, owner, message_id)?
                 != Some(MessagePublicationStatus::Published)
             {
                 return Ok(None);
             }
-            get_bundle(&connection, owner, message_id)
+            get_bundle(connection, owner, message_id)
         })
     }
 
@@ -532,7 +532,7 @@ impl MessageStore for SqliteMessageStore {
         validate_owner(owner)?;
         idempotency.validate()?;
         self.read(|connection| {
-            let Some(stored) = publication_by_key(&connection, owner, idempotency)? else {
+            let Some(stored) = publication_by_key(connection, owner, idempotency)? else {
                 return Ok(None);
             };
             if stored.request_digest != *expected_digest {
@@ -567,7 +567,7 @@ impl MessageStore for SqliteMessageStore {
                  ORDER BY p.conversation_sequence ASC, m.id ASC LIMIT ?5"
                 );
                 query_messages(
-                    &connection,
+                    connection,
                     &sql,
                     params![
                         owner,
@@ -585,7 +585,7 @@ impl MessageStore for SqliteMessageStore {
                  ORDER BY p.conversation_sequence ASC, m.id ASC LIMIT ?3"
                 );
                 query_messages(
-                    &connection,
+                    connection,
                     &sql,
                     params![
                         owner,
@@ -600,7 +600,7 @@ impl MessageStore for SqliteMessageStore {
             for message in &messages {
                 items.push(MessageBundle {
                     message: message.clone(),
-                    deliveries: deliveries_for_message(&connection, owner, &message.id)?,
+                    deliveries: deliveries_for_message(connection, owner, &message.id)?,
                 });
             }
             let next_cursor = has_more
@@ -672,9 +672,9 @@ impl MessageStore for SqliteMessageStore {
             let has_more = ids.len() > query.limit;
             let mut items = Vec::with_capacity(query.limit.min(ids.len()));
             for delivery_id in ids.into_iter().take(query.limit) {
-                let delivery = get_delivery(&connection, owner, &delivery_id)?
+                let delivery = get_delivery(connection, owner, &delivery_id)?
                     .ok_or(MessageStoreError::NotFound)?;
-                let message = get_message(&connection, owner, &delivery.message_id)?
+                let message = get_message(connection, owner, &delivery.message_id)?
                     .ok_or(MessageStoreError::NotFound)?;
                 items.push(MailboxMessage { message, delivery });
             }
@@ -950,7 +950,7 @@ impl MessageStore for SqliteMessageStore {
         validate_owner(owner)?;
         validate_text("delivery id", delivery_id, 64)?;
         self.read(|connection| {
-            Ok(get_transport_receipts(&connection, owner, delivery_id)?
+            Ok(get_transport_receipts(connection, owner, delivery_id)?
                 .map_or_else(Vec::new, |(receipts, _)| receipts))
         })
     }
@@ -990,7 +990,7 @@ impl MessageStore for SqliteMessageStore {
             let Some(delivery_id) = delivery_id else {
                 return Ok(None);
             };
-            let (receipts, _) = get_transport_receipts(&connection, owner, &delivery_id)?
+            let (receipts, _) = get_transport_receipts(connection, owner, &delivery_id)?
                 .ok_or_else(|| {
                     MessageStoreError::CorruptData("transport receipt batch is absent".into())
                 })?;
@@ -1000,9 +1000,9 @@ impl MessageStore for SqliteMessageStore {
                 .ok_or_else(|| {
                     MessageStoreError::CorruptData("transport receipt locator is absent".into())
                 })?;
-            let delivery = get_delivery(&connection, owner, &delivery_id)?
+            let delivery = get_delivery(connection, owner, &delivery_id)?
                 .ok_or(MessageStoreError::NotFound)?;
-            let message = get_message(&connection, owner, &delivery.message_id)?
+            let message = get_message(connection, owner, &delivery.message_id)?
                 .ok_or(MessageStoreError::NotFound)?;
             Ok(Some(TransportReceiptResolution {
                 receipt,

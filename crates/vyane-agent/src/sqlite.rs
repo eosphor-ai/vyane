@@ -803,13 +803,13 @@ impl AgentStore for SqliteAgentStore {
     fn get_worker(&self, owner: &str, worker_id: &str) -> Result<Option<WorkerRecord>> {
         validate_owner(owner)?;
         validate_text("worker id", worker_id, MAX_ID_BYTES)?;
-        self.read(|connection| get_worker(&connection, owner, worker_id))
+        self.read(|connection| get_worker(connection, owner, worker_id))
     }
 
     fn get_run(&self, owner: &str, run_id: &str) -> Result<Option<AgentRunRecord>> {
         validate_owner(owner)?;
         validate_text("run id", run_id, MAX_ID_BYTES)?;
-        self.read(|connection| get_run(&connection, owner, run_id))
+        self.read(|connection| get_run(connection, owner, run_id))
     }
 
     fn claim_due(
@@ -1459,7 +1459,7 @@ impl AgentStore for SqliteAgentStore {
     fn get_completion(&self, owner: &str, run_id: &str) -> Result<Option<RunCompletionRecord>> {
         validate_owner(owner)?;
         validate_text("completion run id", run_id, MAX_ID_BYTES)?;
-        self.read(|connection| get_completion(&connection, owner, run_id))
+        self.read(|connection| get_completion(connection, owner, run_id))
     }
 
     fn completion_for_recovery(
@@ -1650,7 +1650,7 @@ impl AgentStore for SqliteAgentStore {
         validate_owner(owner)?;
         validate_text("root worker id", root_worker_id, MAX_ID_BYTES)?;
         self.read(|connection| {
-            let workers = subtree_workers(&connection, owner, root_worker_id)?;
+            let workers = subtree_workers(connection, owner, root_worker_id)?;
             topology_from_workers(workers, root_worker_id)
         })
     }

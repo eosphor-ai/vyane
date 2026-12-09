@@ -405,6 +405,10 @@ pub struct SqliteEngine {
     schema_tag: &'static str,
     require_current_schema: SchemaCheckFn,
     configure_connection: fn(&Connection) -> Result<()>,
+    /// Revalidate and tighten Windows WAL sidecars after each successful
+    /// [`SqliteEngine::write_inline`] operation, matching the writer thread's
+    /// post-commit check for databases in a non-private parent directory.
+    tighten_inline_sidecars: bool,
     config: EngineConfig,
     _init_lock: Arc<Mutex<()>>,
     lifecycle: Arc<RwLock<()>>,
@@ -490,10 +494,10 @@ impl SqliteEngine {
 
         let mutated = (spec.migrate_and_validate)(&mut connection, path)?;
         #[cfg(windows)]
-        let tighten_sidecars = mutated || crate::path::parent_has_non_private_mode(path);
+        let parent_non_private = crate::path::parent_has_non_private_mode(path);
         #[cfg(not(windows))]
-        let tighten_sidecars = mutated;
-        if tighten_sidecars {
+        let parent_non_private = false;
+        if mutated || parent_non_private {
             // Newly created or reopened WAL/SHM sidecars in a non-private
             // parent directory must be tightened immediately after SQLite
             // opens or migrates the database.
@@ -506,6 +510,7 @@ impl SqliteEngine {
             schema_tag: spec.schema_tag,
             require_current_schema: spec.require_current_schema,
             configure_connection: spec.configure_connection,
+            tighten_inline_sidecars: parent_non_private,
             config,
             _init_lock: Arc::clone(&lookup.init_lock),
             lifecycle: Arc::clone(&lookup.lifecycle),
@@ -734,6 +739,10 @@ impl SqliteEngine {
     /// itself. Writes are serialized per engine but are not group-committed;
     /// each operation pays its own commit fsync.
     ///
+    /// On Windows, when the database lives in a non-private parent directory,
+    /// the WAL sidecars are revalidated and tightened after every successful
+    /// operation, as the writer thread does after each commit.
+    ///
     /// An engine whose dedicated writer thread already started (because
     /// [`Self::write`] ran) rejects inline writes instead of opening a
     /// second writer connection. Concurrent [`Self::read`] calls use pooled
@@ -746,7 +755,14 @@ impl SqliteEngine {
         let _life = acquire_read(&self.lifecycle);
         self.security.ensure_fresh(&self.path).map_err(E::from)?;
         let mut borrowed = self.checkout_inline_writer().map_err(E::from)?;
-        operation(borrowed.conn_mut())
+        let value = operation(borrowed.conn_mut())?;
+        if self.tighten_inline_sidecars {
+            // Newly created or recreated sidecars in a non-private parent
+            // directory are tightened after the operation's commit, exactly
+            // as the writer thread does after each batch commit.
+            validate_database_files(&self.path).map_err(E::from)?;
+        }
+        Ok(value)
     }
 
     fn checkout_inline_writer(&self) -> Result<BorrowedConnection<'_>> {
