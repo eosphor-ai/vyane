@@ -6,6 +6,8 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Français](README.fr.md) · [Deutsch](README.de.md) · [Português (Brasil)](README.pt-BR.md)
 
+> **Stale translation.** This page was last synchronized with the English README at source baseline `a409e89` (2026-11-29). The [English README](README.md) has changed since then and is authoritative; read it for current facts. See [translation status](docs/TRANSLATING.md).
+
 Para desarrolladores que utilizan varios agentes de programación o proveedores de modelos: asigna nombres a tus destinos, envía una tarea a uno o varios y conserva juntos los resultados y el historial de intentos. Usa Claude Code o Codex CLI para programar, o llama directamente a una API de modelos para obtener texto.
 
 > **Desarrollo inicial.** Instalación solo desde el código fuente en un workspace de 18 crates en Rust (`0.1.0`, MSRV Rust 1.88, MIT OR Apache-2.0); las API son inestables y algunas capacidades siguen siendo parciales, módulos de biblioteca sin conectar o ausentes. La reanudación de sesiones nativas y la repetición automática tras un reinicio no están terminadas. Consulta los [límites actuales](docs/PROJECT-STATUS.md).
