@@ -12,7 +12,6 @@ rust-version.workspace = true
 [dependencies]
 vyane-core = { workspace = true }
 tokio = { workspace = true }
-tokio-util = { workspace = true }
 futures = { workspace = true }
 async-trait = { workspace = true }
 thiserror = { workspace = true }
@@ -27,7 +26,7 @@ vyane-ledger = { workspace = true }
 # `test-util` adds the paused-clock helpers (`start_paused`, time advance) the
 # acceptance suite uses to drive delayed mocks and timeouts deterministically.
 tokio = { workspace = true, features = ["test-util"] }
-async-stream = "0.3"
+async-stream = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 

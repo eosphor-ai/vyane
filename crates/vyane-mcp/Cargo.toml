@@ -28,3 +28,6 @@ chrono = { workspace = true }
 [dev-dependencies]
 rmcp = { workspace = true, features = ["client"] }
 tempfile = { workspace = true }
+
+[lints]
+workspace = true

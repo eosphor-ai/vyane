@@ -2615,7 +2615,6 @@ dependencies = [
  "clap",
  "command-fds",
  "dashmap",
- "dirs",
  "fs4",
  "futures",
  "getrandom 0.4.3",
@@ -2756,7 +2755,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "tokio-util",
  "tracing",
  "uuid",
  "vyane-core",
@@ -2846,7 +2844,6 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "thiserror",
  "toml",
  "vyane-core",
 ]
@@ -2948,9 +2945,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "tokio-util",
  "toml",
- "tracing",
  "uuid",
  "vyane-core",
  "vyane-kernel",
