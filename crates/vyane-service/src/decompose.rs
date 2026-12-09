@@ -1091,6 +1091,7 @@ impl DecomposeStepExecutor for ServiceDecomposeExecutor<'_> {
             system: None,
             timeout_secs: Some(self.timeout_secs),
             labels: Vec::new(),
+            effort: None,
         };
         // Drop the error as a value. Its display text can quote the selector.
         let (status, output) = match self.service.dispatch(params, self.cancel.clone()).await {

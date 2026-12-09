@@ -63,7 +63,7 @@ const WORKER_SETTLEMENT_GRACE: Duration = Duration::from_secs(6);
 /// Bound waits after an exact, verified SIGKILL.
 const FORCED_PROCESS_CLEANUP_GRACE: Duration = Duration::from_secs(2);
 
-fn is_local_detached_dispatch(record: &TaskRecord) -> bool {
+pub(crate) fn is_local_detached_dispatch(record: &TaskRecord) -> bool {
     is_local_dispatch(record, TaskOrigin::CliDetached)
 }
 
@@ -304,7 +304,8 @@ async fn run_mcp(config_path: Option<PathBuf>, args: McpArgs) -> Result<ExitCode
             execution_cwd,
         ));
         let server = vyane_mcp::McpHttpServer::bind(
-            vyane_mcp::VyaneMcpServer::with_workflow_control(service, workflow_control),
+            vyane_mcp::VyaneMcpServer::with_workflow_control(service, workflow_control)
+                .with_task_control(Arc::new(crate::mcp_task::DetachedTaskControl)),
             http_config,
         )
         .await?;
@@ -338,7 +339,9 @@ async fn run_mcp(config_path: Option<PathBuf>, args: McpArgs) -> Result<ExitCode
     let workflow_control = Arc::new(crate::mcp_workflow::AuthenticatedWorkflowControl::new(
         execution_cwd,
     ));
-    vyane_mcp::run_stdio_with_workflow_control(service, workflow_control).await?;
+    let server = vyane_mcp::VyaneMcpServer::with_workflow_control(service, workflow_control)
+        .with_task_control(Arc::new(crate::mcp_task::DetachedTaskControl));
+    vyane_mcp::run_stdio_server(server).await?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -745,11 +748,12 @@ async fn run_dispatch(config_path: Option<PathBuf>, args: DispatchArgs) -> Resul
                 task.session = Some(SessionRef::try_new(session.clone())?);
             }
             task.native_resume = args.resume.clone();
-            let plan = vyane_service::plan_dispatch_with(
+            let plan = vyane_service::plan_dispatch_with_effort(
                 &loaded,
                 &args.target,
                 &mut task,
                 args.quota_snapshot.as_deref(),
+                args.effort,
             )?;
             vyane_kernel::validate_explicit_native_resume(&task, &plan.chain)?;
             if explicit_harness_failover_rejected(&args, &plan.chain) {
@@ -782,6 +786,7 @@ async fn run_dispatch(config_path: Option<PathBuf>, args: DispatchArgs) -> Resul
                     system: task.system.clone(),
                     timeout_secs: task.timeout.map(|duration| duration.as_secs()),
                     labels: Vec::new(),
+                    effort: None,
                 })?;
                 Ok((service.runtime().clone(), ruled.system))
             });
@@ -1091,6 +1096,7 @@ fn spawn_detached_dispatch(
         config: config_path,
         target_snapshot,
         capability_plan: Some(prepared.capability_snapshot().clone()),
+        effort: args.effort,
     };
     let envelope = WorkerEnvelope::new(job);
     let paths = TaskPaths::new(&tasks_dir, &run_id);
@@ -1351,7 +1357,12 @@ async fn worker_body(
     let chain = if task.labels.get("routing.mode").map(String::as_str) == Some("auto") {
         vyane_service::replay_recorded_auto_chain(&loaded, &job.target, &task.labels)
     } else {
-        resolve_target_chain(&loaded, &job.target)
+        resolve_target_chain(&loaded, &job.target).and_then(|mut chain| {
+            if let Some(effort) = job.effort {
+                vyane_service::apply_request_effort(&mut chain, effort)?;
+            }
+            Ok(chain)
+        })
     }
     .with_context(|| format!("resolve config/target for {}", args.id))?;
     verify_target_snapshot(&job.target_snapshot, &chain, &loaded.config)?;
@@ -1792,7 +1803,7 @@ async fn run_task_list(args: TaskListArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn list_all_local_tasks(store: &SqliteTaskStore) -> Result<Vec<TaskRecord>> {
+pub(crate) fn list_all_local_tasks(store: &SqliteTaskStore) -> Result<Vec<TaskRecord>> {
     let mut query = TaskQuery {
         kinds: vec![TaskKind::Dispatch],
         origins: vec![TaskOrigin::CliDetached],
@@ -1811,7 +1822,7 @@ fn list_all_local_tasks(store: &SqliteTaskStore) -> Result<Vec<TaskRecord>> {
     Ok(records)
 }
 
-fn reconcile_detached_process(
+pub(crate) fn reconcile_detached_process(
     store: &SqliteTaskStore,
     paths: &TaskPaths,
     record: TaskRecord,
@@ -3033,7 +3044,11 @@ async fn run_broadcast(config_path: Option<PathBuf>, args: BroadcastArgs) -> Res
             }
             let mut chains = Vec::with_capacity(targets.len());
             for target in &targets {
-                chains.push(resolve_target_chain(&loaded, target)?);
+                let mut chain = resolve_target_chain(&loaded, target)?;
+                if let Some(effort) = args.effort {
+                    vyane_service::override_chain_effort(&mut chain, effort);
+                }
+                chains.push(chain);
             }
             Ok((loaded, targets, chains))
         });
@@ -3066,6 +3081,7 @@ async fn run_broadcast(config_path: Option<PathBuf>, args: BroadcastArgs) -> Res
                     system: task.system.clone(),
                     timeout_secs: task.timeout.map(|duration| duration.as_secs()),
                     labels: Vec::new(),
+                    effort: None,
                 })?;
                 Ok((service.runtime().clone(), ruled.system))
             });

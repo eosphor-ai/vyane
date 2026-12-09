@@ -35,6 +35,7 @@ mod history_view;
 mod init_cmd;
 mod liveness;
 mod mcp_smoke;
+mod mcp_task;
 mod mcp_workflow;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]

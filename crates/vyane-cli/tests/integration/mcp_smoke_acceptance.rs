@@ -26,15 +26,18 @@ const TOOLS: &[&str] = &[
     "vyane_route",
     "vyane_session_inspect",
     "vyane_sessions",
+    "vyane_task_cancel",
+    "vyane_task_list",
+    "vyane_task_status",
     "vyane_workflow_cancel",
     "vyane_workflow_plan",
     "vyane_workflow_status",
     "vyane_workflow_submit",
 ];
 
-/// `vyane mcp-smoke` prints at most its default of 16 names. `tool_count` stays
+/// `vyane mcp-smoke` prints at most its default of 19 names. `tool_count` stays
 /// the full sorted set.
-const SMOKE_DEFAULT_NAME_LIMIT: usize = 16;
+const SMOKE_DEFAULT_NAME_LIMIT: usize = 19;
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

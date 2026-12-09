@@ -185,6 +185,7 @@ fn params(system: Option<&str>) -> DispatchParams {
         system: system.map(str::to_owned),
         timeout_secs: None,
         labels: Vec::new(),
+        effort: None,
     }
 }
 
@@ -313,6 +314,7 @@ async fn dispatch_and_broadcast_send_the_rules_to_the_executor() {
                 system: None,
                 timeout_secs: None,
                 labels: Vec::new(),
+                effort: None,
             },
             CancellationToken::new(),
         )

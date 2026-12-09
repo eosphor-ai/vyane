@@ -24,7 +24,17 @@
 //! per-profile transport identity) to the static report. An embedding process
 //! may inject an authenticated [`WorkflowControl`] port to add workflow
 //! submit/status/cancel without giving this crate daemon discovery or
-//! credentials. The `vyane mcp` CLI injects that port and exposes sixteen tools.
+//! credentials. It may also inject a [`TaskControl`] port to add owner-scoped
+//! background-task tools (`vyane_task_list`, `vyane_task_status`,
+//! `vyane_task_cancel`) without giving this crate task-store access. The
+//! `vyane mcp` CLI injects both ports and exposes nineteen tools.
+//!
+//! `vyane_dispatch` and `vyane_broadcast` accept an optional `effort`
+//! (`low`, `medium`, `high`, `xhigh`, `max`) that overrides the profile
+//! default. A single named CLI-harness target that cannot map the level is
+//! refused with `invalid_argument` before anything runs; `auto` routes,
+//! failover chains and broadcast targets apply the level per leg under the
+//! kernel's effort admission.
 //!
 //! ## Tool result contract
 //!
@@ -47,8 +57,12 @@
 
 mod capabilities;
 pub mod http_server;
+mod task_control;
 
 pub use capabilities::RUNTIME_CAPABILITIES_SCOPE;
+pub use task_control::{
+    TaskCancelView, TaskControl, TaskControlError, TaskControlFuture, TaskView,
+};
 
 pub use http_server::{
     DEFAULT_IO_TIMEOUT, DEFAULT_MAX_REQUEST_BODY_BYTES, DEFAULT_MCP_HTTP_PATH, McpHttpServer,
@@ -72,7 +86,7 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
-use vyane_core::{ErrorKind, RunStatus, Target, VyaneError};
+use vyane_core::{Effort, ErrorKind, RunStatus, Target, VyaneError};
 use vyane_kernel::{
     COLLABORATION_MAX_PARTICIPANTS_CAP, CollaborationError, CollaborationLimits,
     CollaborationPattern, CollaborationSession, CollaborationStatus,
@@ -91,7 +105,7 @@ use vyane_service::{
     RoundtableOutcome, RoundtableParticipant, RoundtableRequest, RoundtableRequestError,
     RoundtableRunError, RoundtableRunner, RoutePreviewParams, RunView,
     ServiceCollaborationExecutor, ServiceDecomposeExecutor, ServiceRoundtableExecutor, SessionView,
-    SubtaskOutcome, SubtaskStatus, VyaneService, parse_outcome_group_by,
+    SubtaskOutcome, SubtaskStatus, UnsupportedRequestEffort, VyaneService, parse_outcome_group_by,
 };
 use vyane_workflow::{
     WORKFLOW_PLAN_MAX_PROMPT_BYTES, WORKFLOW_PLAN_MAX_ROUTE_VALUES, WORKFLOW_PLAN_MAX_SYSTEM_BYTES,
@@ -120,6 +134,9 @@ const WORKFLOW_SERVER_INSTRUCTIONS: &str = "Vyane multi-model dispatch and durab
     use workflow status before retrying an outcome_unknown submission, and workflow cancel for idempotent cancellation. \
     A result with operation_status=completed is final even when detail_omitted=true; never retry it as an execution failure.";
 
+const TASK_TOOL_INSTRUCTIONS: &str = " Use vyane_task_list, vyane_task_status, and vyane_task_cancel for your detached background dispatch tasks; \
+    they return task metadata without the task text, paths, or raw errors, and cancel goes through the verified local cancel path.";
+
 /// The MCP server. Holds one clone-cheap [`VyaneService`] and the macro-generated
 /// tool router. Cloning is fine: `VyaneService` is itself `Clone` (everything
 /// behind an `Arc`), and rmcp requires the handler to be `Clone + Send + Sync`.
@@ -127,8 +144,17 @@ const WORKFLOW_SERVER_INSTRUCTIONS: &str = "Vyane multi-model dispatch and durab
 pub struct VyaneMcpServer {
     service: VyaneService,
     workflow_control: Option<Arc<dyn WorkflowControl>>,
+    task_control: Option<Arc<dyn TaskControl>>,
     tool_router: ToolRouter<Self>,
 }
+
+const WORKFLOW_CONTROL_TOOLS: [&str; 3] = [
+    "vyane_workflow_submit",
+    "vyane_workflow_status",
+    "vyane_workflow_cancel",
+];
+
+const TASK_CONTROL_TOOLS: [&str; 3] = ["vyane_task_list", "vyane_task_status", "vyane_task_cancel"];
 
 /// Boxed future used by the object-safe workflow control boundary.
 pub type WorkflowControlFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -370,6 +396,14 @@ pub struct DispatchArgs {
     /// frontier failover legs.
     #[serde(default)]
     pub allow_frontier: Option<bool>,
+    /// Reasoning effort for this run: `low`, `medium`, `high`, `xhigh`, or
+    /// `max`. Overrides the profile default. A single named CLI-harness target
+    /// that cannot map the level returns invalid_argument before anything
+    /// runs. For `auto` and failover chains each leg follows the profile
+    /// effort rules: a harness that maps no effort drops it, and a primary
+    /// outside its harness's levels fails.
+    #[serde(default)]
+    pub effort: Option<String>,
 }
 
 /// Arguments for `vyane_broadcast`.
@@ -398,6 +432,12 @@ pub struct BroadcastArgs {
     /// Per-attempt timeout in seconds. Absent = no timeout.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// Reasoning effort for every target: `low`, `medium`, `high`, `xhigh`,
+    /// or `max`. Overrides profile defaults. Each target follows the profile
+    /// effort rules, so a target whose harness cannot take the level reports
+    /// its own error item.
+    #[serde(default)]
+    pub effort: Option<String>,
 }
 
 /// Arguments for `vyane_roundtable`.
@@ -744,6 +784,15 @@ pub struct SessionInspectArgs {
     pub session_id: String,
 }
 
+/// Arguments shared by task status and cancellation.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskIdArgs {
+    /// Canonical lowercase UUID of one of your background tasks.
+    #[schemars(length(min = 36, max = 36))]
+    pub id: String,
+}
+
 /// Arguments shared by workflow status and cancellation.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -837,6 +886,11 @@ struct ToolItems<T> {
 #[derive(Serialize)]
 struct SessionInspectResponse {
     session: SessionView,
+}
+
+#[derive(Serialize)]
+struct TaskStatusResponse {
+    task: TaskView,
 }
 
 #[derive(Serialize)]
@@ -1122,6 +1176,32 @@ impl SafeToolError {
         }
     }
 
+    const fn unsupported_effort() -> Self {
+        Self::invalid_argument("effort level is not supported by the target harness")
+    }
+
+    fn task_control(error: TaskControlError) -> Self {
+        // Kind-only; no task ids or source errors.
+        tracing::warn!(
+            error = error.as_str(),
+            "task control error mapped to public MCP error"
+        );
+        match error {
+            TaskControlError::NotFound => Self {
+                code: PublicErrorCode::NotFound,
+                message: "task was not found",
+            },
+            TaskControlError::Unavailable => Self {
+                code: PublicErrorCode::Unavailable,
+                message: "task control is unavailable",
+            },
+            TaskControlError::Internal => Self {
+                code: PublicErrorCode::Internal,
+                message: "task operation failed",
+            },
+        }
+    }
+
     fn workflow_control(error: WorkflowControlError) -> Self {
         // Kind-only; no free-form request bodies or run ids (WP-335).
         tracing::warn!(
@@ -1164,18 +1244,11 @@ impl SafeToolError {
 #[tool_router]
 impl VyaneMcpServer {
     pub fn new(service: VyaneService) -> Self {
-        let mut tool_router = Self::tool_router();
-        for name in [
-            "vyane_workflow_submit",
-            "vyane_workflow_status",
-            "vyane_workflow_cancel",
-        ] {
-            tool_router.map.remove(name);
-        }
         Self {
             service,
             workflow_control: None,
-            tool_router,
+            task_control: None,
+            tool_router: Self::enabled_tool_router(false, false),
         }
     }
 
@@ -1187,8 +1260,33 @@ impl VyaneMcpServer {
         Self {
             service,
             workflow_control: Some(workflow_control),
-            tool_router: Self::tool_router(),
+            task_control: None,
+            tool_router: Self::enabled_tool_router(true, false),
         }
+    }
+
+    /// Enable the three background-task tools (`vyane_task_list`,
+    /// `vyane_task_status`, `vyane_task_cancel`) backed by `task_control`.
+    #[must_use]
+    pub fn with_task_control(mut self, task_control: Arc<dyn TaskControl>) -> Self {
+        self.task_control = Some(task_control);
+        self.tool_router = Self::enabled_tool_router(self.workflow_control.is_some(), true);
+        self
+    }
+
+    fn enabled_tool_router(workflow: bool, tasks: bool) -> ToolRouter<Self> {
+        let mut tool_router = Self::tool_router();
+        if !workflow {
+            for name in WORKFLOW_CONTROL_TOOLS {
+                tool_router.map.remove(name);
+            }
+        }
+        if !tasks {
+            for name in TASK_CONTROL_TOOLS {
+                tool_router.map.remove(name);
+            }
+        }
+        tool_router
     }
 
     /// Dispatch a single task to one resolved target chain.
@@ -1221,6 +1319,10 @@ impl VyaneMcpServer {
                 return Ok(error_json(SafeToolError::invalid_argument(message)));
             }
         };
+        let effort = match parse_effort(args.effort.as_deref()) {
+            Ok(effort) => effort,
+            Err(error) => return Ok(error_json(error)),
+        };
         let labels = dispatch_labels(&args);
         let params = DispatchParams {
             task: args.task,
@@ -1231,6 +1333,7 @@ impl VyaneMcpServer {
             system: args.system,
             timeout_secs: args.timeout_secs,
             labels,
+            effort,
         };
         match self.service.dispatch(params, cancel).await {
             Ok(outcome) => {
@@ -1278,6 +1381,10 @@ impl VyaneMcpServer {
                 return Ok(error_json(SafeToolError::invalid_argument(message)));
             }
         };
+        let effort = match parse_effort(args.effort.as_deref()) {
+            Ok(effort) => effort,
+            Err(error) => return Ok(error_json(error)),
+        };
         let params = BroadcastParams {
             task: args.task,
             targets: args.targets,
@@ -1286,6 +1393,7 @@ impl VyaneMcpServer {
             system: args.system,
             timeout_secs: args.timeout_secs,
             labels: Vec::new(),
+            effort,
         };
         match self.service.broadcast(params, cancel).await {
             Ok(results) => {
@@ -1749,6 +1857,71 @@ impl VyaneMcpServer {
             Err(error) => Ok(error_json(SafeToolError::workflow_control(error))),
         }
     }
+
+    /// List the caller's detached background dispatch tasks.
+    #[tool(
+        description = "List your detached background dispatch tasks, newest first. Returns { items: [...] } with id, task_digest, target, state, timestamps, revision, ledger_run_id, failure_code and persistence; never the task text, paths, or raw errors.",
+        input_schema = rmcp::handler::server::tool::schema_for_type::<rmcp::model::EmptyObject>()
+    )]
+    async fn vyane_task_list(&self, arguments: JsonObject) -> Result<CallToolResult, McpError> {
+        if !arguments.is_empty() {
+            return Ok(error_json(SafeToolError::invalid_argument(
+                "arguments do not match the tool schema",
+            )));
+        }
+        let Some(control) = &self.task_control else {
+            return Ok(error_json(SafeToolError::task_control(
+                TaskControlError::Unavailable,
+            )));
+        };
+        match control.list().await {
+            Ok(items) => Ok(success_json(&ToolItems { items })),
+            Err(error) => Ok(error_json(SafeToolError::task_control(error))),
+        }
+    }
+
+    /// Read one of the caller's background tasks.
+    #[tool(
+        description = "Return { task } for one of your detached background dispatch tasks by id. Another owner's task, or an id that is not a background dispatch task, is not_found. Never returns the task text, paths, or raw errors.",
+        input_schema = rmcp::handler::server::tool::schema_for_type::<TaskIdArgs>()
+    )]
+    async fn vyane_task_status(&self, arguments: JsonObject) -> Result<CallToolResult, McpError> {
+        let id = match task_id(arguments) {
+            Ok(id) => id,
+            Err(error) => return Ok(error_json(error)),
+        };
+        let Some(control) = &self.task_control else {
+            return Ok(error_json(SafeToolError::task_control(
+                TaskControlError::Unavailable,
+            )));
+        };
+        match control.status(id).await {
+            Ok(task) => Ok(success_json(&TaskStatusResponse { task })),
+            Err(error) => Ok(error_json(SafeToolError::task_control(error))),
+        }
+    }
+
+    /// Cancel one of the caller's background tasks through the verified
+    /// local cancel path.
+    #[tool(
+        description = "Cancel one of your detached background dispatch tasks by id through the same identity-verified path as `vyane task cancel`. Returns { confirmed, task }: confirmed=true when the task is cancelled or had already finished, false when cancellation was refused or could not be confirmed. Another owner's task is not_found.",
+        input_schema = rmcp::handler::server::tool::schema_for_type::<TaskIdArgs>()
+    )]
+    async fn vyane_task_cancel(&self, arguments: JsonObject) -> Result<CallToolResult, McpError> {
+        let id = match task_id(arguments) {
+            Ok(id) => id,
+            Err(error) => return Ok(error_json(error)),
+        };
+        let Some(control) = &self.task_control else {
+            return Ok(error_json(SafeToolError::task_control(
+                TaskControlError::Unavailable,
+            )));
+        };
+        match control.cancel(id).await {
+            Ok(view) => Ok(success_json(&view)),
+            Err(error) => Ok(error_json(SafeToolError::task_control(error))),
+        }
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -1761,11 +1934,7 @@ impl rmcp::ServerHandler for VyaneMcpServer {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
             .with_protocol_version(ProtocolVersion::V_2025_11_25)
             .with_server_info(Implementation::new("vyane", env!("CARGO_PKG_VERSION")))
-            .with_instructions(if self.workflow_control.is_some() {
-                WORKFLOW_SERVER_INSTRUCTIONS
-            } else {
-                BASE_SERVER_INSTRUCTIONS
-            })
+            .with_instructions(self.instructions())
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
@@ -1794,6 +1963,29 @@ pub async fn run_stdio_with_workflow_control(
     Ok(())
 }
 
+impl VyaneMcpServer {
+    fn instructions(&self) -> String {
+        let base = if self.workflow_control.is_some() {
+            WORKFLOW_SERVER_INSTRUCTIONS
+        } else {
+            BASE_SERVER_INSTRUCTIONS
+        };
+        if self.task_control.is_some() {
+            format!("{base}{TASK_TOOL_INSTRUCTIONS}")
+        } else {
+            base.to_owned()
+        }
+    }
+}
+
+/// Run an already-configured server over stdio, for an embedding process that
+/// enables optional ports such as [`VyaneMcpServer::with_task_control`].
+pub async fn run_stdio_server(server: VyaneMcpServer) -> Result<()> {
+    let running = server.serve(stdio()).await?;
+    running.waiting().await?;
+    Ok(())
+}
+
 // ---- helpers ----------------------------------------------------------------
 
 /// Deserialize raw MCP arguments inside the handler so `serde` diagnostics can
@@ -1805,6 +1997,27 @@ where
 {
     serde_json::from_value(serde_json::Value::Object(arguments))
         .map_err(|_| SafeToolError::invalid_argument("arguments do not match the tool schema"))
+}
+
+fn task_id(arguments: JsonObject) -> std::result::Result<String, SafeToolError> {
+    let args: TaskIdArgs = parse_arguments(arguments)?;
+    if !task_control::is_canonical_task_id(&args.id) {
+        return Err(SafeToolError::invalid_argument(
+            "id must be a canonical lowercase UUID",
+        ));
+    }
+    Ok(args.id)
+}
+
+/// Parse an optional effort token with [`Effort`]'s `FromStr`. The rejected
+/// value is never echoed.
+fn parse_effort(raw: Option<&str>) -> std::result::Result<Option<Effort>, SafeToolError> {
+    raw.map(|value| {
+        value.parse::<Effort>().map_err(|_| {
+            SafeToolError::invalid_argument("effort must be one of low, medium, high, xhigh, max")
+        })
+    })
+    .transpose()
 }
 
 fn workflow_caller_id(arguments: JsonObject) -> std::result::Result<WorkflowRunId, SafeToolError> {
@@ -2978,6 +3191,12 @@ impl std::io::Write for BoundedJsonWriter {
 /// context frame. An untyped `anyhow` chain is always the generic internal
 /// category.
 fn classify_service_error(error: &anyhow::Error) -> SafeToolError {
+    if error
+        .chain()
+        .any(|cause| cause.downcast_ref::<UnsupportedRequestEffort>().is_some())
+    {
+        return SafeToolError::unsupported_effort();
+    }
     if let Some(error) = error
         .chain()
         .find_map(|cause| cause.downcast_ref::<DiagnosticError>())
@@ -3428,6 +3647,7 @@ mod tests {
             route_tags: Vec::new(),
             route_candidates: Vec::new(),
             allow_frontier: None,
+            effort: None,
         }
     }
 
@@ -3439,6 +3659,7 @@ mod tests {
             sandbox: None,
             system: None,
             timeout_secs: None,
+            effort: None,
         }
     }
 
@@ -3692,6 +3913,7 @@ mod tests {
             system: args.system,
             timeout_secs: args.timeout_secs,
             labels,
+            effort: None,
         };
         assert_eq!(params.task, "write tests");
         assert_eq!(params.target, "codex");

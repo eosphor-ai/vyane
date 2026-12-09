@@ -43,6 +43,7 @@ impl GoalSegmentRuntime for DispatchGoalRuntime {
                     system: None,
                     timeout_secs: Some(request.timeout.as_secs().max(1)),
                     labels: Vec::new(),
+                    effort: None,
                 },
                 cancel,
             )

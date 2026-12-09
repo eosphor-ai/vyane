@@ -194,6 +194,7 @@ impl AgentRunExecutor for ProcessAgentRunExecutor {
             system: input.policy.system.clone(),
             timeout_secs: Some(timeout_secs),
             labels: input.policy.labels.clone(),
+            effort: None,
         };
         let prepared = match self.service.prepare_harness_dispatch(params) {
             Ok(prepared) => prepared,

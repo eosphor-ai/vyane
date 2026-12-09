@@ -47,7 +47,7 @@ use crate::outcomes::{
     validate_outcome_group_by,
 };
 use crate::owner::OwnerContext;
-use crate::routing::{DispatchPlan, plan_dispatch};
+use crate::routing::{DispatchPlan, plan_dispatch, plan_dispatch_with_effort};
 use crate::rules::{ServiceRules, ServiceRulesConfig};
 use crate::secret_hook::{RunCredentialOffer, RunSecretError, RunSecretLease, SecretBrokerHook};
 use crate::selector::{resolve_target_chain, split_targets};
@@ -69,6 +69,10 @@ pub struct DispatchParams {
     pub system: Option<String>,
     pub timeout_secs: Option<u64>,
     pub labels: Vec<String>,
+    /// Explicit per-request effort that overrides the profile default. `None`
+    /// keeps the profile (or route) effort. See
+    /// [`crate::plan_dispatch_with_effort`] for when it is refused up front.
+    pub effort: Option<Effort>,
 }
 
 /// Parameters for direct streaming execution against one explicitly named CLI
@@ -188,6 +192,10 @@ pub struct BroadcastParams {
     pub system: Option<String>,
     pub timeout_secs: Option<u64>,
     pub labels: Vec<String>,
+    /// Explicit per-request effort applied to every leg of every target. It
+    /// is not checked up front; kernel admission decides per leg (see
+    /// [`crate::override_chain_effort`]).
+    pub effort: Option<Effort>,
 }
 
 /// Read-only history filter.
@@ -879,10 +887,11 @@ impl VyaneService {
             anyhow::bail!("streaming does not support sessions");
         }
         let selector = params.target.clone();
+        let effort = params.effort;
         let mut task = self.task_from_dispatch(params)?;
         task.native_resume = resume;
         validate_user_routing_labels(&task.labels)?;
-        let plan = self.plan_dispatch(&selector, &mut task)?;
+        let plan = self.plan_request(&selector, &mut task, effort)?;
         let [bound] = plan.chain.as_slice() else {
             anyhow::bail!("streaming requires exactly one resolved target");
         };
@@ -1214,9 +1223,10 @@ impl VyaneService {
         cancel: CancellationToken,
     ) -> Result<DispatchOutcome> {
         let selector = params.target.clone();
+        let effort = params.effort;
         let mut task = self.task_from_dispatch(params)?;
         validate_user_routing_labels(&task.labels)?;
-        let plan = self.plan_dispatch(&selector, &mut task)?;
+        let plan = self.plan_request(&selector, &mut task, effort)?;
         dispatcher
             .dispatch(&task, plan.chain, cancel)
             .await
@@ -1251,9 +1261,10 @@ impl VyaneService {
             anyhow::bail!("authorized harness dispatch supports only fresh sessionless execution");
         }
         let selector = params.target.clone();
+        let effort = params.effort;
         let mut task = self.task_from_dispatch(params)?;
         validate_user_routing_labels(&task.labels)?;
-        let plan = self.plan_dispatch(&selector, &mut task)?;
+        let plan = self.plan_request(&selector, &mut task, effort)?;
         if plan
             .chain
             .iter()
@@ -1299,6 +1310,16 @@ impl VyaneService {
         plan_dispatch(&self.loaded, selector, task)
     }
 
+    /// [`Self::plan_dispatch`] with the request's explicit effort, if any.
+    fn plan_request(
+        &self,
+        selector: &str,
+        task: &mut TaskSpec,
+        effort: Option<Effort>,
+    ) -> Result<DispatchPlan> {
+        plan_dispatch_with_effort(&self.loaded, selector, task, None, effort)
+    }
+
     /// Fan out one task across multiple targets concurrently.
     ///
     /// Each comma-separated target is resolved into its own chain, then all
@@ -1328,6 +1349,7 @@ impl VyaneService {
         cancel: CancellationToken,
     ) -> Result<Vec<(String, anyhow::Result<DispatchOutcome>)>> {
         let targets = split_targets(&params.targets)?;
+        let effort = params.effort;
         let mut task = build_task_spec(
             params.task,
             params.workdir,
@@ -1345,7 +1367,10 @@ impl VyaneService {
         let mut resolve_errors: Vec<Option<anyhow::Error>> = Vec::with_capacity(targets.len());
         for target in &targets {
             match resolve_target_chain(&self.loaded, target) {
-                Ok(chain) => {
+                Ok(mut chain) => {
+                    if let Some(effort) = effort {
+                        crate::routing::override_chain_effort(&mut chain, effort);
+                    }
                     chains.push(Some(chain));
                     resolve_errors.push(None);
                 }
@@ -1607,6 +1632,7 @@ impl VyaneService {
         }
 
         let selector = params.target.clone();
+        let effort = params.effort;
         let ServiceDispatchOptions {
             execution,
             directory_lock,
@@ -1617,7 +1643,7 @@ impl VyaneService {
         } = options;
         let mut task = self.task_from_dispatch(params)?;
         validate_user_routing_labels(&task.labels)?;
-        let plan = self.plan_dispatch(&selector, &mut task)?;
+        let plan = self.plan_request(&selector, &mut task, effort)?;
         let has_explicit_only = plan.chain.iter().any(|bound| {
             bound
                 .target
@@ -2385,6 +2411,7 @@ mod tests {
             system: None,
             timeout_secs: None,
             labels: Vec::new(),
+            effort: None,
         });
         let Err(error) = result else {
             panic!("empty session must not panic or succeed");
@@ -2508,6 +2535,7 @@ mod tests {
             system: None,
             timeout_secs: None,
             labels,
+            effort: None,
         }
     }
 
@@ -2771,6 +2799,7 @@ mod tests {
                     system: None,
                     timeout_secs: None,
                     labels: vec!["owner=tenant-b".into()],
+                    effort: None,
                 },
                 CancellationToken::new(),
             )

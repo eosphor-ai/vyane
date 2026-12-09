@@ -2801,6 +2801,7 @@ dependencies = [
  "vyane-kernel",
  "vyane-router",
  "vyane-service",
+ "vyane-task",
  "vyane-workflow",
 ]
 

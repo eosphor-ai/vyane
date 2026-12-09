@@ -655,6 +655,7 @@ impl PromptRunner for ServiceRunner {
             system: None,
             timeout_secs: None,
             labels: Vec::new(),
+            effort: None,
         };
         let outcome = service
             .dispatch_stream_with_resume(params, resume, cancel, move |event| {
