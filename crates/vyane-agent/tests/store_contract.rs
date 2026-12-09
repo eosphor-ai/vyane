@@ -172,6 +172,61 @@ fn owner_isolation_is_absent_semantics_and_ids_may_repeat() {
 }
 
 #[test]
+fn resident_store_rejects_out_of_process_schema_drift_and_upgrade() {
+    let (directory, clock, store) = store();
+    let path = directory.path().join("agent.sqlite");
+    let now = clock.now();
+    store
+        .create_root("alice", &worker("worker", None), &run("run", "worker", now))
+        .unwrap();
+    // Warm the resident reader so later reads reuse the cached schema check.
+    assert!(store.get_run("alice", "run").unwrap().is_some());
+
+    // Same `user_version`, different schema: every read and write must still
+    // compare the full schema manifest after the drift commits.
+    let external = rusqlite::Connection::open(&path).unwrap();
+    external
+        .execute_batch("CREATE TABLE unexpected_schema_drift (value TEXT);")
+        .unwrap();
+    assert!(matches!(
+        store.get_run("alice", "run"),
+        Err(AgentStoreError::CorruptData(_))
+    ));
+    assert!(matches!(
+        store.create_root(
+            "alice",
+            &worker("after-drift", None),
+            &run("after-drift-run", "after-drift", now)
+        ),
+        Err(AgentStoreError::CorruptData(_))
+    ));
+
+    // Restoring the schema makes the same resident handle usable again.
+    external
+        .execute_batch("DROP TABLE unexpected_schema_drift;")
+        .unwrap();
+    assert!(store.get_run("alice", "run").unwrap().is_some());
+
+    // A newer schema version is rejected by resident reads and writes.
+    external
+        .pragma_update(None, "user_version", vyane_agent::SCHEMA_VERSION + 1)
+        .unwrap();
+    drop(external);
+    assert!(matches!(
+        store.get_run("alice", "run"),
+        Err(AgentStoreError::UnsupportedSchema { .. })
+    ));
+    assert!(matches!(
+        store.create_root(
+            "alice",
+            &worker("after-upgrade", None),
+            &run("after-upgrade-run", "after-upgrade", now)
+        ),
+        Err(AgentStoreError::UnsupportedSchema { .. })
+    ));
+}
+
+#[test]
 fn restart_preserves_run_topology_and_body_free_events() {
     let (directory, clock, store) = store();
     let path = directory.path().join("agent.sqlite");

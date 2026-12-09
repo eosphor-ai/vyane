@@ -159,7 +159,8 @@ fn task_schema_spec() -> SchemaSpec {
             }
             Ok(())
         },
-        migrate_and_validate: |connection| {
+        configure_connection: |_| Ok(()),
+        migrate_and_validate: |connection, _path| {
             migrate_and_validate_task_schema(connection).map_err(to_store_error)
         },
         require_current_schema: |connection| {

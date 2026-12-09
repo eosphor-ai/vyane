@@ -65,7 +65,7 @@ pub fn sqlite_sidecar(path: &Path, suffix: &str) -> PathBuf {
 pub fn canonical_db_key(path: &Path) -> Result<PathBuf> {
     if path.as_os_str().is_empty() || path.file_name().is_none() || ends_with_path_separator(path) {
         return Err(StoreError::InvalidInput(
-            "task database path must include a file name".into(),
+            "database path must include a file name".into(),
         ));
     }
     #[cfg(windows)]
@@ -77,7 +77,7 @@ pub fn canonical_db_key(path: &Path) -> Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
     if absolute.file_name().is_none() || ends_with_path_separator(&absolute) {
         return Err(StoreError::InvalidInput(
-            "task database path must include a file name".into(),
+            "database path must include a file name".into(),
         ));
     }
     let mut cursor = absolute.as_path();
@@ -127,7 +127,7 @@ pub fn canonical_db_key(path: &Path) -> Result<PathBuf> {
     }
     if resolved.file_name().is_none() {
         return Err(StoreError::InvalidInput(
-            "task database path must include a file name".into(),
+            "database path must include a file name".into(),
         ));
     }
     Ok(fold_lock_key_case(resolved))
@@ -151,7 +151,7 @@ fn trim_windows_component(name: &std::ffi::OsStr) -> Result<std::ffi::OsString> 
     }
     if units.is_empty() {
         return Err(StoreError::InvalidInput(
-            "task database path must include a file name".into(),
+            "database path must include a file name".into(),
         ));
     }
     Ok(std::ffi::OsString::from_wide(&units))
@@ -217,10 +217,10 @@ fn ends_with_path_separator(path: &Path) -> bool {
 pub fn regular_database_file_exists(path: &Path) -> Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(StoreError::InvalidInput(
-            "task database path must not traverse a symlink".into(),
+            "database path must not traverse a symlink".into(),
         )),
         Ok(metadata) if !metadata.is_file() => Err(StoreError::InvalidInput(
-            "task database files must be regular files".into(),
+            "database files must be regular files".into(),
         )),
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -334,11 +334,11 @@ pub fn parse_database_header(header: &[u8]) -> Result<DatabaseHeader> {
 }
 
 fn header_symlink_error() -> StoreError {
-    StoreError::InvalidInput("task database path must not traverse a symlink".into())
+    StoreError::InvalidInput("database path must not traverse a symlink".into())
 }
 
 fn header_not_file_error() -> StoreError {
-    StoreError::InvalidInput("task database files must be regular files".into())
+    StoreError::InvalidInput("database files must be regular files".into())
 }
 
 fn regular_file_metadata(path: &Path) -> Result<std::fs::Metadata> {
@@ -463,7 +463,7 @@ pub fn create_closed_database_candidate(parent: &Path) -> Result<PathBuf> {
                     if !metadata.is_file() || metadata.permissions().mode() & 0o7777 != 0o600 {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
-                            "new task database candidate is not a private regular file",
+                            "new database candidate is not a private regular file",
                         ));
                     }
                     Ok(())
@@ -481,7 +481,7 @@ pub fn create_closed_database_candidate(parent: &Path) -> Result<PathBuf> {
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
-        "could not reserve a unique task database candidate",
+        "could not reserve a unique database candidate",
     )
     .into())
 }
@@ -518,12 +518,12 @@ fn validate_private_directory(path: &Path) -> Result<()> {
     let metadata = std::fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(StoreError::InvalidInput(
-            "task database parent must be a real directory".into(),
+            "database parent must be a real directory".into(),
         ));
     }
     if metadata.permissions().mode() & 0o022 != 0 {
         return Err(StoreError::InvalidInput(
-            "task database parent must not be group- or world-writable".into(),
+            "database parent must not be group- or world-writable".into(),
         ));
     }
     Ok(())
@@ -537,7 +537,7 @@ fn reject_symlink_components(path: &Path) -> Result<()> {
         match std::fs::symlink_metadata(&current) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(StoreError::InvalidInput(
-                    "task database path must not traverse a symlink".into(),
+                    "database path must not traverse a symlink".into(),
                 ));
             }
             Ok(_) => {}
@@ -554,7 +554,7 @@ fn reject_existing_sidecar_symlinks(path: &Path) -> Result<()> {
         match std::fs::symlink_metadata(candidate) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(StoreError::InvalidInput(
-                    "task database sidecars must not be symlinks".into(),
+                    "database sidecars must not be symlinks".into(),
                 ));
             }
             Ok(_) => {}
@@ -571,14 +571,14 @@ fn validate_database_file(path: &Path, required: bool) -> Result<()> {
 
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(StoreError::InvalidInput(
-            "task database files must not be symlinks".into(),
+            "database files must not be symlinks".into(),
         )),
         Ok(metadata) if !metadata.is_file() => Err(StoreError::InvalidInput(
-            "task database files must be regular files".into(),
+            "database files must be regular files".into(),
         )),
         Ok(metadata) if metadata.permissions().mode() & 0o7777 != 0o600 => {
             Err(StoreError::InvalidInput(
-                "task database file permissions must be 0600; repair them while the store is offline"
+                "database file permissions must be 0600; repair them while the store is offline"
                     .into(),
             ))
         }
@@ -704,12 +704,12 @@ pub fn prepare_database_path(path: &Path) -> Result<()> {
     ) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(StoreError::InvalidInput(
-                "task database path must not traverse a symlink".into(),
+                "database path must not traverse a symlink".into(),
             ));
         }
         Ok(metadata) if !metadata.is_file() => {
             return Err(StoreError::InvalidInput(
-                "task database files must be regular files".into(),
+                "database files must be regular files".into(),
             ));
         }
         Ok(_) => {
@@ -763,7 +763,7 @@ fn create_closed_database_candidate(parent: &Path) -> Result<PathBuf> {
                         .is_some()
                     {
                         return Err(StoreError::InvalidInput(
-                            "new task database candidate is not a private regular file".into(),
+                            "new database candidate is not a private regular file".into(),
                         ));
                     }
                     Ok(())
@@ -781,7 +781,7 @@ fn create_closed_database_candidate(parent: &Path) -> Result<PathBuf> {
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
-        "could not reserve a unique task database candidate",
+        "could not reserve a unique database candidate",
     )
     .into())
 }
@@ -818,10 +818,10 @@ fn reject_symlink_components(path: &Path) -> Result<()> {
         |error| is_transient_windows_io(error, false),
     ) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(StoreError::InvalidInput(
-            "task database path must not traverse a symlink".into(),
+            "database path must not traverse a symlink".into(),
         )),
         Ok(metadata) if !metadata.is_file() => Err(StoreError::InvalidInput(
-            "task database files must be regular files".into(),
+            "database files must be regular files".into(),
         )),
         Ok(_) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -838,12 +838,12 @@ fn reject_existing_sidecar_symlinks(path: &Path) -> Result<()> {
         ) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(StoreError::InvalidInput(
-                    "task database sidecars must not be symlinks".into(),
+                    "database sidecars must not be symlinks".into(),
                 ));
             }
             Ok(metadata) if !metadata.is_file() => {
                 return Err(StoreError::InvalidInput(
-                    "task database files must be regular files".into(),
+                    "database files must be regular files".into(),
                 ));
             }
             Ok(_) => {}
@@ -939,12 +939,12 @@ fn validate_database_file(
     ) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(StoreError::InvalidInput(
-                "task database files must not be symlinks".into(),
+                "database files must not be symlinks".into(),
             ));
         }
         Ok(metadata) if !metadata.is_file() => {
             return Err(StoreError::InvalidInput(
-                "task database files must be regular files".into(),
+                "database files must be regular files".into(),
             ));
         }
         Ok(_) => {}
@@ -976,14 +976,14 @@ fn validate_database_file(
             None => return Ok(()),
             Some(PrivateProblem::Owner) => {
                 return Err(StoreError::InvalidInput(
-                    "task database file must be owned by the current user and must not be a symlink or junction"
+                    "database file must be owned by the current user and must not be a symlink or junction"
                         .into(),
                 ));
             }
             Some(PrivateProblem::Mode) => match sidecar_policy(path) {
                 SidecarModePolicy::Strict => {
                     return Err(StoreError::InvalidInput(
-                        "task database file permissions must be private; repair them while the store is offline"
+                        "database file permissions must be private; repair them while the store is offline"
                             .into(),
                     ));
                 }
@@ -994,7 +994,7 @@ fn validate_database_file(
                         continue;
                     }
                     return Err(StoreError::InvalidInput(
-                        "task database file permissions must be private; repair them while the store is offline"
+                        "database file permissions must be private; repair them while the store is offline"
                             .into(),
                     ));
                 }
@@ -1012,13 +1012,13 @@ fn validate_database_file(
                                 Ok(None) => return Ok(()),
                                 Ok(Some(PrivateProblem::Owner)) => {
                                     return Err(StoreError::InvalidInput(
-                                        "task database file must be owned by the current user and must not be a symlink or junction"
+                                        "database file must be owned by the current user and must not be a symlink or junction"
                                             .into(),
                                     ));
                                 }
                                 Ok(Some(PrivateProblem::Mode)) => {
                                     return Err(StoreError::InvalidInput(
-                                        "task database file permissions must be private; repair them while the store is offline"
+                                        "database file permissions must be private; repair them while the store is offline"
                                             .into(),
                                     ));
                                 }
