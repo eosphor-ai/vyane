@@ -6,6 +6,8 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Français](README.fr.md) · [Deutsch](README.de.md) · [Português (Brasil)](README.pt-BR.md)
 
+> **Stale translation.** This page was last synchronized with the English README at source baseline `a409e89` (2026-11-29). The [English README](README.md) has changed since then and is authoritative; read it for current facts. See [translation status](docs/TRANSLATING.md).
+
 複数のコーディングエージェントやモデル提供元を使う開発者向けです。実行先に名前を付け、1 つまたは複数の実行先にタスクを送り、結果と試行履歴をまとめて残せます。コーディングには Claude Code や Codex CLI を使い、テキスト応答にはモデル API を直接呼び出せます。
 
 > **開発初期段階です。** 18 クレートの Rust ワークスペース（`0.1.0`、MSRV Rust 1.88、MIT OR Apache-2.0）からのソースインストールのみで、API は不安定です。一部機能は部分実装、未接続のライブラリモジュール、または未実装のままです。ネイティブセッションの再開と再起動後の自動再実行は未完成です。[現在の制約](docs/PROJECT-STATUS.md)を確認してください。

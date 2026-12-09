@@ -114,7 +114,10 @@ CLI contracts. The platform split in source is:
   reaches this path is a direct-HTTP dispatch. A legacy status file is
   checked with `verify_identity` (start time, not a birth fingerprint) and is
   not terminated on Windows: off Unix, `signal_group` and `signal_process`
-  are empty and do not deliver a signal.
+  are empty and do not deliver a signal. Unlike Unix, a `cancelling` row
+  takes effect even if the canceller exits right after writing it, because
+  the worker reads the row itself. A worker that does not settle within the
+  grace period is terminated and the row ends `interrupted`.
 - `vyane dispatch --detach` (and `vyane daemon start`) make the submitting
   process's standard input, output, and error handles non-inheritable
   (`vyane_core::proc::disinherit_standard_handles`) before spawning the
@@ -122,7 +125,13 @@ CLI contracts. The platform split in source is:
   inheritable parent handle to the child, so a caller capturing the
   submitter's output through a pipe would not see EOF until the worker
   exited. The worker's own stdout and stderr still go to the run's
-  `task.log`, and its request still arrives over a private stdin pipe.
+  `task.log`, and its request still arrives over a private stdin pipe. Only
+  those three standard handles are changed. Any other inheritable handle the
+  caller passed into the submitter is still inherited by the worker: for
+  example, under `cmd /c "vyane dispatch --detach ... >nul"` cmd keeps an
+  inheritable saved copy of its original stdout, so a caller reading that
+  output still waits for the worker to exit. `vyane daemon start` uses the
+  same helper but has no dedicated captured-pipe test.
 - Production calls of `kill_exact_process_by_fingerprint` are `vyane daemon
   stop` and `vyane task cancel` (through `signal_verified_controller`). The
   fingerprint form is
@@ -143,8 +152,8 @@ CLI contracts. The platform split in source is:
   entries are the current user, SYSTEM, Administrators, or OWNER RIGHTS. SQLite
   openers in `vyane-task` (both `tasks.sqlite3` via `SqliteTaskStore` and
   `dispatch.db` via `SqliteDispatchStore`), `vyane-message`, `vyane-agent`, and
-  `vyane-goal`, and `FsSessionStore`, use these helpers. In `vyane-task`,
-  concurrent Windows opens tolerate transient WAL/SHM sidecar close delays and
+  `vyane-goal`, and `FsSessionStore`, use these helpers. In the shared
+  `vyane-store` path checks used by all four SQLite stores, concurrent Windows opens tolerate transient WAL/SHM sidecar close delays and
   the non-private-parent inherited ACL tightening window with bounded retries
   (a read-only `AwaitInheritedTightening` wait during strict open without
   mutating ACLs, plus bounded re-verification in `TightenInherited`), while main
@@ -154,54 +163,55 @@ CLI contracts. The platform split in source is:
   and `vyane_session_inspect`) is strictly non-mutating and does not repair
   permissions or create locks. That is not a claim that every reparse point or
   every inherited ACE has been given a Unix-mode equivalent.
-- All four SQLite stores (`vyane-task`, `vyane-goal`, `vyane-agent`,
-  `vyane-message`) serialize same-process SQLite connections per canonical
-  database path (`LockedConnection` closes the SQLite `Connection` before
-  releasing its mutex guard) and verify `PRAGMA journal_mode = WAL` readback
-  via `pragma_update_and_check`, failing closed if SQLite remains in a non-WAL
-  mode. All four resolve their lock key (`connection_lock_key` in `vyane-task`,
-  `canonical_lock_key` in `vyane-goal`, `vyane-agent`, and `vyane-message`)
-  without creating directories on disk: they call `std::path::absolute`,
-  canonicalize the deepest existing ancestor, and replay not-yet-created
-  trailing components (including `.`/`..` parent-traversal aliases), leaving
-  parent-directory creation on write/initialization paths while the lock is
-  held. On Windows, all four strip non-verbatim trailing ASCII dots and spaces
-  (`trim_windows_component`) on replayed components while preserving verbatim
-  (`\\?\` and `\\?\UNC\`) paths and rejecting dot-only or space-only components
-  (`vyane-goal` also validates all normal components upfront; `vyane-goal` and
-  `vyane-message` also trim non-verbatim trailing dots and spaces on SQLite
-  `-wal`/`-shm` sidecar paths so sidecar validation targets the same physical
-  files opened by SQLite, whereas `vyane-task` and `vyane-agent` append the
-  suffix to the path as given).
-  All four fold lock-key casing on Windows (and macOS; Linux preserves exact
-  case) so case-varied spellings of one physical database share a single
-  process mutex: `vyane-task` folds bidirectionally through
-  `to_uppercase().to_lowercase()` (collapsing Unicode case aliases such as
-  Greek final sigma and long s before file creation), whereas `vyane-goal`,
-  `vyane-agent`, and `vyane-message` fold via `to_lowercase()`. This
-  serialization is same-process only; cross-process concurrency continues to
-  rely on SQLite WAL, `BEGIN IMMEDIATE`, and `busy_timeout`. Read-only schedule
-  listing in `vyane-cli` (`vyane task schedule list`) calls
-  `SqliteDispatchStore::list_schedules_readonly` in `vyane-task` directly
-  without a read-write open. Under its per-path process lock and after existing
-  symlink/junction/sidecar checks, `open_readonly_database` reads and prechecks
-  the raw 100-byte SQLite file header as a plain file (opening Windows reparse
-  points as themselves and rejecting them, and failing closed on truncated
-  files, missing SQLite magic, foreign `application_id`, or newer `user_version`
-  before SQLite opens the path so foreign WAL databases do not acquire
-  `-wal`/`-shm` sidecars, while deferring an unstamped all-zero header to
-  post-open schema checks), then opens with
-  `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX | SQLITE_OPEN_NOFOLLOW`,
-  returns an empty list when the file is missing, rejects symlinks, junctions,
-  non-regular files, and schema mismatches, and closes the SQLite handle before
-  releasing its per-path lock; `vyane-cli` production code does not depend
-  directly on `rusqlite` (kept in `dev-dependencies`).
+- All four SQLite stores (`vyane-task` for `tasks.sqlite3` and `dispatch.db`,
+  `vyane-goal`, `vyane-agent`, `vyane-message`) open their databases through
+  the resident `vyane-store` engine (`SqliteEngine`): every same-process
+  handle on one database file shares one engine, with one
+  `synchronous = FULL` WAL writer connection and a bounded read-only reader
+  pool. `enable_wal` verifies `PRAGMA journal_mode = WAL` readback and fails
+  closed if SQLite stays in another mode. Engines are keyed by
+  `vyane_store::canonical_db_key`, which never creates directories: it calls
+  `std::path::absolute`, canonicalizes the deepest existing ancestor, and
+  replays not-yet-created trailing components (including `.`/`..` aliases).
+  On Windows it strips non-verbatim trailing ASCII dots and spaces while
+  preserving verbatim (`\\?\` and `\\?\UNC\`) paths and rejects a dot-only or
+  space-only file name (`vyane-goal` also validates every path component up
+  front), and on Windows and macOS it folds case through
+  `to_uppercase().to_lowercase()` (Linux keeps the exact spelling), so
+  case-varied spellings of one physical database share one engine. At-rest
+  path, link, and private-permission checks run when an engine opens or
+  attaches and then at most once per `DEFAULT_SECURITY_RECHECK_INTERVAL`
+  (20 ms) on hot paths, and immediately after a failed check. A database
+  deleted at its path is detected at the next recheck. Windows does not allow
+  deleting or replacing a file SQLite holds open, so no file identity is
+  tracked there; on Unix a file renamed over the path fails the engine closed
+  at the next recheck. Sharing is same-process only; cross-process
+  concurrency still relies on SQLite WAL, `BEGIN IMMEDIATE`, and
+  `busy_timeout`. Read-only schedule listing (`vyane task schedule list`)
+  calls `SqliteDispatchStore::list_schedules_readonly` without a read-write
+  open: it reuses a resident engine when one exists, otherwise prechecks the
+  raw 100-byte SQLite header (failing closed on links, truncated files,
+  missing SQLite magic, a foreign `application_id`, or a newer `user_version`
+  before SQLite opens the path, so foreign WAL databases do not acquire
+  `-wal`/`-shm` sidecars) and reads through a short-lived read-only
+  connection. A missing file yields an empty list and is not created.
+  `vyane-cli` production code does not depend directly on `rusqlite` (kept in
+  `dev-dependencies`).
 - Live run ledger (`ledger.jsonl`) appends, monthly `history_archive`
   rotations, and `vyane-ledger::audit` appends lock on sibling
   `.{file}.vyane-lock` files so Windows mandatory `LockFileEx` locking does
   not block concurrent readers. Event-stream handle caching in `vyane-ledger`
   rechecks open file identity on Windows by volume serial plus file index to
-  avoid NTFS tunneling stale-handle writes.
+  avoid NTFS tunneling stale-handle writes. The run ledger and audit appends
+  also keep their data and sibling lock handles open between appends and
+  apply the same identity check under the lock, reopening a rotated, removed,
+  or replaced file. While a process holds such a cached handle, the parent
+  directory of that ledger or audit file cannot be renamed (removing it still
+  works); the audit cache lasts for the process lifetime unless an idle entry
+  is evicted. Monthly `history_archive` rotation renames the live file while
+  the cached handle is open, which works on NTFS (POSIX rename semantics) but
+  can fail repeatedly for a resident process on volumes without them, such as
+  FAT/exFAT or some SMB shares.
 - `EnvPolicy` matches Windows variable names ASCII-case-insensitively. POSIX
   matching stays case-sensitive.
 - `vyane liveness sandbox-orphans` reads a procfs tree. Without an explicit
@@ -213,7 +223,7 @@ CLI contracts. The platform split in source is:
   warm sleeper children via `WarmSessionManager`, assigns each child to a
   `JobObject` on Windows, and invokes `reap_orphan_descendants` on
   `session/cancel` (closing the job tree unless `VYANE_ACP_JOB=0`). Opting into
-  `VYANE_ACP_REAL=1` or `VYANE_ACP_BACKEND=service` (with optional
+  `--harness <id|auto>`, `VYANE_ACP_REAL=1`, or `VYANE_ACP_BACKEND=service` (with optional
   `VYANE_ACP_TARGET` and `VYANE_ACP_SESSION_STORE=1`) streams real dispatch
   events via `project_session_update` and enables `session/load`, following the
   same Windows harness and direct-HTTP boundaries as `vyane dispatch`.

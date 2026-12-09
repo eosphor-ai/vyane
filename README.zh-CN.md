@@ -6,6 +6,8 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Français](README.fr.md) · [Deutsch](README.de.md) · [Português (Brasil)](README.pt-BR.md)
 
+> **Stale translation.** This page was last synchronized with the English README at source baseline `a409e89` (2026-11-29). The [English README](README.md) has changed since then and is authoritative; read it for current facts. See [translation status](docs/TRANSLATING.md).
+
 如果你同时使用多个编程代理或模型服务，Vyane 可以让你给目标起好名字，把任务交给其中一个或多个，并集中保留结果和尝试记录。编程任务可交给 Claude Code 或 Codex CLI，也可以直接调用模型 API 获取文本回答。
 
 > **开发早期。** 目前仅支持从源码安装，工作区包含 18 个 Rust crate（`0.1.0`，MSRV Rust 1.88，MIT OR Apache-2.0）；API 尚不稳定，部分能力仍处于部分实现、未接线库模块或缺失状态。原生会话恢复和重启后自动重放尚未完成。请先了解[当前边界](docs/PROJECT-STATUS.md)。
