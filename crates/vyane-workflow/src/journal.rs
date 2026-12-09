@@ -572,8 +572,19 @@ impl TempPath {
         &self.path
     }
 
+    /// Atomically rename the temporary file over `destination`.
+    ///
+    /// On Windows a replace fails with `ERROR_ACCESS_DENIED` or
+    /// `ERROR_SHARING_VIOLATION` while another process, such as an antivirus
+    /// or indexing scan of the previous journal, holds `destination` open
+    /// without delete sharing. [`vyane_core::securefile::replace`] retries
+    /// exactly those errors for about one second before reporting them.
+    /// POSIX is a plain `rename`.
     fn replace(mut self, destination: &Path) -> std::io::Result<()> {
-        std::fs::rename(self.path(), destination)?;
+        vyane_core::securefile::replace(self.path(), destination).map_err(|error| match error {
+            vyane_core::securefile::SecureFileError::Io { source, .. } => source,
+            other => std::io::Error::other(other),
+        })?;
         self.committed = true;
         Ok(())
     }
@@ -991,6 +1002,43 @@ mod tests {
             name.starts_with('.') && name.ends_with(".tmp")
         });
         assert!(!has_temp);
+    }
+
+    /// A scanner that briefly holds the previous journal open without delete
+    /// sharing (as antivirus and indexing services do right after a write)
+    /// makes a Windows replace fail with `ERROR_ACCESS_DENIED`. The update
+    /// waits that hold out instead of failing the workflow.
+    #[cfg(windows)]
+    #[test]
+    fn replace_waits_out_a_transient_hold_on_the_previous_journal() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 0x1;
+
+        let dir = TempDir::new().unwrap();
+        let journal_dir = dir.path().join("journals");
+        let mut journal = journal(ID_A);
+        write_journal_create_atomic(&journal_dir, &mut journal).unwrap();
+        let path = journal_path(&journal_dir, &journal.wf_run_id);
+
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(hold);
+        });
+
+        journal.workflow_name = "updated while held".into();
+        write_journal_atomic(&journal_dir, &mut journal).unwrap();
+        release.join().unwrap();
+        assert_eq!(
+            read_journal_for_id(&journal_dir, &journal.wf_run_id)
+                .unwrap()
+                .workflow_name,
+            "updated while held"
+        );
     }
 
     #[test]
