@@ -3602,7 +3602,7 @@ mod tests {
         let mut record = sample_run_record(RunStatus::Error, 1);
         assert_eq!(TaskFailureSummary::from_run(&record), None);
         record.error = Some("error: top level /tmp/a/b".into());
-        let summary = TaskFailureSummary::from_run(&record).unwrap();
+        let summary = TaskFailureSummary::from_run(&record).expect("failed run has a summary");
         assert_eq!(summary.error_kind, None);
         assert_eq!(summary.message, "error: top level [path]");
         record.attempts.push(vyane_core::Attempt {
@@ -3616,7 +3616,7 @@ mod tests {
                 failed_over: false,
             },
         });
-        let summary = TaskFailureSummary::from_run(&record).unwrap();
+        let summary = TaskFailureSummary::from_run(&record).expect("failed run has a summary");
         assert_eq!(summary.error_kind, Some("harness_failed"));
         assert_eq!(summary.message, "harness said no");
         assert_eq!(summary.ledger_run_id, record.run_id);

@@ -15,11 +15,12 @@ exposes a different subset of operations; they are not interchangeable:
 | **REST API** | `vyane serve --addr 127.0.0.1:9721` | programmatic access from any HTTP client |
 | **MCP** | `vyane mcp` (or `vyane mcp --http 127.0.0.1:8765`) | let other agents (Claude, Codex, …) call vyane as a tool over stdio or loopback HTTP |
 
-The production CLI MCP surface contains fifteen tools: dispatch, broadcast,
-`vyane_roundtable`, `vyane_decompose`, history, sessions, session inspect, `vyane_route`, `vyane_check`,
+The production CLI MCP surface contains sixteen tools: dispatch, broadcast,
+`vyane_roundtable`, `vyane_collaborate`, `vyane_decompose`, history, sessions, session inspect, `vyane_route`, `vyane_check`,
 `vyane_workflow_plan`, `vyane_feedback`, `vyane_outcomes`, and authenticated
-durable workflow submit/status/cancel. The library's base server contains twelve
+durable workflow submit/status/cancel. The library's base server contains thirteen
 tools; only submit/status/cancel require an injected control port.
+`vyane_collaborate` is described under [Bounded collaboration](#bounded-collaboration).
 `vyane_roundtable` runs `RoundtableRunner` over two to eight `id=provider/model[@role]`
 targets (`task`, `targets`, optional `max_rounds` 1–8, optional `converge_threshold`),
 accepts no workdir, host path, or custom stance prompt, and omits the topic from
@@ -68,10 +69,16 @@ cat prompt.md | vyane broadcast --targets fast,careful -
 
 Standard input is read only when it is not a terminal, up to 4 MiB (the same
 bound the MCP `vyane_dispatch` and `vyane_broadcast` tools apply to `task`),
-and must be valid UTF-8. The text is used as read, trailing newline included.
+and must be valid UTF-8. The text is used as read, trailing newline included;
+a UTF-8 byte order mark is not stripped. Because `-` means standard input, a
+literal `-` cannot be sent as the task text.
 Each of these exits 2 before anything runs: standard input is a terminal (the
 command does not wait for typed input), the input is empty or only whitespace,
-it exceeds the limit, or it is not UTF-8. With `--detach`, the submitting
+it exceeds the limit, or it is not UTF-8. Otherwise the command reads until end
+of input: if standard input is a pipe that stays open (for example one
+inherited from an agent or CI runner), it waits until the pipe closes. Pass
+`TASK`, or redirect standard input from an empty file, when that can happen.
+With `--detach`, the submitting
 process reads the task and hands it to the background worker inside the
 private request envelope; the worker never reads the submitter's standard
 input.
@@ -331,8 +338,17 @@ Flags:
 Exit codes: `0` when the session converges (or `--dry-run` succeeds), `1` when
 the session ends `stopped`, reaches the round limit, or a turn fails, `2` when
 input or configuration is rejected, and `130` when cancelled by Ctrl-C.
-REST (`POST /v1/collaborate`), MCP (`vyane_collaborate`), and `collab.terminal`
-event-log wiring are not implemented yet.
+
+MCP `vyane_collaborate` runs the same runner with strict arguments (`task`,
+`pattern`, `participants` as 1 to 16 distinct `provider/model` targets,
+`max_rounds` 1 to 16 with default 4, `round_context` default true, and
+`dry_run`). Arguments and participants are validated before any model call or
+storage write, every turn is read-only, and the result is an allowlisted
+`vyane-collaborate.v1` payload without the task or prompts. REST
+(`POST /v1/collaborate`) is not implemented. The redacted `collab.terminal`
+event is available only to Rust callers through
+`CollaborationRunner::with_event_log`; neither the CLI command nor the MCP
+tool writes it.
 
 ## Local MCP stdio smoke
 
@@ -348,7 +364,7 @@ vyane mcp-smoke --json --tool-limit 2 --timeout 10
 
 `--timeout` is the client read timeout in seconds. The default is 10.
 `--tool-limit` is how many tool names to keep after sorting them. The default
-is 15, matching all 15 tools advertised by `vyane mcp`. A limit of zero or less
+is 16, matching all 16 tools advertised by `vyane mcp`. A limit of zero or less
 keeps an empty `tools` list; `tool_count` is still the number of names the
 server advertised. `--json` prints one JSON object for scripts.
 
@@ -361,7 +377,7 @@ With `--tool-limit 2` the shape is:
 {
   "status": "success",
   "transport": "stdio",
-  "tool_count": 15,
+  "tool_count": 16,
   "tools": [
     "vyane_broadcast",
     "vyane_check"
@@ -373,7 +389,7 @@ With `--tool-limit 2` the shape is:
 `elapsed_ms` varies from run to run. Without `--json` the same result prints:
 
 ```text
-MCP stdio smoke OK: 15 tool(s), 40ms
+MCP stdio smoke OK: 16 tool(s), 40ms
   vyane_broadcast, vyane_check
 ```
 
@@ -391,11 +407,11 @@ parent environment. `PYTHONUNBUFFERED` defaults to `1` and `VYANE_LOG_LEVEL`
 defaults to `WARNING` when those variables are unset. The child working
 directory is the caller's current directory.
 
-## Agent Client Protocol canned stub
+## Agent Client Protocol (canned stub and opt-in real backend)
 
 `vyane acp` is a newline-delimited [Agent Client Protocol](https://agentclientprotocol.com)
-agent on stdin and stdout. `--stub` is optional. With or without it, the
-command serves the canned stub. It answers `initialize` and keeps `session/new`
+agent on stdin and stdout. Without `--harness` or a real-backend environment
+gate (described below), it serves the canned stub, with or without `--stub`. It answers `initialize` and keeps `session/new`
 in memory. `session/prompt` then streams one canned turn, in this order:
 
 1. a `plan` whose entries are "Receive the prompt" (`completed`), "Stream a
@@ -446,6 +462,40 @@ create a ledger, session store, or other state database. A global `--config`
 path is left unopened. `loadSession` is false. `vyane mcp` remains the tool
 server.
 
+The real backend is a separate opt-in. It is selected by `--harness` or by
+`VYANE_ACP_REAL=1` (`true`/`yes`) or `VYANE_ACP_BACKEND=service` (target from
+`VYANE_ACP_TARGET`, default `auto`); `--stub` selects the canned stub
+explicitly and conflicts with `--harness`. With the real backend,
+`session/prompt` dispatches through the service layer and streams harness
+events as `session/update` notifications, `initialize` advertises
+`loadSession: true`, and `session/load` reattaches a session created in the
+same process (and, with `VYANE_ACP_SESSION_STORE=1`, one found in the local
+session store). `session/resume` and `session/fork` remain method-not-found.
+
+```sh
+vyane acp --harness claude-code --sandbox read-only
+vyane acp --harness auto --model <model-id>
+```
+
+- `--harness <id|auto>`: one CLI harness (`claude-code`, `codex-cli`,
+  `codex-app-server`, `cursor-cli`, `grok-build`, `kimi-code`, `codebuddy`,
+  `opencode`, `agy`) or automatic routing. `initialize` capabilities and the
+  `session/new` `configOptions` come from that harness's
+  `HarnessCapabilities`, `session/set_config_option` is accepted, and each
+  session keeps the harness's native session id so later turns resume it. An
+  unknown name, or a harness that does not support the chosen sandbox, fails
+  at startup.
+- `--model <id>`: default model for new sessions.
+- `--sandbox <read-only|write|full>`: ceiling for the session, default
+  `read-only`. Session mode changes can narrow within it but never exceed it.
+- `--permission <ask|deny|auto>`: overrides `VYANE_ACP_PERMISSION`. The real
+  backend does not enforce interactive `ask` or `deny`, so it refuses to start
+  unless the policy is omitted or `auto`; it projects tool events without
+  asking.
+
+Inbound lines over 1 MiB get a JSON-RPC error, read in constant memory,
+without ending the stdio loop.
+
 ## Static configuration JSON
 
 `vyane check --json` exposes the same static `ConfigCheckReport` as MCP
@@ -483,7 +533,11 @@ claim full configuration-lifecycle or cross-implementation parity.
 A provider with an empty `base_url` (no endpoint override) or a profile with an
 empty `model` is accepted when the target is a CLI harness: the CLI then uses
 its own sign-in, endpoint and default model. A direct-HTTP target on such a
-provider is reported as `profile_unresolvable` for that profile.
+provider, or a `provider/model` failover leg on an empty `base_url`, is
+reported as `profile_unresolvable` for that profile; the report `status` is
+then `partial` and the command still exits 0. The check is static: `agy`
+needs an explicit model, so an `agy` profile with an empty model passes here
+and fails at dispatch.
 
 ## Local coding-agent CLI detection
 
@@ -695,11 +749,17 @@ overwrite the row's metadata or move `last_checkin` backwards.
 
 Only `--session-start` opens a new session generation; it clears the previous
 pid and activity unless new ones are given. After a checkout, the session id
-stays blocked for the online window: heartbeats and plain check-ins are
-ignored even when they arrive late, and only a `--session-start` check-in
-later than the checkout brings the session back. A session-start hook that
-runs late can therefore still revive an ended session; hooks that capture the
-event time can pass it with `--now` to avoid that.
+stays blocked for the online window (15 minutes): heartbeats and plain
+check-ins are ignored even when they arrive late (they exit 0 and report
+`presence unchanged`, or `written: false` with `--json`), and only a
+`--session-start` check-in later than the checkout brings the session back.
+Scripts that reuse a session id after a checkout therefore need
+`--session-start`. A session-start hook that runs late can still revive an
+ended session; hooks that capture the event time can pass it with `--now` to
+avoid that. `--now` and `--activity-ts` are Unix seconds and accept
+fractions. A check-in whose clock equals the current session start is
+rejected as a stale generation, so hooks that pass `--now` should prefer
+fractional seconds.
 
 Locking between Vyane and any other program that writes the same file has not
 been verified. Do not point two different presence implementations at one
@@ -1416,7 +1476,10 @@ Rules, applied before anything is spawned:
 
 - A harness that maps no effort ignores the level. The run continues
   without it and a warning naming the harness and the level is printed to
-  stderr. Remove `effort` from the profile to silence it.
+  stderr. Remove `effort` from the profile to silence it. The warning goes
+  to the stderr of the process that runs the dispatch (`vyane serve`,
+  `vyane mcp`, or a detached worker's `task.log`); REST and MCP clients do
+  not receive it.
 - A level outside a harness's list (for example `max` on `codex-cli`, or
   `xhigh` on `agy`) is refused. The error names the harness, the requested
   level, and the supported levels. Pick a supported level or remove
