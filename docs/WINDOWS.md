@@ -95,7 +95,14 @@ CLI contracts. The platform split in source is:
   Windows start gate instead of the Unix shell sentinel. The leader is created
   with `CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP` and its final
   environment, with null stdin, and is assigned to its kill-on-close
-  `JobObject` while suspended, so no descendant can start outside the job.
+  `JobObject` while suspended, so every process the leader or its
+  descendants create directly (`CreateProcess` and the APIs built on it)
+  starts inside the job. Processes started on their behalf by another
+  process are not: a process launched through WMI (`Win32_Process.Create`),
+  the Task Scheduler, a service, or an out-of-process COM server is a child
+  of that broker, is outside the job, and survives cancellation and the
+  worker's death. The job is containment for the ordinary process tree, not
+  a sandbox.
   `Started { pid, pgid: pid }` is then reported synchronously; the detached
   worker records the leader's `windows:<boot id>:<creation FILETIME>` birth
   fingerprint in its private `harness-controller.json`. Only after that
@@ -103,7 +110,16 @@ CLI contracts. The platform split in source is:
   rechecked, is the leader resumed (`vyane_core::proc::resume_suspended_process`,
   `NtResumeProcess`). A failed `Started` report, a missing job, or a refused
   release terminates the still-suspended job and reaps the leader before it
-  has executed any of its own code. Differences from Unix: there is no
+  has executed any of its own code. One window remains: the leader is
+  created suspended and assigned to the job by a second call, so a worker
+  that is hard-killed (or loses power) between those two calls leaves a
+  suspended leader outside any job. It never runs its own code, but nothing
+  records or reaps it; it stays until it is terminated by hand or the host
+  restarts. Creating the leader directly inside the job
+  (`PROC_THREAD_ATTRIBUTE_JOB_LIST`) would close the window, but
+  `std::process::Command` exposes no stable way to pass that attribute at
+  the supported Rust version, and replacing the spawn with a hand-written
+  `CreateProcessW` is not done here. Differences from Unix: there is no
   persistent sentinel, so the recorded identity is the real CLI leader (or the
   program a `.cmd` shim resolves to); the leader may exit while descendants
   remain in the job, which the worker then terminates. A separate
@@ -137,9 +153,17 @@ CLI contracts. The platform split in source is:
   terminates the recorded leader only when its birth fingerprint still
   matches, and a worker that died or was terminated has already taken the
   harness tree with it. After a worker crash, `task cancel` clears a sidecar
-  whose leader is gone and records `worker_lost`; a sidecar whose pid now
-  belongs to a process with another creation time is refused (nonzero exit,
-  nothing terminated, the row stays controllable). A legacy status file is
+  whose leader is gone and records `worker_lost` (plus the one `interrupted`
+  run record described in the CLI guide); a sidecar whose pid now belongs to
+  a process with another creation time is refused (nonzero exit, nothing
+  terminated, the row stays controllable). This holds after a reboot too:
+  the boot id in the fingerprint differs, so a reused pid never matches.
+  Such a sidecar is never signalled, and the row stays `running`
+  (`task status` and `task list` keep it, `task cancel` exits nonzero) until
+  the unrelated process holding that pid exits; the next read or cancel then
+  settles it `worker_lost`. That is safe by design: nothing is terminated on
+  a pid Vyane cannot prove it started, although a dead worker (kill-on-close)
+  or a changed boot id already proves the original harness tree is gone. A legacy status file is
   checked with `verify_identity` (start time, not a birth fingerprint) and is
   not terminated on Windows: off Unix, `signal_group` and `signal_process`
   are empty and do not deliver a signal. Unlike Unix, a `cancelling` row
