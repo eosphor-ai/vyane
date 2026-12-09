@@ -26,7 +26,12 @@ vyane-core = { workspace = true }
 rustix = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 tempfile = { workspace = true }
+
+[[bench]]
+name = "goal_store"
+harness = false
 
 [lints]
 workspace = true

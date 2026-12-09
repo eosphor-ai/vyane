@@ -1,22 +1,21 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
-use std::ops::{Deref, DerefMut};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 #[cfg(any(unix, windows))]
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use fs4::fs_std::FileExt as _;
 use rusqlite::limits::Limit;
 use rusqlite::types::Type;
-use rusqlite::{
-    Connection, OpenFlags, OptionalExtension as _, Row, Transaction, TransactionBehavior, params,
-};
+use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, TransactionBehavior, params};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
+use vyane_store::{EngineConfig, SchemaSpec, SqliteEngine, StoreError};
 
 use crate::model::{
     MAX_COMPLETION_KIND_BYTES, MAX_ID_BYTES, MAX_PUBLICATION_KEY_BYTES, MAX_TIMEOUT_SECONDS,
@@ -235,49 +234,28 @@ impl AgentClock for SystemAgentClock {
     }
 }
 
+/// SQLite-backed [`AgentStore`].
+///
+/// Every same-process handle aliasing one database file shares a resident
+/// [`SqliteEngine`]: one long-lived read-write connection
+/// (`PRAGMA synchronous = FULL`, WAL) used for writes on the caller thread,
+/// plus a bounded pool of read-only WAL connections for reads. The engine's
+/// per-path open/close lock replaces the former per-call connection mutex,
+/// and every write still takes the companion `.write-lock` file lock before
+/// `BEGIN IMMEDIATE`, exactly as before.
 #[derive(Clone)]
 pub struct SqliteAgentStore {
     path: PathBuf,
     clock: Arc<dyn AgentClock>,
-    /// Serializes every same-process use of this database file.
-    ///
-    /// `SQLITE_OPEN_NO_MUTEX` plus a new rusqlite `Connection` per call can
-    /// deadlock two overlapping POSIX-lock states past the 5s busy timeout.
-    /// The companion `.write-lock` flock does not close that window: it is
-    /// taken only after `connection()` already opened a SQLite handle, and
-    /// readers never take it. This mutex is held for the connection's life.
-    op_lock: Arc<Mutex<()>>,
+    engine: Arc<SqliteEngine>,
+    /// `PRAGMA schema_version` at which reads last validated the full schema
+    /// manifest. SQLite bumps the cookie on every committed schema change, so
+    /// a read revalidates the manifest whenever the schema may have changed.
+    validated_schema_cookie: Arc<AtomicI64>,
 }
 
-struct LockedConnection<'store> {
-    // `connection` must precede `_op` so Rust drops and closes the SQLite
-    // handle completely before releasing the per-file process mutex.
-    connection: Connection,
-    _op: MutexGuard<'store, ()>,
-}
-
-impl<'store> LockedConnection<'store> {
-    fn new(connection: Connection, op: MutexGuard<'store, ()>) -> Self {
-        Self {
-            connection,
-            _op: op,
-        }
-    }
-}
-
-impl Deref for LockedConnection<'_> {
-    type Target = Connection;
-
-    fn deref(&self) -> &Self::Target {
-        &self.connection
-    }
-}
-
-impl DerefMut for LockedConnection<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.connection
-    }
-}
+/// No schema cookie has been validated yet; SQLite cookies are never negative.
+const UNVALIDATED_SCHEMA_COOKIE: i64 = -1;
 
 impl std::fmt::Debug for SqliteAgentStore {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -306,6 +284,128 @@ impl<'connection> WriteTransaction<'connection> {
     }
 }
 
+const AGENT_SCHEMA_TAG: &str = "vyane-agent";
+
+fn agent_schema_spec() -> SchemaSpec {
+    SchemaSpec {
+        schema_tag: AGENT_SCHEMA_TAG,
+        schema_mismatch_message: "database is not an agent database",
+        pre_wal_check: |connection| {
+            let found = user_version(connection).map_err(to_store_error)?;
+            if found > SCHEMA_VERSION {
+                return Err(StoreError::UnsupportedSchema {
+                    found,
+                    supported: SCHEMA_VERSION,
+                });
+            }
+            Ok(())
+        },
+        configure_connection: |connection| configure_connection(connection).map_err(to_store_error),
+        migrate_and_validate: |connection, path| {
+            initialize_database(connection, path).map_err(to_store_error)?;
+            Ok(true)
+        },
+        require_current_schema: |connection| {
+            require_current_schema_version(connection).map_err(to_store_error)
+        },
+    }
+}
+
+/// Carry an [`AgentStoreError`] through a [`StoreError`] hook boundary.
+///
+/// Variants with a direct `StoreError` counterpart map to it; every other
+/// variant is boxed inside `StoreError::Io` and recovered unchanged by
+/// `From<StoreError> for AgentStoreError`.
+fn to_store_error(error: AgentStoreError) -> StoreError {
+    match error {
+        AgentStoreError::UnsupportedSchema { found, supported } => {
+            StoreError::UnsupportedSchema { found, supported }
+        }
+        AgentStoreError::Sqlite(error) => StoreError::Sqlite(error),
+        AgentStoreError::Io(error) => StoreError::Io(error),
+        other => StoreError::Io(std::io::Error::other(other)),
+    }
+}
+
+fn require_current_schema_version(connection: &Connection) -> Result<()> {
+    let found = user_version(connection)?;
+    if found != SCHEMA_VERSION {
+        return Err(AgentStoreError::UnsupportedSchema {
+            found,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    Ok(())
+}
+
+fn schema_cookie(connection: &Connection) -> Result<i64> {
+    let mut statement = connection.prepare_cached("PRAGMA schema_version")?;
+    Ok(statement.query_row([], |row| row.get(0))?)
+}
+
+/// Create, migrate and audit the database on the engine's resident writer.
+///
+/// Runs on cold engine initialization and again on every later
+/// [`SqliteAgentStore::open`] of a resident database, so each open keeps the
+/// full schema and integrity audit it always had.
+fn initialize_database(connection: &mut Connection, path: &Path) -> Result<()> {
+    validate_database_files(path)?;
+    let transaction = begin_locked_transaction(path, connection)?;
+    let found = user_version(transaction.transaction())?;
+    if found > SCHEMA_VERSION {
+        return Err(AgentStoreError::UnsupportedSchema {
+            found,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    if found == 0 {
+        transaction.transaction().execute_batch(MIGRATION_0001)?;
+        transaction.transaction().execute_batch(MIGRATION_0002)?;
+        transaction.transaction().execute_batch(MIGRATION_0003)?;
+        transaction.transaction().execute_batch(MIGRATION_0004)?;
+        transaction
+            .transaction()
+            .pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    } else if found == 1 {
+        validate_schema_definition_v1(transaction.transaction())?;
+        audit_database_integrity_v1(transaction.transaction())?;
+        transaction.transaction().execute_batch(MIGRATION_0002)?;
+        transaction.transaction().execute_batch(MIGRATION_0003)?;
+        transaction.transaction().execute_batch(MIGRATION_0004)?;
+        transaction
+            .transaction()
+            .pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    } else if found == 2 {
+        validate_schema_definition_v2(transaction.transaction())?;
+        audit_database_integrity_v2(transaction.transaction())?;
+        transaction.transaction().execute_batch(MIGRATION_0003)?;
+        transaction.transaction().execute_batch(MIGRATION_0004)?;
+        transaction
+            .transaction()
+            .pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    } else if found == 3 {
+        validate_schema_definition_v3(transaction.transaction())?;
+        audit_database_integrity_v3(transaction.transaction())?;
+        transaction.transaction().execute_batch(MIGRATION_0004)?;
+        transaction
+            .transaction()
+            .pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    validate_schema_definition(transaction.transaction())?;
+    audit_database_integrity(transaction.transaction())?;
+    validate_database_files(path)?;
+    transaction.commit()
+}
+
+fn begin_locked_transaction<'connection>(
+    path: &Path,
+    connection: &'connection mut Connection,
+) -> Result<WriteTransaction<'connection>> {
+    let lock = acquire_write_lock(path)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    Ok(WriteTransaction { transaction, lock })
+}
+
 impl SqliteAgentStore {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         Self::open_with_clock(path, Arc::new(SystemAgentClock))
@@ -313,13 +413,32 @@ impl SqliteAgentStore {
 
     pub fn open_with_clock(path: impl Into<PathBuf>, clock: Arc<dyn AgentClock>) -> Result<Self> {
         let path = path.into();
-        let store = Self {
-            op_lock: process_connection_lock(&path)?,
+        // An existing file goes through the engine first so a failed at-rest
+        // check also forces any resident engine for it to revalidate before
+        // its next operation; the agent-specific path checks then run as
+        // before. A missing file is created by the agent's own private,
+        // atomically published candidate before the engine opens it.
+        let existed = vyane_store::regular_database_file_exists(&path)?;
+        if !existed {
+            prepare_database_path(&path)?;
+        }
+        let (engine, initialized) =
+            SqliteEngine::open_or_attach(&path, agent_schema_spec(), EngineConfig::default())?;
+        if existed {
+            prepare_database_path(&path)?;
+        }
+        if !initialized {
+            // A resident engine skips its migration hook on attach. Repeat the
+            // same locked schema validation and integrity audit every open
+            // performed before the engine was shared.
+            engine.write_inline(|connection| initialize_database(connection, &path))?;
+        }
+        Ok(Self {
             path,
             clock,
-        };
-        store.initialize()?;
-        Ok(store)
+            engine,
+            validated_schema_cookie: Arc::new(AtomicI64::new(UNVALIDATED_SCHEMA_COOKIE)),
+        })
     }
 
     #[must_use]
@@ -328,10 +447,10 @@ impl SqliteAgentStore {
     }
 
     pub fn audit_integrity(&self) -> Result<()> {
-        let mut connection = self.connection()?;
-        let transaction = self.begin_locked_transaction(&mut connection.connection)?;
-        audit_database_integrity(transaction.transaction())?;
-        transaction.commit()
+        self.with_write_transaction(|transaction| {
+            audit_database_integrity(transaction.transaction())?;
+            transaction.commit()
+        })
     }
 
     fn now(&self) -> Result<DateTime<Utc>> {
@@ -355,108 +474,51 @@ impl SqliteAgentStore {
         Ok(latest.map_or(observed, |value| observed.max(value)))
     }
 
-    fn initialize(&self) -> Result<()> {
-        let op = acquire_op_lock(&self.op_lock);
-        prepare_database_path(&self.path)?;
-        let mut connection = LockedConnection::new(open_database(&self.path)?, op);
-        connection.busy_timeout(BUSY_TIMEOUT)?;
-        let found = user_version(&connection)?;
-        if found > SCHEMA_VERSION {
-            return Err(AgentStoreError::UnsupportedSchema {
-                found,
-                supported: SCHEMA_VERSION,
-            });
-        }
-        enable_wal(&connection)?;
-        configure_connection(&connection)?;
-        validate_database_files(&self.path)?;
-        let transaction = self.begin_locked_transaction(&mut connection.connection)?;
-        let found = user_version(transaction.transaction())?;
-        if found > SCHEMA_VERSION {
-            return Err(AgentStoreError::UnsupportedSchema {
-                found,
-                supported: SCHEMA_VERSION,
-            });
-        }
-        if found == 0 {
-            transaction.transaction().execute_batch(MIGRATION_0001)?;
-            transaction.transaction().execute_batch(MIGRATION_0002)?;
-            transaction.transaction().execute_batch(MIGRATION_0003)?;
-            transaction.transaction().execute_batch(MIGRATION_0004)?;
-            transaction
-                .transaction()
-                .pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        } else if found == 1 {
-            validate_schema_definition_v1(transaction.transaction())?;
-            audit_database_integrity_v1(transaction.transaction())?;
-            transaction.transaction().execute_batch(MIGRATION_0002)?;
-            transaction.transaction().execute_batch(MIGRATION_0003)?;
-            transaction.transaction().execute_batch(MIGRATION_0004)?;
-            transaction
-                .transaction()
-                .pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        } else if found == 2 {
-            validate_schema_definition_v2(transaction.transaction())?;
-            audit_database_integrity_v2(transaction.transaction())?;
-            transaction.transaction().execute_batch(MIGRATION_0003)?;
-            transaction.transaction().execute_batch(MIGRATION_0004)?;
-            transaction
-                .transaction()
-                .pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        } else if found == 3 {
-            validate_schema_definition_v3(transaction.transaction())?;
-            audit_database_integrity_v3(transaction.transaction())?;
-            transaction.transaction().execute_batch(MIGRATION_0004)?;
-            transaction
-                .transaction()
-                .pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        }
-        validate_schema_definition(transaction.transaction())?;
-        audit_database_integrity(transaction.transaction())?;
-        validate_database_files(&self.path)?;
-        transaction.commit()
+    /// Run a read on a pooled WAL connection after the current schema check:
+    /// the engine verifies `user_version`, then the full schema manifest is
+    /// revalidated whenever the database schema cookie differs from the one
+    /// last validated.
+    fn read<T>(&self, operation: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.engine.read(|connection| {
+            self.require_validated_schema(connection)?;
+            operation(connection)
+        })
     }
 
-    fn connection(&self) -> Result<LockedConnection<'_>> {
-        let op = acquire_op_lock(&self.op_lock);
-        let connection = LockedConnection::new(open_database(&self.path)?, op);
-        connection.busy_timeout(BUSY_TIMEOUT)?;
-        configure_connection(&connection)?;
-        let found = user_version(&connection)?;
-        if found != SCHEMA_VERSION {
-            return Err(AgentStoreError::UnsupportedSchema {
-                found,
-                supported: SCHEMA_VERSION,
-            });
+    fn require_validated_schema(&self, connection: &Connection) -> Result<()> {
+        let cookie = schema_cookie(connection)?;
+        if self.validated_schema_cookie.load(Ordering::Acquire) == cookie {
+            return Ok(());
         }
-        validate_schema_definition(&connection)?;
-        validate_database_files(&self.path)?;
-        Ok(connection)
+        validate_schema_definition(connection)?;
+        self.validated_schema_cookie
+            .store(cookie, Ordering::Release);
+        Ok(())
     }
 
-    fn begin_locked_transaction<'connection>(
+    /// Run `operation` inside the locked `BEGIN IMMEDIATE` transaction every
+    /// write used before, on the resident writer connection.
+    ///
+    /// The `.write-lock` companion file is taken first, then the transaction
+    /// begins and the schema version and manifest are revalidated before the
+    /// operation runs. The operation commits explicitly; returning early drops
+    /// the transaction and rolls it back.
+    fn with_write_transaction<T>(
         &self,
-        connection: &'connection mut Connection,
-    ) -> Result<WriteTransaction<'connection>> {
-        let lock = acquire_write_lock(&self.path)?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Ok(WriteTransaction { transaction, lock })
-    }
-
-    fn write_transaction<'connection>(
-        &self,
-        connection: &'connection mut LockedConnection<'_>,
-    ) -> Result<WriteTransaction<'connection>> {
-        let transaction = self.begin_locked_transaction(&mut connection.connection)?;
-        let found = user_version(transaction.transaction())?;
-        if found != SCHEMA_VERSION {
-            return Err(AgentStoreError::UnsupportedSchema {
-                found,
-                supported: SCHEMA_VERSION,
-            });
-        }
-        validate_schema_definition(transaction.transaction())?;
-        Ok(transaction)
+        operation: impl FnOnce(WriteTransaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.engine.write_inline(|connection| {
+            let transaction = begin_locked_transaction(&self.path, connection)?;
+            let found = user_version(transaction.transaction())?;
+            if found != SCHEMA_VERSION {
+                return Err(AgentStoreError::UnsupportedSchema {
+                    found,
+                    supported: SCHEMA_VERSION,
+                });
+            }
+            validate_schema_definition(transaction.transaction())?;
+            operation(transaction)
+        })
     }
 
     fn validate_execution_permit_snapshot(
@@ -481,78 +543,79 @@ impl SqliteAgentStore {
         // A single write-locked snapshot prevents cancellation, terminal
         // transition, resume binding, or any frozen native identity from
         // changing between authority checks.
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let now = self.operation_now(transaction.transaction(), owner)?;
-        let run = require_run(transaction.transaction(), owner, permit.run_id())
-            .map_err(|error| execution_permit_error(error, permit.run_id()))?;
-        let worker = require_worker(transaction.transaction(), owner, permit.worker_id())
-            .map_err(|error| execution_permit_error(error, permit.run_id()))?;
-        let stored_token: Option<String> = transaction.transaction().query_row(
-            "SELECT lease_token_hash FROM agent_runs WHERE owner = ?1 AND id = ?2",
-            params![owner, permit.run_id()],
-            |row| row.get(0),
-        )?;
-        let supplied_hash = token_hash(permit.token());
-        let lease = run.lease.as_ref();
-        let deadline = run.deadline_at;
-        let native_identity_matches = native_scope.is_none_or(|scope| {
-            let resume_binding_matches = match (
-                run.resume_binding_digest.as_deref(),
-                scope.resume_binding_digest(),
-            ) {
-                (None, None) => true,
-                (Some(stored), Some(expected)) => {
-                    constant_time_eq(stored.as_bytes(), expected.as_bytes())
-                }
-                _ => false,
-            };
-            run.target_key == scope.target_key()
-                && run.prompt_digest == scope.prompt_digest()
-                && run.policy_digest == scope.policy_digest()
-                && worker.logical_session_id.as_deref() == scope.logical_session_id()
-                && resume_binding_matches
-        });
-        let completion_prepared =
-            get_completion(transaction.transaction(), owner, permit.run_id())?.is_some();
-        let valid = run.owner == owner
-            && worker.owner == owner
-            && worker.id == permit.worker_id()
-            && worker.id == run.worker_id
-            && worker.lifecycle == WorkerLifecycle::Open
-            && run.worker_generation == permit.generation()
-            && run.state == RunState::Running
-            && run.policy_digest == expected_policy_digest
-            && native_identity_matches
-            && !completion_prepared
-            && lease
-                .is_some_and(|lease| lease.owner == permit.lease_owner() && lease.expires_at > now)
-            && deadline.is_some_and(|deadline| deadline > now)
-            && stored_token.as_deref().is_some_and(|stored| {
-                constant_time_eq(stored.as_bytes(), supplied_hash.as_bytes())
+        self.with_write_transaction(|transaction| {
+            let now = self.operation_now(transaction.transaction(), owner)?;
+            let run = require_run(transaction.transaction(), owner, permit.run_id())
+                .map_err(|error| execution_permit_error(error, permit.run_id()))?;
+            let worker = require_worker(transaction.transaction(), owner, permit.worker_id())
+                .map_err(|error| execution_permit_error(error, permit.run_id()))?;
+            let stored_token: Option<String> = transaction.transaction().query_row(
+                "SELECT lease_token_hash FROM agent_runs WHERE owner = ?1 AND id = ?2",
+                params![owner, permit.run_id()],
+                |row| row.get(0),
+            )?;
+            let supplied_hash = token_hash(permit.token());
+            let lease = run.lease.as_ref();
+            let deadline = run.deadline_at;
+            let native_identity_matches = native_scope.is_none_or(|scope| {
+                let resume_binding_matches = match (
+                    run.resume_binding_digest.as_deref(),
+                    scope.resume_binding_digest(),
+                ) {
+                    (None, None) => true,
+                    (Some(stored), Some(expected)) => {
+                        constant_time_eq(stored.as_bytes(), expected.as_bytes())
+                    }
+                    _ => false,
+                };
+                run.target_key == scope.target_key()
+                    && run.prompt_digest == scope.prompt_digest()
+                    && run.policy_digest == scope.policy_digest()
+                    && worker.logical_session_id.as_deref() == scope.logical_session_id()
+                    && resume_binding_matches
             });
-        if !valid {
-            return Err(AgentStoreError::InvalidExecutionPermit {
-                id: permit.run_id().to_string(),
-            });
-        }
+            let completion_prepared =
+                get_completion(transaction.transaction(), owner, permit.run_id())?.is_some();
+            let valid = run.owner == owner
+                && worker.owner == owner
+                && worker.id == permit.worker_id()
+                && worker.id == run.worker_id
+                && worker.lifecycle == WorkerLifecycle::Open
+                && run.worker_generation == permit.generation()
+                && run.state == RunState::Running
+                && run.policy_digest == expected_policy_digest
+                && native_identity_matches
+                && !completion_prepared
+                && lease.is_some_and(|lease| {
+                    lease.owner == permit.lease_owner() && lease.expires_at > now
+                })
+                && deadline.is_some_and(|deadline| deadline > now)
+                && stored_token.as_deref().is_some_and(|stored| {
+                    constant_time_eq(stored.as_bytes(), supplied_hash.as_bytes())
+                });
+            if !valid {
+                return Err(AgentStoreError::InvalidExecutionPermit {
+                    id: permit.run_id().to_string(),
+                });
+            }
 
-        // Safe after the complete predicate above established both values.
-        let lease = lease.ok_or_else(|| AgentStoreError::InvalidExecutionPermit {
-            id: permit.run_id().to_string(),
-        })?;
-        let deadline_at = deadline.ok_or_else(|| AgentStoreError::InvalidExecutionPermit {
-            id: permit.run_id().to_string(),
-        })?;
-        let snapshot = ExecutionPermitSnapshot::from_validated_run(
-            &run,
-            &lease.owner,
-            lease.expires_at,
-            deadline_at,
-            now,
-        );
-        transaction.commit()?;
-        Ok(snapshot)
+            // Safe after the complete predicate above established both values.
+            let lease = lease.ok_or_else(|| AgentStoreError::InvalidExecutionPermit {
+                id: permit.run_id().to_string(),
+            })?;
+            let deadline_at = deadline.ok_or_else(|| AgentStoreError::InvalidExecutionPermit {
+                id: permit.run_id().to_string(),
+            })?;
+            let snapshot = ExecutionPermitSnapshot::from_validated_run(
+                &run,
+                &lease.owner,
+                lease.expires_at,
+                deadline_at,
+                now,
+            );
+            transaction.commit()?;
+            Ok(snapshot)
+        })
     }
 }
 
@@ -576,46 +639,46 @@ impl AgentStore for SqliteAgentStore {
                 "root run cannot name a parent run".into(),
             ));
         }
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let now = self.operation_now(transaction.transaction(), owner)?;
-        let worker_record = WorkerRecord {
-            owner: owner.to_string(),
-            id: worker.id.clone(),
-            parent_id: None,
-            logical_session_id: worker.logical_session_id.clone(),
-            lifecycle: WorkerLifecycle::Open,
-            created_at: now,
-            updated_at: now,
-            released_at: None,
-            revision: 0,
-        };
-        let run_record = new_run_record(owner, run, now)?;
-        ensure_worker_and_run_absent(
-            transaction.transaction(),
-            owner,
-            &worker_record.id,
-            &run_record.id,
-        )?;
-        insert_worker(transaction.transaction(), &worker_record)?;
-        insert_run(transaction.transaction(), &run_record)?;
-        insert_event(
-            transaction.transaction(),
-            &worker_record,
-            None,
-            AgentEventKind::WorkerCreated,
-            now,
-        )?;
-        insert_event(
-            transaction.transaction(),
-            &worker_record,
-            Some(&run_record),
-            AgentEventKind::RunQueued,
-            now,
-        )?;
-        validate_database_files(&self.path)?;
-        transaction.commit()?;
-        Ok((worker_record, run_record))
+        self.with_write_transaction(|transaction| {
+            let now = self.operation_now(transaction.transaction(), owner)?;
+            let worker_record = WorkerRecord {
+                owner: owner.to_string(),
+                id: worker.id.clone(),
+                parent_id: None,
+                logical_session_id: worker.logical_session_id.clone(),
+                lifecycle: WorkerLifecycle::Open,
+                created_at: now,
+                updated_at: now,
+                released_at: None,
+                revision: 0,
+            };
+            let run_record = new_run_record(owner, run, now)?;
+            ensure_worker_and_run_absent(
+                transaction.transaction(),
+                owner,
+                &worker_record.id,
+                &run_record.id,
+            )?;
+            insert_worker(transaction.transaction(), &worker_record)?;
+            insert_run(transaction.transaction(), &run_record)?;
+            insert_event(
+                transaction.transaction(),
+                &worker_record,
+                None,
+                AgentEventKind::WorkerCreated,
+                now,
+            )?;
+            insert_event(
+                transaction.transaction(),
+                &worker_record,
+                Some(&run_record),
+                AgentEventKind::RunQueued,
+                now,
+            )?;
+            validate_database_files(&self.path)?;
+            transaction.commit()?;
+            Ok((worker_record, run_record))
+        })
     }
 
     fn spawn_child(
@@ -635,118 +698,116 @@ impl AgentStore for SqliteAgentStore {
                 "child identity must be new and match its initial run".into(),
             ));
         }
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let now = self.operation_now(transaction.transaction(), owner)?;
-        let mut parent = require_worker(transaction.transaction(), owner, parent_worker_id)?;
-        ensure_revision(&parent.id, parent.revision, expected_parent_revision)?;
-        if parent.lifecycle != WorkerLifecycle::Open {
-            return Err(AgentStoreError::InvalidTransition {
-                id: parent.id,
-                from: parent.lifecycle.to_string(),
-                to: WorkerLifecycle::Open.to_string(),
-            });
-        }
-        ensure_worker_and_run_absent(transaction.transaction(), owner, &child.id, &run.id)?;
-        validate_parent_run_for_worker(
-            transaction.transaction(),
-            owner,
-            run.parent_run_id.as_deref(),
-            parent_worker_id,
-        )?;
+        self.with_write_transaction(|transaction| {
+            let now = self.operation_now(transaction.transaction(), owner)?;
+            let mut parent = require_worker(transaction.transaction(), owner, parent_worker_id)?;
+            ensure_revision(&parent.id, parent.revision, expected_parent_revision)?;
+            if parent.lifecycle != WorkerLifecycle::Open {
+                return Err(AgentStoreError::InvalidTransition {
+                    id: parent.id,
+                    from: parent.lifecycle.to_string(),
+                    to: WorkerLifecycle::Open.to_string(),
+                });
+            }
+            ensure_worker_and_run_absent(transaction.transaction(), owner, &child.id, &run.id)?;
+            validate_parent_run_for_worker(
+                transaction.transaction(),
+                owner,
+                run.parent_run_id.as_deref(),
+                parent_worker_id,
+            )?;
 
-        let child_record = WorkerRecord {
-            owner: owner.to_string(),
-            id: child.id.clone(),
-            parent_id: Some(parent_worker_id.to_string()),
-            logical_session_id: child.logical_session_id.clone(),
-            lifecycle: WorkerLifecycle::Open,
-            created_at: now,
-            updated_at: now,
-            released_at: None,
-            revision: 0,
-        };
-        let run_record = new_run_record(owner, run, now)?;
-        let before_parent = parent.clone();
-        parent.revision = next_u64(parent.revision, "parent worker revision")?;
-        parent.updated_at = now;
-        update_worker(transaction.transaction(), &before_parent, &parent)?;
-        insert_worker(transaction.transaction(), &child_record)?;
-        insert_run(transaction.transaction(), &run_record)?;
-        insert_event(
-            transaction.transaction(),
-            &parent,
-            None,
-            AgentEventKind::ChildSpawned,
-            now,
-        )?;
-        insert_event(
-            transaction.transaction(),
-            &child_record,
-            None,
-            AgentEventKind::WorkerCreated,
-            now,
-        )?;
-        insert_event(
-            transaction.transaction(),
-            &child_record,
-            Some(&run_record),
-            AgentEventKind::RunQueued,
-            now,
-        )?;
-        validate_database_files(&self.path)?;
-        transaction.commit()?;
-        Ok((child_record, run_record))
+            let child_record = WorkerRecord {
+                owner: owner.to_string(),
+                id: child.id.clone(),
+                parent_id: Some(parent_worker_id.to_string()),
+                logical_session_id: child.logical_session_id.clone(),
+                lifecycle: WorkerLifecycle::Open,
+                created_at: now,
+                updated_at: now,
+                released_at: None,
+                revision: 0,
+            };
+            let run_record = new_run_record(owner, run, now)?;
+            let before_parent = parent.clone();
+            parent.revision = next_u64(parent.revision, "parent worker revision")?;
+            parent.updated_at = now;
+            update_worker(transaction.transaction(), &before_parent, &parent)?;
+            insert_worker(transaction.transaction(), &child_record)?;
+            insert_run(transaction.transaction(), &run_record)?;
+            insert_event(
+                transaction.transaction(),
+                &parent,
+                None,
+                AgentEventKind::ChildSpawned,
+                now,
+            )?;
+            insert_event(
+                transaction.transaction(),
+                &child_record,
+                None,
+                AgentEventKind::WorkerCreated,
+                now,
+            )?;
+            insert_event(
+                transaction.transaction(),
+                &child_record,
+                Some(&run_record),
+                AgentEventKind::RunQueued,
+                now,
+            )?;
+            validate_database_files(&self.path)?;
+            transaction.commit()?;
+            Ok((child_record, run_record))
+        })
     }
 
     fn enqueue_run(&self, owner: &str, run: &NewAgentRun) -> Result<AgentRunRecord> {
         validate_owner(owner)?;
         run.validate()?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let now = self.operation_now(transaction.transaction(), owner)?;
-        let record = new_run_record(owner, run, now)?;
-        let worker = require_worker(transaction.transaction(), owner, &run.worker_id)?;
-        if worker.lifecycle != WorkerLifecycle::Open {
-            return Err(AgentStoreError::InvalidTransition {
-                id: worker.id,
-                from: worker.lifecycle.to_string(),
-                to: WorkerLifecycle::Open.to_string(),
-            });
-        }
-        if get_run(transaction.transaction(), owner, &run.id)?.is_some() {
-            return Err(AgentStoreError::AlreadyExists { id: run.id.clone() });
-        }
-        validate_parent_run_exists(
-            transaction.transaction(),
-            owner,
-            run.parent_run_id.as_deref(),
-        )?;
-        insert_run(transaction.transaction(), &record)?;
-        insert_event(
-            transaction.transaction(),
-            &worker,
-            Some(&record),
-            AgentEventKind::RunQueued,
-            now,
-        )?;
-        validate_database_files(&self.path)?;
-        transaction.commit()?;
-        Ok(record)
+        self.with_write_transaction(|transaction| {
+            let now = self.operation_now(transaction.transaction(), owner)?;
+            let record = new_run_record(owner, run, now)?;
+            let worker = require_worker(transaction.transaction(), owner, &run.worker_id)?;
+            if worker.lifecycle != WorkerLifecycle::Open {
+                return Err(AgentStoreError::InvalidTransition {
+                    id: worker.id,
+                    from: worker.lifecycle.to_string(),
+                    to: WorkerLifecycle::Open.to_string(),
+                });
+            }
+            if get_run(transaction.transaction(), owner, &run.id)?.is_some() {
+                return Err(AgentStoreError::AlreadyExists { id: run.id.clone() });
+            }
+            validate_parent_run_exists(
+                transaction.transaction(),
+                owner,
+                run.parent_run_id.as_deref(),
+            )?;
+            insert_run(transaction.transaction(), &record)?;
+            insert_event(
+                transaction.transaction(),
+                &worker,
+                Some(&record),
+                AgentEventKind::RunQueued,
+                now,
+            )?;
+            validate_database_files(&self.path)?;
+            transaction.commit()?;
+            Ok(record)
+        })
     }
 
     fn get_worker(&self, owner: &str, worker_id: &str) -> Result<Option<WorkerRecord>> {
         validate_owner(owner)?;
         validate_text("worker id", worker_id, MAX_ID_BYTES)?;
-        let connection = self.connection()?;
-        get_worker(&connection, owner, worker_id)
+        self.read(|connection| get_worker(&connection, owner, worker_id))
     }
 
     fn get_run(&self, owner: &str, run_id: &str) -> Result<Option<AgentRunRecord>> {
         validate_owner(owner)?;
         validate_text("run id", run_id, MAX_ID_BYTES)?;
-        let connection = self.connection()?;
-        get_run(&connection, owner, run_id)
+        self.read(|connection| get_run(&connection, owner, run_id))
     }
 
     fn claim_due(
@@ -766,11 +827,10 @@ impl AgentStore for SqliteAgentStore {
         validate_text("lease owner", lease_owner, 256)?;
         validate_lease_seconds(lease_seconds)?;
         validate_limit(limit, "claim limit")?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let now = self.operation_now(transaction.transaction(), owner)?;
-        let expires_at = add_seconds(now, lease_seconds, "run lease")?;
-        let sql = "SELECT r.id FROM agent_runs r \
+        self.with_write_transaction(|transaction| {
+            let now = self.operation_now(transaction.transaction(), owner)?;
+            let expires_at = add_seconds(now, lease_seconds, "run lease")?;
+            let sql = "SELECT r.id FROM agent_runs r \
             JOIN workers w ON w.owner = r.owner AND w.id = r.worker_id \
             WHERE r.owner = ?1 AND r.execution_backend = ?3 \
               AND r.state = 'queued' AND r.available_at_ms <= ?2 \
@@ -785,75 +845,76 @@ impl AgentStore for SqliteAgentStore {
                       OR (earlier.available_at_ms = r.available_at_ms \
                         AND earlier.queue_sequence < r.queue_sequence))) \
             ORDER BY r.available_at_ms, r.queue_sequence LIMIT ?4";
-        let mut statement = transaction.transaction().prepare(sql)?;
-        let ids = statement
-            .query_map(
-                params![
-                    owner,
-                    now.timestamp_millis(),
-                    execution_backend.to_string(),
-                    usize_to_i64(limit, "claim limit")?
-                ],
-                |row| row.get::<_, String>(0),
-            )?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        drop(statement);
+            let mut statement = transaction.transaction().prepare_cached(sql)?;
+            let ids = statement
+                .query_map(
+                    params![
+                        owner,
+                        now.timestamp_millis(),
+                        execution_backend.to_string(),
+                        usize_to_i64(limit, "claim limit")?
+                    ],
+                    |row| row.get::<_, String>(0),
+                )?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(statement);
 
-        let mut claimed = Vec::with_capacity(ids.len());
-        for id in ids {
-            let before = require_run(transaction.transaction(), owner, &id)?;
-            let worker = require_worker(transaction.transaction(), owner, &before.worker_id)?;
-            if before.state != RunState::Queued || worker.lifecycle != WorkerLifecycle::Open {
-                return Err(AgentStoreError::CorruptData(
-                    "due run changed during a locked claim".into(),
-                ));
+            let mut claimed = Vec::with_capacity(ids.len());
+            for id in ids {
+                let before = require_run(transaction.transaction(), owner, &id)?;
+                let worker = require_worker(transaction.transaction(), owner, &before.worker_id)?;
+                if before.state != RunState::Queued || worker.lifecycle != WorkerLifecycle::Open {
+                    return Err(AgentStoreError::CorruptData(
+                        "due run changed during a locked claim".into(),
+                    ));
+                }
+                let generation =
+                    next_worker_generation(transaction.transaction(), owner, &before.worker_id)?;
+                let token = random_token()?;
+                let token_hash = token_hash(&token);
+                let mut after = before.clone();
+                after.state = RunState::Starting;
+                after.revision = next_u64(before.revision, "run revision")?;
+                after.worker_generation = generation;
+                after.updated_at = now;
+                after.deadline_at = Some(add_seconds(
+                    now,
+                    before.timeout_seconds,
+                    "run execution deadline",
+                )?);
+                after.lease = Some(RunLease {
+                    owner: lease_owner.to_string(),
+                    expires_at,
+                });
+                update_run(
+                    transaction.transaction(),
+                    &before,
+                    &after,
+                    Some(&token_hash),
+                )?;
+                insert_event(
+                    transaction.transaction(),
+                    &worker,
+                    Some(&after),
+                    AgentEventKind::RunClaimed,
+                    now,
+                )?;
+                claimed.push(ClaimedRun {
+                    receipt: RunLeaseReceipt {
+                        run_id: after.id.clone(),
+                        worker_id: after.worker_id.clone(),
+                        generation,
+                        revision: after.revision,
+                        lease_owner: lease_owner.to_string(),
+                        token,
+                    },
+                    run: after,
+                });
             }
-            let generation =
-                next_worker_generation(transaction.transaction(), owner, &before.worker_id)?;
-            let token = random_token()?;
-            let token_hash = token_hash(&token);
-            let mut after = before.clone();
-            after.state = RunState::Starting;
-            after.revision = next_u64(before.revision, "run revision")?;
-            after.worker_generation = generation;
-            after.updated_at = now;
-            after.deadline_at = Some(add_seconds(
-                now,
-                before.timeout_seconds,
-                "run execution deadline",
-            )?);
-            after.lease = Some(RunLease {
-                owner: lease_owner.to_string(),
-                expires_at,
-            });
-            update_run(
-                transaction.transaction(),
-                &before,
-                &after,
-                Some(&token_hash),
-            )?;
-            insert_event(
-                transaction.transaction(),
-                &worker,
-                Some(&after),
-                AgentEventKind::RunClaimed,
-                now,
-            )?;
-            claimed.push(ClaimedRun {
-                receipt: RunLeaseReceipt {
-                    run_id: after.id.clone(),
-                    worker_id: after.worker_id.clone(),
-                    generation,
-                    revision: after.revision,
-                    lease_owner: lease_owner.to_string(),
-                    token,
-                },
-                run: after,
-            });
-        }
-        validate_database_files(&self.path)?;
-        transaction.commit()?;
-        Ok(claimed)
+            validate_database_files(&self.path)?;
+            transaction.commit()?;
+            Ok(claimed)
+        })
     }
 
     fn start(
@@ -865,49 +926,49 @@ impl AgentStore for SqliteAgentStore {
         validate_owner(owner)?;
         receipt.validate()?;
         controller.validate()?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let now = self.operation_now(transaction.transaction(), owner)?;
-        let (before, token_hash) = authenticated_run(
-            transaction.transaction(),
-            owner,
-            receipt,
-            now,
-            &[RunState::Starting],
-        )?;
-        let worker = require_worker(transaction.transaction(), owner, &before.worker_id)?;
-        if before.execution_backend.controller_kind() != Some(controller.kind) {
-            return Err(AgentStoreError::InvalidInput(
-                "controller kind does not match the frozen execution backend".into(),
-            ));
-        }
-        let mut after = before.clone();
-        after.state = RunState::Running;
-        after.controller = Some(controller.clone());
-        after.started_at = Some(now);
-        after.last_heartbeat_at = Some(now);
-        after.last_activity_at = Some(now);
-        after.updated_at = now;
-        after.revision = next_u64(before.revision, "run revision")?;
-        update_run(
-            transaction.transaction(),
-            &before,
-            &after,
-            Some(&token_hash),
-        )?;
-        insert_event(
-            transaction.transaction(),
-            &worker,
-            Some(&after),
-            AgentEventKind::RunStarted,
-            now,
-        )?;
-        let next_receipt = receipt_for(&after, receipt.token.clone())?;
-        validate_database_files(&self.path)?;
-        transaction.commit()?;
-        Ok(ClaimedRun {
-            run: after,
-            receipt: next_receipt,
+        self.with_write_transaction(|transaction| {
+            let now = self.operation_now(transaction.transaction(), owner)?;
+            let (before, token_hash) = authenticated_run(
+                transaction.transaction(),
+                owner,
+                receipt,
+                now,
+                &[RunState::Starting],
+            )?;
+            let worker = require_worker(transaction.transaction(), owner, &before.worker_id)?;
+            if before.execution_backend.controller_kind() != Some(controller.kind) {
+                return Err(AgentStoreError::InvalidInput(
+                    "controller kind does not match the frozen execution backend".into(),
+                ));
+            }
+            let mut after = before.clone();
+            after.state = RunState::Running;
+            after.controller = Some(controller.clone());
+            after.started_at = Some(now);
+            after.last_heartbeat_at = Some(now);
+            after.last_activity_at = Some(now);
+            after.updated_at = now;
+            after.revision = next_u64(before.revision, "run revision")?;
+            update_run(
+                transaction.transaction(),
+                &before,
+                &after,
+                Some(&token_hash),
+            )?;
+            insert_event(
+                transaction.transaction(),
+                &worker,
+                Some(&after),
+                AgentEventKind::RunStarted,
+                now,
+            )?;
+            let next_receipt = receipt_for(&after, receipt.token.clone())?;
+            validate_database_files(&self.path)?;
+            transaction.commit()?;
+            Ok(ClaimedRun {
+                run: after,
+                receipt: next_receipt,
+            })
         })
     }
 
@@ -932,34 +993,34 @@ impl AgentStore for SqliteAgentStore {
         // Capability issuance uses the same process lock and SQLite snapshot as
         // mutations so the run, worker, and token hash cannot be observed from
         // different concurrent revisions.
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let now = self.operation_now(transaction.transaction(), owner)?;
-        let (run, _) = authenticated_run(
-            transaction.transaction(),
-            owner,
-            receipt,
-            now,
-            &[RunState::Running],
-        )
-        .map_err(|error| execution_permit_error(error, &receipt.run_id))?;
-        let worker = require_worker(transaction.transaction(), owner, &receipt.worker_id)
+        self.with_write_transaction(|transaction| {
+            let now = self.operation_now(transaction.transaction(), owner)?;
+            let (run, _) = authenticated_run(
+                transaction.transaction(),
+                owner,
+                receipt,
+                now,
+                &[RunState::Running],
+            )
             .map_err(|error| execution_permit_error(error, &receipt.run_id))?;
-        if run.owner != owner
-            || worker.owner != owner
-            || worker.id != run.worker_id
-            || worker.lifecycle != WorkerLifecycle::Open
-            || run.policy_digest != expected_policy_digest
-            || get_completion(transaction.transaction(), owner, &run.id)?.is_some()
-        {
-            return Err(AgentStoreError::InvalidExecutionPermit {
-                id: receipt.run_id.clone(),
-            });
-        }
+            let worker = require_worker(transaction.transaction(), owner, &receipt.worker_id)
+                .map_err(|error| execution_permit_error(error, &receipt.run_id))?;
+            if run.owner != owner
+                || worker.owner != owner
+                || worker.id != run.worker_id
+                || worker.lifecycle != WorkerLifecycle::Open
+                || run.policy_digest != expected_policy_digest
+                || get_completion(transaction.transaction(), owner, &run.id)?.is_some()
+            {
+                return Err(AgentStoreError::InvalidExecutionPermit {
+                    id: receipt.run_id.clone(),
+                });
+            }
 
-        let permit = ActiveExecutionPermit::issue(owner, receipt, &run.policy_digest);
-        transaction.commit()?;
-        Ok(permit)
+            let permit = ActiveExecutionPermit::issue(owner, receipt, &run.policy_digest);
+            transaction.commit()?;
+            Ok(permit)
+        })
     }
 
     fn validate_execution_permit(
@@ -989,96 +1050,98 @@ impl AgentStore for SqliteAgentStore {
         validate_owner(owner)?;
         receipt.validate()?;
         validate_lease_seconds(lease_seconds)?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let now = self.operation_now(transaction.transaction(), owner)?;
-        let requested_expiry = add_seconds(now, lease_seconds, "run lease renewal")?;
-        let (before, token_hash) = authenticated_run(
-            transaction.transaction(),
-            owner,
-            receipt,
-            now,
-            &[RunState::Running],
-        )?;
-        let current_expiry = before
-            .lease
-            .as_ref()
-            .map(|lease| lease.expires_at)
-            .ok_or_else(|| AgentStoreError::CorruptData("authenticated run has no lease".into()))?;
-        let renewed_until = requested_expiry.max(current_expiry);
-        let worker = require_worker(transaction.transaction(), owner, &before.worker_id)?;
-        let mut after = before.clone();
-        after.lease = Some(RunLease {
-            owner: receipt.lease_owner.clone(),
-            expires_at: renewed_until,
-        });
-        after.last_heartbeat_at = Some(now);
-        after.updated_at = now;
-        after.revision = next_u64(before.revision, "run revision")?;
-        update_run(
-            transaction.transaction(),
-            &before,
-            &after,
-            Some(&token_hash),
-        )?;
-        insert_event(
-            transaction.transaction(),
-            &worker,
-            Some(&after),
-            AgentEventKind::RunHeartbeat,
-            now,
-        )?;
-        let next_receipt = receipt_for(&after, receipt.token.clone())?;
-        validate_database_files(&self.path)?;
-        transaction.commit()?;
-        Ok(ClaimedRun {
-            run: after,
-            receipt: next_receipt,
+        self.with_write_transaction(|transaction| {
+            let now = self.operation_now(transaction.transaction(), owner)?;
+            let requested_expiry = add_seconds(now, lease_seconds, "run lease renewal")?;
+            let (before, token_hash) = authenticated_run(
+                transaction.transaction(),
+                owner,
+                receipt,
+                now,
+                &[RunState::Running],
+            )?;
+            let current_expiry = before
+                .lease
+                .as_ref()
+                .map(|lease| lease.expires_at)
+                .ok_or_else(|| {
+                    AgentStoreError::CorruptData("authenticated run has no lease".into())
+                })?;
+            let renewed_until = requested_expiry.max(current_expiry);
+            let worker = require_worker(transaction.transaction(), owner, &before.worker_id)?;
+            let mut after = before.clone();
+            after.lease = Some(RunLease {
+                owner: receipt.lease_owner.clone(),
+                expires_at: renewed_until,
+            });
+            after.last_heartbeat_at = Some(now);
+            after.updated_at = now;
+            after.revision = next_u64(before.revision, "run revision")?;
+            update_run(
+                transaction.transaction(),
+                &before,
+                &after,
+                Some(&token_hash),
+            )?;
+            insert_event(
+                transaction.transaction(),
+                &worker,
+                Some(&after),
+                AgentEventKind::RunHeartbeat,
+                now,
+            )?;
+            let next_receipt = receipt_for(&after, receipt.token.clone())?;
+            validate_database_files(&self.path)?;
+            transaction.commit()?;
+            Ok(ClaimedRun {
+                run: after,
+                receipt: next_receipt,
+            })
         })
     }
 
     fn record_activity(&self, owner: &str, receipt: &RunLeaseReceipt) -> Result<ClaimedRun> {
         validate_owner(owner)?;
         receipt.validate()?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let now = self.operation_now(transaction.transaction(), owner)?;
-        let (before, token_hash) = authenticated_run(
-            transaction.transaction(),
-            owner,
-            receipt,
-            now,
-            &[RunState::Running],
-        )?;
-        if get_completion(transaction.transaction(), owner, &before.id)?.is_some() {
-            return Err(AgentStoreError::InvalidReceipt {
-                id: receipt.run_id.clone(),
-            });
-        }
-        let worker = require_worker(transaction.transaction(), owner, &before.worker_id)?;
-        let mut after = before.clone();
-        after.last_activity_at = Some(now);
-        after.updated_at = now;
-        after.revision = next_u64(before.revision, "run revision")?;
-        update_run(
-            transaction.transaction(),
-            &before,
-            &after,
-            Some(&token_hash),
-        )?;
-        insert_event(
-            transaction.transaction(),
-            &worker,
-            Some(&after),
-            AgentEventKind::RunActivity,
-            now,
-        )?;
-        let next_receipt = receipt_for(&after, receipt.token.clone())?;
-        validate_database_files(&self.path)?;
-        transaction.commit()?;
-        Ok(ClaimedRun {
-            run: after,
-            receipt: next_receipt,
+        self.with_write_transaction(|transaction| {
+            let now = self.operation_now(transaction.transaction(), owner)?;
+            let (before, token_hash) = authenticated_run(
+                transaction.transaction(),
+                owner,
+                receipt,
+                now,
+                &[RunState::Running],
+            )?;
+            if get_completion(transaction.transaction(), owner, &before.id)?.is_some() {
+                return Err(AgentStoreError::InvalidReceipt {
+                    id: receipt.run_id.clone(),
+                });
+            }
+            let worker = require_worker(transaction.transaction(), owner, &before.worker_id)?;
+            let mut after = before.clone();
+            after.last_activity_at = Some(now);
+            after.updated_at = now;
+            after.revision = next_u64(before.revision, "run revision")?;
+            update_run(
+                transaction.transaction(),
+                &before,
+                &after,
+                Some(&token_hash),
+            )?;
+            insert_event(
+                transaction.transaction(),
+                &worker,
+                Some(&after),
+                AgentEventKind::RunActivity,
+                now,
+            )?;
+            let next_receipt = receipt_for(&after, receipt.token.clone())?;
+            validate_database_files(&self.path)?;
+            transaction.commit()?;
+            Ok(ClaimedRun {
+                run: after,
+                receipt: next_receipt,
+            })
         })
     }
 
@@ -1091,61 +1154,61 @@ impl AgentStore for SqliteAgentStore {
         validate_owner(owner)?;
         receipt.validate()?;
         proof.validate()?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let now = self.operation_now(transaction.transaction(), owner)?;
-        let (before, token_hash) = authenticated_run(
-            transaction.transaction(),
-            owner,
-            receipt,
-            now,
-            &[RunState::Running],
-        )?;
-        if get_completion(transaction.transaction(), owner, &before.id)?.is_some() {
-            return Err(AgentStoreError::InvalidReceipt {
-                id: receipt.run_id.clone(),
-            });
-        }
-        let worker = require_worker(transaction.transaction(), owner, &before.worker_id)?;
-        if worker.logical_session_id.as_deref() != Some(proof.logical_session_id()) {
-            return Err(AgentStoreError::InvalidInput(
-                "resume binding logical session does not match the worker".into(),
-            ));
-        }
-        if let Some(existing) = &before.resume_binding_digest {
-            if existing != proof.binding_digest() {
+        self.with_write_transaction(|transaction| {
+            let now = self.operation_now(transaction.transaction(), owner)?;
+            let (before, token_hash) = authenticated_run(
+                transaction.transaction(),
+                owner,
+                receipt,
+                now,
+                &[RunState::Running],
+            )?;
+            if get_completion(transaction.transaction(), owner, &before.id)?.is_some() {
+                return Err(AgentStoreError::InvalidReceipt {
+                    id: receipt.run_id.clone(),
+                });
+            }
+            let worker = require_worker(transaction.transaction(), owner, &before.worker_id)?;
+            if worker.logical_session_id.as_deref() != Some(proof.logical_session_id()) {
                 return Err(AgentStoreError::InvalidInput(
-                    "run already has a different frozen resume binding".into(),
+                    "resume binding logical session does not match the worker".into(),
                 ));
             }
-            return Ok(ClaimedRun {
-                run: before,
-                receipt: receipt.clone(),
-            });
-        }
-        let mut after = before.clone();
-        after.resume_binding_digest = Some(proof.binding_digest().to_string());
-        after.updated_at = now;
-        after.revision = next_u64(before.revision, "run revision")?;
-        update_run(
-            transaction.transaction(),
-            &before,
-            &after,
-            Some(&token_hash),
-        )?;
-        insert_event(
-            transaction.transaction(),
-            &worker,
-            Some(&after),
-            AgentEventKind::ResumeBound,
-            now,
-        )?;
-        let next_receipt = receipt_for(&after, receipt.token.clone())?;
-        validate_database_files(&self.path)?;
-        transaction.commit()?;
-        Ok(ClaimedRun {
-            run: after,
-            receipt: next_receipt,
+            if let Some(existing) = &before.resume_binding_digest {
+                if existing != proof.binding_digest() {
+                    return Err(AgentStoreError::InvalidInput(
+                        "run already has a different frozen resume binding".into(),
+                    ));
+                }
+                return Ok(ClaimedRun {
+                    run: before,
+                    receipt: receipt.clone(),
+                });
+            }
+            let mut after = before.clone();
+            after.resume_binding_digest = Some(proof.binding_digest().to_string());
+            after.updated_at = now;
+            after.revision = next_u64(before.revision, "run revision")?;
+            update_run(
+                transaction.transaction(),
+                &before,
+                &after,
+                Some(&token_hash),
+            )?;
+            insert_event(
+                transaction.transaction(),
+                &worker,
+                Some(&after),
+                AgentEventKind::ResumeBound,
+                now,
+            )?;
+            let next_receipt = receipt_for(&after, receipt.token.clone())?;
+            validate_database_files(&self.path)?;
+            transaction.commit()?;
+            Ok(ClaimedRun {
+                run: after,
+                receipt: next_receipt,
+            })
         })
     }
 
@@ -1162,107 +1225,108 @@ impl AgentStore for SqliteAgentStore {
                 id: permit.run_id().to_string(),
             });
         }
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let now = self.operation_now(transaction.transaction(), owner)?;
-        let run = require_run(transaction.transaction(), owner, permit.run_id())
-            .map_err(|error| execution_permit_error(error, permit.run_id()))?;
-        let worker = require_worker(transaction.transaction(), owner, permit.worker_id())
-            .map_err(|error| execution_permit_error(error, permit.run_id()))?;
-        let stored_token: Option<String> = transaction.transaction().query_row(
-            "SELECT lease_token_hash FROM agent_runs WHERE owner = ?1 AND id = ?2",
-            params![owner, permit.run_id()],
-            |row| row.get(0),
-        )?;
-        let supplied_hash = token_hash(permit.token());
-        let valid = run.worker_id == permit.worker_id()
-            && run.worker_generation == permit.generation()
-            && run.state == RunState::Running
-            && run.policy_digest == permit.policy_digest()
-            && worker.lifecycle == WorkerLifecycle::Open
-            && run
-                .lease
-                .as_ref()
-                .is_some_and(|lease| lease.owner == permit.lease_owner() && lease.expires_at > now)
-            && run.deadline_at.is_some_and(|deadline| deadline > now)
-            && stored_token.as_deref().is_some_and(|stored| {
-                constant_time_eq(stored.as_bytes(), supplied_hash.as_bytes())
-            });
-        if !valid {
-            return Err(AgentStoreError::InvalidExecutionPermit {
-                id: permit.run_id().to_string(),
-            });
-        }
+        self.with_write_transaction(|transaction| {
+            let now = self.operation_now(transaction.transaction(), owner)?;
+            let run = require_run(transaction.transaction(), owner, permit.run_id())
+                .map_err(|error| execution_permit_error(error, permit.run_id()))?;
+            let worker = require_worker(transaction.transaction(), owner, permit.worker_id())
+                .map_err(|error| execution_permit_error(error, permit.run_id()))?;
+            let stored_token: Option<String> = transaction.transaction().query_row(
+                "SELECT lease_token_hash FROM agent_runs WHERE owner = ?1 AND id = ?2",
+                params![owner, permit.run_id()],
+                |row| row.get(0),
+            )?;
+            let supplied_hash = token_hash(permit.token());
+            let valid = run.worker_id == permit.worker_id()
+                && run.worker_generation == permit.generation()
+                && run.state == RunState::Running
+                && run.policy_digest == permit.policy_digest()
+                && worker.lifecycle == WorkerLifecycle::Open
+                && run.lease.as_ref().is_some_and(|lease| {
+                    lease.owner == permit.lease_owner() && lease.expires_at > now
+                })
+                && run.deadline_at.is_some_and(|deadline| deadline > now)
+                && stored_token.as_deref().is_some_and(|stored| {
+                    constant_time_eq(stored.as_bytes(), supplied_hash.as_bytes())
+                });
+            if !valid {
+                return Err(AgentStoreError::InvalidExecutionPermit {
+                    id: permit.run_id().to_string(),
+                });
+            }
 
-        let token = completion_token(permit, &completion.id);
-        if let Some(existing) = get_completion(transaction.transaction(), owner, permit.run_id())? {
-            if existing.status != RunCompletionStatus::Prepared
-                || existing.worker_id != permit.worker_id()
-                || existing.worker_generation != permit.generation()
-                || !exact_completion_metadata(&existing, completion)
+            let token = completion_token(permit, &completion.id);
+            if let Some(existing) =
+                get_completion(transaction.transaction(), owner, permit.run_id())?
             {
+                if existing.status != RunCompletionStatus::Prepared
+                    || existing.worker_id != permit.worker_id()
+                    || existing.worker_generation != permit.generation()
+                    || !exact_completion_metadata(&existing, completion)
+                {
+                    return Err(AgentStoreError::CompletionConflict {
+                        id: permit.run_id().to_string(),
+                    });
+                }
+                transaction.commit()?;
+                return Ok(PreparedRunCompletion {
+                    permit: ActiveCompletionPermit::issue(&existing, token),
+                    record: existing,
+                });
+            }
+
+            let occupied: bool = transaction.transaction().query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_run_completions WHERE owner = ?1 \
+             AND (completion_id = ?2 OR (sink_kind = ?3 AND publication_key = ?4)))",
+                params![
+                    owner,
+                    completion.id,
+                    completion.sink_kind,
+                    completion.publication_key
+                ],
+                |row| row.get(0),
+            )?;
+            if occupied {
                 return Err(AgentStoreError::CompletionConflict {
                     id: permit.run_id().to_string(),
                 });
             }
+
+            let record = RunCompletionRecord {
+                owner: owner.to_string(),
+                run_id: run.id.clone(),
+                worker_id: run.worker_id.clone(),
+                worker_generation: run.worker_generation,
+                execution_backend: run.execution_backend,
+                completion_id: completion.id.clone(),
+                sink_kind: completion.sink_kind.clone(),
+                publication_key: completion.publication_key.clone(),
+                content_digest: completion.content_digest.clone(),
+                content_bytes: completion.content_bytes,
+                status: RunCompletionStatus::Prepared,
+                prepared_at: now,
+                prepared_run_revision: run.revision,
+                committed_at: None,
+                committed_run_revision: None,
+                abandoned_at: None,
+                abandoned_run_revision: None,
+                committed_by_operation_id: None,
+                revision: 0,
+            };
+            insert_completion(transaction.transaction(), &record, &token_hash(&token))?;
+            insert_event(
+                transaction.transaction(),
+                &worker,
+                Some(&run),
+                AgentEventKind::CompletionPrepared,
+                now,
+            )?;
+            validate_database_files(&self.path)?;
             transaction.commit()?;
-            return Ok(PreparedRunCompletion {
-                permit: ActiveCompletionPermit::issue(&existing, token),
-                record: existing,
-            });
-        }
-
-        let occupied: bool = transaction.transaction().query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_run_completions WHERE owner = ?1 \
-             AND (completion_id = ?2 OR (sink_kind = ?3 AND publication_key = ?4)))",
-            params![
-                owner,
-                completion.id,
-                completion.sink_kind,
-                completion.publication_key
-            ],
-            |row| row.get(0),
-        )?;
-        if occupied {
-            return Err(AgentStoreError::CompletionConflict {
-                id: permit.run_id().to_string(),
-            });
-        }
-
-        let record = RunCompletionRecord {
-            owner: owner.to_string(),
-            run_id: run.id.clone(),
-            worker_id: run.worker_id.clone(),
-            worker_generation: run.worker_generation,
-            execution_backend: run.execution_backend,
-            completion_id: completion.id.clone(),
-            sink_kind: completion.sink_kind.clone(),
-            publication_key: completion.publication_key.clone(),
-            content_digest: completion.content_digest.clone(),
-            content_bytes: completion.content_bytes,
-            status: RunCompletionStatus::Prepared,
-            prepared_at: now,
-            prepared_run_revision: run.revision,
-            committed_at: None,
-            committed_run_revision: None,
-            abandoned_at: None,
-            abandoned_run_revision: None,
-            committed_by_operation_id: None,
-            revision: 0,
-        };
-        insert_completion(transaction.transaction(), &record, &token_hash(&token))?;
-        insert_event(
-            transaction.transaction(),
-            &worker,
-            Some(&run),
-            AgentEventKind::CompletionPrepared,
-            now,
-        )?;
-        validate_database_files(&self.path)?;
-        transaction.commit()?;
-        Ok(PreparedRunCompletion {
-            permit: ActiveCompletionPermit::issue(&record, token),
-            record,
+            Ok(PreparedRunCompletion {
+                permit: ActiveCompletionPermit::issue(&record, token),
+                record,
+            })
         })
     }
 
@@ -1272,48 +1336,50 @@ impl AgentStore for SqliteAgentStore {
         permit: &ActiveCompletionPermit,
     ) -> Result<CompletionPermitSnapshot> {
         validate_owner(owner)?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let now = self.operation_now(transaction.transaction(), owner)?;
-        let completion = authenticated_completion(transaction.transaction(), owner, permit)?;
-        let run = require_run(transaction.transaction(), owner, permit.run_id()).map_err(|_| {
-            AgentStoreError::InvalidCompletionPermit {
-                id: permit.run_id().to_string(),
+        self.with_write_transaction(|transaction| {
+            let now = self.operation_now(transaction.transaction(), owner)?;
+            let completion = authenticated_completion(transaction.transaction(), owner, permit)?;
+            let run =
+                require_run(transaction.transaction(), owner, permit.run_id()).map_err(|_| {
+                    AgentStoreError::InvalidCompletionPermit {
+                        id: permit.run_id().to_string(),
+                    }
+                })?;
+            let active_control =
+                active_control_operation(transaction.transaction(), owner, &run.id)?;
+            let lease = run.lease.as_ref();
+            let deadline = run.deadline_at;
+            if completion.status != RunCompletionStatus::Prepared
+                || run.worker_id != completion.worker_id
+                || run.worker_generation != completion.worker_generation
+                || run.execution_backend != completion.execution_backend
+                || run.state != RunState::Running
+                || active_control.is_some()
+                || lease.is_none_or(|lease| lease.expires_at <= now)
+                || deadline.is_none_or(|deadline| deadline <= now)
+            {
+                return Err(AgentStoreError::InvalidCompletionPermit {
+                    id: permit.run_id().to_string(),
+                });
             }
-        })?;
-        let active_control = active_control_operation(transaction.transaction(), owner, &run.id)?;
-        let lease = run.lease.as_ref();
-        let deadline = run.deadline_at;
-        if completion.status != RunCompletionStatus::Prepared
-            || run.worker_id != completion.worker_id
-            || run.worker_generation != completion.worker_generation
-            || run.execution_backend != completion.execution_backend
-            || run.state != RunState::Running
-            || active_control.is_some()
-            || lease.is_none_or(|lease| lease.expires_at <= now)
-            || deadline.is_none_or(|deadline| deadline <= now)
-        {
-            return Err(AgentStoreError::InvalidCompletionPermit {
+            let lease_expires_at = lease.map(|value| value.expires_at).ok_or_else(|| {
+                AgentStoreError::InvalidCompletionPermit {
+                    id: permit.run_id().to_string(),
+                }
+            })?;
+            let deadline_at = deadline.ok_or_else(|| AgentStoreError::InvalidCompletionPermit {
                 id: permit.run_id().to_string(),
-            });
-        }
-        let lease_expires_at = lease.map(|value| value.expires_at).ok_or_else(|| {
-            AgentStoreError::InvalidCompletionPermit {
-                id: permit.run_id().to_string(),
-            }
-        })?;
-        let deadline_at = deadline.ok_or_else(|| AgentStoreError::InvalidCompletionPermit {
-            id: permit.run_id().to_string(),
-        })?;
-        let snapshot = CompletionPermitSnapshot {
-            record: completion,
-            run_revision: run.revision,
-            lease_expires_at,
-            deadline_at,
-            validated_at: now,
-        };
-        transaction.commit()?;
-        Ok(snapshot)
+            })?;
+            let snapshot = CompletionPermitSnapshot {
+                record: completion,
+                run_revision: run.revision,
+                lease_expires_at,
+                deadline_at,
+                validated_at: now,
+            };
+            transaction.commit()?;
+            Ok(snapshot)
+        })
     }
 
     fn commit_completion(
@@ -1322,75 +1388,76 @@ impl AgentStore for SqliteAgentStore {
         permit: &ActiveCompletionPermit,
     ) -> Result<(AgentRunRecord, RunCompletionRecord)> {
         validate_owner(owner)?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let now = self.operation_now(transaction.transaction(), owner)?;
-        let before_completion = authenticated_completion(transaction.transaction(), owner, permit)?;
-        let before =
-            require_run(transaction.transaction(), owner, permit.run_id()).map_err(|_| {
-                AgentStoreError::InvalidCompletionPermit {
+        self.with_write_transaction(|transaction| {
+            let now = self.operation_now(transaction.transaction(), owner)?;
+            let before_completion =
+                authenticated_completion(transaction.transaction(), owner, permit)?;
+            let before =
+                require_run(transaction.transaction(), owner, permit.run_id()).map_err(|_| {
+                    AgentStoreError::InvalidCompletionPermit {
+                        id: permit.run_id().to_string(),
+                    }
+                })?;
+            if before_completion.status == RunCompletionStatus::Committed
+                && before.state == RunState::Succeeded
+                && before.execution_backend == before_completion.execution_backend
+            {
+                transaction.commit()?;
+                return Ok((before, before_completion));
+            }
+            if before_completion.status != RunCompletionStatus::Prepared
+                || before.worker_id != before_completion.worker_id
+                || before.worker_generation != before_completion.worker_generation
+                || before.execution_backend != before_completion.execution_backend
+                || before.state != RunState::Running
+                || before
+                    .lease
+                    .as_ref()
+                    .is_none_or(|lease| lease.expires_at <= now)
+                || before.deadline_at.is_none_or(|deadline| deadline <= now)
+                || active_control_operation(transaction.transaction(), owner, &before.id)?.is_some()
+            {
+                return Err(AgentStoreError::InvalidCompletionPermit {
                     id: permit.run_id().to_string(),
-                }
-            })?;
-        if before_completion.status == RunCompletionStatus::Committed
-            && before.state == RunState::Succeeded
-            && before.execution_backend == before_completion.execution_backend
-        {
+                });
+            }
+            let worker = require_worker(transaction.transaction(), owner, &before.worker_id)?;
+            let mut after_completion = before_completion.clone();
+            after_completion.status = RunCompletionStatus::Committed;
+            after_completion.committed_at = Some(now);
+            after_completion.revision =
+                next_u64(before_completion.revision, "completion revision")?;
+            let mut after = before.clone();
+            after.state = RunState::Succeeded;
+            after.finished_at = Some(now);
+            after.updated_at = now;
+            after.revision = next_u64(before.revision, "run revision")?;
+            after_completion.committed_run_revision = Some(after.revision);
+            after.controller = None;
+            after.lease = None;
+            update_completion(
+                transaction.transaction(),
+                &before_completion,
+                &after_completion,
+            )?;
+            update_run(transaction.transaction(), &before, &after, None)?;
+            insert_event(
+                transaction.transaction(),
+                &worker,
+                Some(&after),
+                AgentEventKind::CompletionCommitted,
+                now,
+            )?;
+            validate_database_files(&self.path)?;
             transaction.commit()?;
-            return Ok((before, before_completion));
-        }
-        if before_completion.status != RunCompletionStatus::Prepared
-            || before.worker_id != before_completion.worker_id
-            || before.worker_generation != before_completion.worker_generation
-            || before.execution_backend != before_completion.execution_backend
-            || before.state != RunState::Running
-            || before
-                .lease
-                .as_ref()
-                .is_none_or(|lease| lease.expires_at <= now)
-            || before.deadline_at.is_none_or(|deadline| deadline <= now)
-            || active_control_operation(transaction.transaction(), owner, &before.id)?.is_some()
-        {
-            return Err(AgentStoreError::InvalidCompletionPermit {
-                id: permit.run_id().to_string(),
-            });
-        }
-        let worker = require_worker(transaction.transaction(), owner, &before.worker_id)?;
-        let mut after_completion = before_completion.clone();
-        after_completion.status = RunCompletionStatus::Committed;
-        after_completion.committed_at = Some(now);
-        after_completion.revision = next_u64(before_completion.revision, "completion revision")?;
-        let mut after = before.clone();
-        after.state = RunState::Succeeded;
-        after.finished_at = Some(now);
-        after.updated_at = now;
-        after.revision = next_u64(before.revision, "run revision")?;
-        after_completion.committed_run_revision = Some(after.revision);
-        after.controller = None;
-        after.lease = None;
-        update_completion(
-            transaction.transaction(),
-            &before_completion,
-            &after_completion,
-        )?;
-        update_run(transaction.transaction(), &before, &after, None)?;
-        insert_event(
-            transaction.transaction(),
-            &worker,
-            Some(&after),
-            AgentEventKind::CompletionCommitted,
-            now,
-        )?;
-        validate_database_files(&self.path)?;
-        transaction.commit()?;
-        Ok((after, after_completion))
+            Ok((after, after_completion))
+        })
     }
 
     fn get_completion(&self, owner: &str, run_id: &str) -> Result<Option<RunCompletionRecord>> {
         validate_owner(owner)?;
         validate_text("completion run id", run_id, MAX_ID_BYTES)?;
-        let connection = self.connection()?;
-        get_completion(&connection, owner, run_id)
+        self.read(|connection| get_completion(&connection, owner, run_id))
     }
 
     fn completion_for_recovery(
@@ -1400,27 +1467,28 @@ impl AgentStore for SqliteAgentStore {
     ) -> Result<Option<RunCompletionRecord>> {
         validate_owner(owner)?;
         ticket.validate()?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let now = self.operation_now(transaction.transaction(), owner)?;
-        let run = require_run(transaction.transaction(), owner, &ticket.run_id)?;
-        let active = active_control_operation(transaction.transaction(), owner, &ticket.run_id)?
-            .ok_or_else(|| AgentStoreError::InvalidRecoveryTicket {
-                id: ticket.run_id.clone(),
-            })?;
-        if run.worker_id != ticket.worker_id
-            || run.worker_generation != ticket.generation
-            || run.revision != ticket.revision
-            || run.state != RunState::Cancelling
-            || !control_ticket_matches_recovery(&active, ticket, now)
-        {
-            return Err(AgentStoreError::InvalidRecoveryTicket {
-                id: ticket.run_id.clone(),
-            });
-        }
-        let completion = get_completion(transaction.transaction(), owner, &ticket.run_id)?;
-        transaction.commit()?;
-        Ok(completion)
+        self.with_write_transaction(|transaction| {
+            let now = self.operation_now(transaction.transaction(), owner)?;
+            let run = require_run(transaction.transaction(), owner, &ticket.run_id)?;
+            let active =
+                active_control_operation(transaction.transaction(), owner, &ticket.run_id)?
+                    .ok_or_else(|| AgentStoreError::InvalidRecoveryTicket {
+                        id: ticket.run_id.clone(),
+                    })?;
+            if run.worker_id != ticket.worker_id
+                || run.worker_generation != ticket.generation
+                || run.revision != ticket.revision
+                || run.state != RunState::Cancelling
+                || !control_ticket_matches_recovery(&active, ticket, now)
+            {
+                return Err(AgentStoreError::InvalidRecoveryTicket {
+                    id: ticket.run_id.clone(),
+                });
+            }
+            let completion = get_completion(transaction.transaction(), owner, &ticket.run_id)?;
+            transaction.commit()?;
+            Ok(completion)
+        })
     }
 
     fn commit_recovered_completion(
@@ -1437,82 +1505,86 @@ impl AgentStore for SqliteAgentStore {
                 id: ticket.run_id.clone(),
             });
         }
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let now = self.operation_now(transaction.transaction(), owner)?;
-        let before = require_run(transaction.transaction(), owner, &ticket.run_id)?;
-        let before_completion = get_completion(transaction.transaction(), owner, &ticket.run_id)?
-            .ok_or_else(|| AgentStoreError::InvalidCompletionPermit {
-            id: ticket.run_id.clone(),
-        })?;
-        if before.state == RunState::Succeeded
-            && before_completion.status == RunCompletionStatus::Committed
-            && before_completion.completion_id == completion_id
-            && before_completion.committed_by_operation_id.as_deref()
-                == Some(ticket.operation_id.as_str())
-            && before.execution_backend == before_completion.execution_backend
-            && settled_recovery_ticket_matches(transaction.transaction(), owner, ticket)?
-        {
+        self.with_write_transaction(|transaction| {
+            let now = self.operation_now(transaction.transaction(), owner)?;
+            let before = require_run(transaction.transaction(), owner, &ticket.run_id)?;
+            let before_completion =
+                get_completion(transaction.transaction(), owner, &ticket.run_id)?.ok_or_else(
+                    || AgentStoreError::InvalidCompletionPermit {
+                        id: ticket.run_id.clone(),
+                    },
+                )?;
+            if before.state == RunState::Succeeded
+                && before_completion.status == RunCompletionStatus::Committed
+                && before_completion.completion_id == completion_id
+                && before_completion.committed_by_operation_id.as_deref()
+                    == Some(ticket.operation_id.as_str())
+                && before.execution_backend == before_completion.execution_backend
+                && settled_recovery_ticket_matches(transaction.transaction(), owner, ticket)?
+            {
+                transaction.commit()?;
+                return Ok((before, before_completion));
+            }
+            let active =
+                active_control_operation(transaction.transaction(), owner, &ticket.run_id)?
+                    .ok_or_else(|| AgentStoreError::InvalidRecoveryTicket {
+                        id: ticket.run_id.clone(),
+                    })?;
+            if before.worker_id != ticket.worker_id
+                || before.worker_generation != ticket.generation
+                || before.revision != ticket.revision
+                || before.state != RunState::Cancelling
+                || !control_ticket_matches_recovery(&active, ticket, now)
+                || before_completion.status != RunCompletionStatus::Prepared
+                || before_completion.completion_id != completion_id
+                || before_completion.worker_generation != ticket.generation
+                || before.execution_backend != before_completion.execution_backend
+            {
+                return Err(AgentStoreError::InvalidRecoveryTicket {
+                    id: ticket.run_id.clone(),
+                });
+            }
+            let worker = require_worker(transaction.transaction(), owner, &before.worker_id)?;
+            let mut after_completion = before_completion.clone();
+            after_completion.status = RunCompletionStatus::Committed;
+            after_completion.committed_at = Some(now);
+            after_completion.committed_by_operation_id = Some(ticket.operation_id.clone());
+            after_completion.revision =
+                next_u64(before_completion.revision, "completion revision")?;
+            let mut after = before.clone();
+            after.state = RunState::Succeeded;
+            after.failure_code = None;
+            after.finished_at = Some(now);
+            after.updated_at = now;
+            after.revision = next_u64(before.revision, "run revision")?;
+            after_completion.committed_run_revision = Some(after.revision);
+            after.controller = None;
+            after.lease = None;
+            update_completion(
+                transaction.transaction(),
+                &before_completion,
+                &after_completion,
+            )?;
+            update_run(transaction.transaction(), &before, &after, None)?;
+            finish_control_operation(
+                transaction.transaction(),
+                owner,
+                &before.id,
+                &ticket.operation_id,
+                "settled",
+                now,
+            )?;
+            insert_event(
+                transaction.transaction(),
+                &worker,
+                Some(&after),
+                AgentEventKind::CompletionCommitted,
+                now,
+            )?;
+            validate_database_files(&self.path)?;
             transaction.commit()?;
-            return Ok((before, before_completion));
-        }
-        let active = active_control_operation(transaction.transaction(), owner, &ticket.run_id)?
-            .ok_or_else(|| AgentStoreError::InvalidRecoveryTicket {
-                id: ticket.run_id.clone(),
-            })?;
-        if before.worker_id != ticket.worker_id
-            || before.worker_generation != ticket.generation
-            || before.revision != ticket.revision
-            || before.state != RunState::Cancelling
-            || !control_ticket_matches_recovery(&active, ticket, now)
-            || before_completion.status != RunCompletionStatus::Prepared
-            || before_completion.completion_id != completion_id
-            || before_completion.worker_generation != ticket.generation
-            || before.execution_backend != before_completion.execution_backend
-        {
-            return Err(AgentStoreError::InvalidRecoveryTicket {
-                id: ticket.run_id.clone(),
-            });
-        }
-        let worker = require_worker(transaction.transaction(), owner, &before.worker_id)?;
-        let mut after_completion = before_completion.clone();
-        after_completion.status = RunCompletionStatus::Committed;
-        after_completion.committed_at = Some(now);
-        after_completion.committed_by_operation_id = Some(ticket.operation_id.clone());
-        after_completion.revision = next_u64(before_completion.revision, "completion revision")?;
-        let mut after = before.clone();
-        after.state = RunState::Succeeded;
-        after.failure_code = None;
-        after.finished_at = Some(now);
-        after.updated_at = now;
-        after.revision = next_u64(before.revision, "run revision")?;
-        after_completion.committed_run_revision = Some(after.revision);
-        after.controller = None;
-        after.lease = None;
-        update_completion(
-            transaction.transaction(),
-            &before_completion,
-            &after_completion,
-        )?;
-        update_run(transaction.transaction(), &before, &after, None)?;
-        finish_control_operation(
-            transaction.transaction(),
-            owner,
-            &before.id,
-            &ticket.operation_id,
-            "settled",
-            now,
-        )?;
-        insert_event(
-            transaction.transaction(),
-            &worker,
-            Some(&after),
-            AgentEventKind::CompletionCommitted,
-            now,
-        )?;
-        validate_database_files(&self.path)?;
-        transaction.commit()?;
-        Ok((after, after_completion))
+            Ok((after, after_completion))
+        })
     }
 
     fn settle(
@@ -1524,60 +1596,61 @@ impl AgentStore for SqliteAgentStore {
         validate_owner(owner)?;
         receipt.validate()?;
         let (state, failure_code) = settlement.parts()?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let now = self.operation_now(transaction.transaction(), owner)?;
-        let (before, _) = authenticated_run(
-            transaction.transaction(),
-            owner,
-            receipt,
-            now,
-            &[RunState::Starting, RunState::Running],
-        )?;
-        let worker = require_worker(transaction.transaction(), owner, &before.worker_id)?;
-        let mut after = before.clone();
-        after.state = state;
-        after.failure_code = failure_code;
-        after.finished_at = Some(now);
-        after.updated_at = now;
-        after.revision = next_u64(before.revision, "run revision")?;
-        after.controller = None;
-        after.lease = None;
-        let completion_abandoned = abandon_completion_if_prepared(
-            transaction.transaction(),
-            owner,
-            &before.id,
-            now,
-            after.revision,
-        )?;
-        update_run(transaction.transaction(), &before, &after, None)?;
-        insert_event(
-            transaction.transaction(),
-            &worker,
-            Some(&after),
-            AgentEventKind::RunSettled,
-            now,
-        )?;
-        if completion_abandoned {
+        self.with_write_transaction(|transaction| {
+            let now = self.operation_now(transaction.transaction(), owner)?;
+            let (before, _) = authenticated_run(
+                transaction.transaction(),
+                owner,
+                receipt,
+                now,
+                &[RunState::Starting, RunState::Running],
+            )?;
+            let worker = require_worker(transaction.transaction(), owner, &before.worker_id)?;
+            let mut after = before.clone();
+            after.state = state;
+            after.failure_code = failure_code;
+            after.finished_at = Some(now);
+            after.updated_at = now;
+            after.revision = next_u64(before.revision, "run revision")?;
+            after.controller = None;
+            after.lease = None;
+            let completion_abandoned = abandon_completion_if_prepared(
+                transaction.transaction(),
+                owner,
+                &before.id,
+                now,
+                after.revision,
+            )?;
+            update_run(transaction.transaction(), &before, &after, None)?;
             insert_event(
                 transaction.transaction(),
                 &worker,
                 Some(&after),
-                AgentEventKind::CompletionAbandoned,
+                AgentEventKind::RunSettled,
                 now,
             )?;
-        }
-        validate_database_files(&self.path)?;
-        transaction.commit()?;
-        Ok(after)
+            if completion_abandoned {
+                insert_event(
+                    transaction.transaction(),
+                    &worker,
+                    Some(&after),
+                    AgentEventKind::CompletionAbandoned,
+                    now,
+                )?;
+            }
+            validate_database_files(&self.path)?;
+            transaction.commit()?;
+            Ok(after)
+        })
     }
 
     fn topology(&self, owner: &str, root_worker_id: &str) -> Result<WorkerTopology> {
         validate_owner(owner)?;
         validate_text("root worker id", root_worker_id, MAX_ID_BYTES)?;
-        let connection = self.connection()?;
-        let workers = subtree_workers(&connection, owner, root_worker_id)?;
-        topology_from_workers(workers, root_worker_id)
+        self.read(|connection| {
+            let workers = subtree_workers(&connection, owner, root_worker_id)?;
+            topology_from_workers(workers, root_worker_id)
+        })
     }
 
     fn request_cancel_tree(
@@ -1589,297 +1662,301 @@ impl AgentStore for SqliteAgentStore {
         validate_owner(owner)?;
         validate_text("root worker id", root_worker_id, MAX_ID_BYTES)?;
         request.validate()?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let now = self.operation_now(transaction.transaction(), owner)?;
-        let operation_expires_at =
-            add_seconds(now, request.lease_seconds, "cancel operation lease")?;
-        let workers = subtree_workers(transaction.transaction(), owner, root_worker_id)?;
-        let postorder = subtree_postorder(&workers, root_worker_id)?;
-        let mut snapshots = Vec::with_capacity(postorder.len());
-        let mut current_entries = Vec::new();
-        for worker_id in &postorder {
-            let worker = require_worker(transaction.transaction(), owner, worker_id)?;
-            let runs = nonterminal_runs_for_worker(transaction.transaction(), owner, worker_id)?;
-            for run in &runs {
-                let action = if run.state == RunState::Queued {
-                    CancelTreeRunAction::QueuedCancel
-                } else if matches!(
-                    run.state,
-                    RunState::Starting | RunState::Running | RunState::Cancelling
-                ) {
-                    CancelTreeRunAction::ControllerCancel
-                } else {
-                    return Err(AgentStoreError::CorruptData(
-                        "nonterminal run has an unknown cancellation state".into(),
-                    ));
-                };
-                current_entries.push(CancelTreeRunEntry {
-                    worker_id: worker_id.clone(),
-                    run_id: run.id.clone(),
-                    action,
-                });
-            }
-            if current_entries.len() > MAX_TREE_CANCEL_RUNS {
-                return Err(AgentStoreError::InvalidInput(format!(
-                    "tree cancel exceeds the {MAX_TREE_CANCEL_RUNS}-run safety bound"
-                )));
-            }
-            snapshots.push((worker, runs));
-        }
-        let existing_header =
-            load_cancel_tree_header(transaction.transaction(), owner, &request.operation_id)?;
-        let plan_is_new = existing_header.is_none();
-        if let Some(header) = &existing_header {
-            if header.root_worker_id != root_worker_id
-                || header.lease_owner != request.lease_owner
-                || header.lease_seconds != request.lease_seconds
-            {
-                return Err(AgentStoreError::InvalidInput(
-                    "cancel operation id is already frozen to a different tree request".into(),
-                ));
-            }
-            let stored_workers =
-                load_cancel_tree_workers(transaction.transaction(), owner, &request.operation_id)?;
-            let stored_entries =
-                load_cancel_tree_runs(transaction.transaction(), owner, &request.operation_id)?;
-            let stored_digest = cancel_tree_plan_digest(&stored_workers, &stored_entries)?;
-            if stored_workers != postorder
-                || stored_workers.len() != header.worker_count
-                || stored_entries.len() != header.run_count
-                || stored_digest != header.plan_digest
-                || current_entries
-                    .iter()
-                    .any(|current| !stored_entries.iter().any(|stored| stored == current))
-            {
-                return Err(AgentStoreError::CorruptData(
-                    "frozen cancel tree plan differs from current tree authority".into(),
-                ));
-            }
-        } else if !request.retry_tickets.is_empty() {
-            return Err(AgentStoreError::InvalidInput(
-                "new cancel operation cannot carry retry tickets".into(),
-            ));
-        }
-
-        let mut prepared = Vec::with_capacity(snapshots.len());
-        let mut consumed_retry_ids = BTreeSet::new();
-        for (before_worker, runs) in snapshots {
-            if !plan_is_new && before_worker.lifecycle == WorkerLifecycle::Open {
-                return Err(AgentStoreError::CorruptData(
-                    "frozen cancel tree contains an open worker".into(),
-                ));
-            }
-            let mut after_worker = before_worker.clone();
-            let changed = after_worker.lifecycle == WorkerLifecycle::Open;
-            if changed {
-                after_worker.lifecycle = WorkerLifecycle::Draining;
-                after_worker.updated_at = now;
-                after_worker.revision = next_u64(after_worker.revision, "worker revision")?;
-            }
-            let mut prepared_runs = Vec::with_capacity(runs.len());
-            for before in runs {
-                if before.state == RunState::Queued {
-                    let mut after = before.clone();
-                    after.state = RunState::Cancelled;
-                    after.failure_code = Some(RunFailureCode::Cancelled);
-                    after.finished_at = Some(now);
-                    after.updated_at = now;
-                    after.revision = next_u64(before.revision, "run revision")?;
-                    prepared_runs.push(PreparedCancelRun::Queued {
-                        before: Box::new(before),
-                        after: Box::new(after),
+        self.with_write_transaction(|transaction| {
+            let now = self.operation_now(transaction.transaction(), owner)?;
+            let operation_expires_at =
+                add_seconds(now, request.lease_seconds, "cancel operation lease")?;
+            let workers = subtree_workers(transaction.transaction(), owner, root_worker_id)?;
+            let postorder = subtree_postorder(&workers, root_worker_id)?;
+            let mut snapshots = Vec::with_capacity(postorder.len());
+            let mut current_entries = Vec::new();
+            for worker_id in &postorder {
+                let worker = require_worker(transaction.transaction(), owner, worker_id)?;
+                let runs =
+                    nonterminal_runs_for_worker(transaction.transaction(), owner, worker_id)?;
+                for run in &runs {
+                    let action = if run.state == RunState::Queued {
+                        CancelTreeRunAction::QueuedCancel
+                    } else if matches!(
+                        run.state,
+                        RunState::Starting | RunState::Running | RunState::Cancelling
+                    ) {
+                        CancelTreeRunAction::ControllerCancel
+                    } else {
+                        return Err(AgentStoreError::CorruptData(
+                            "nonterminal run has an unknown cancellation state".into(),
+                        ));
+                    };
+                    current_entries.push(CancelTreeRunEntry {
+                        worker_id: worker_id.clone(),
+                        run_id: run.id.clone(),
+                        action,
                     });
-                    continue;
                 }
-                let active =
-                    active_control_operation(transaction.transaction(), owner, &before.id)?;
-                let mut superseded_operation_id = None;
-                if let Some(active) = active {
-                    if active.expires_at > now {
-                        if active.kind != ControlOperationKind::Cancel
-                            || active.operation_id != request.operation_id
-                            || active.lease_owner != request.lease_owner
-                        {
-                            return Err(AgentStoreError::ControlBusy {
-                                id: before.id.clone(),
-                            });
+                if current_entries.len() > MAX_TREE_CANCEL_RUNS {
+                    return Err(AgentStoreError::InvalidInput(format!(
+                        "tree cancel exceeds the {MAX_TREE_CANCEL_RUNS}-run safety bound"
+                    )));
+                }
+                snapshots.push((worker, runs));
+            }
+            let existing_header =
+                load_cancel_tree_header(transaction.transaction(), owner, &request.operation_id)?;
+            let plan_is_new = existing_header.is_none();
+            if let Some(header) = &existing_header {
+                if header.root_worker_id != root_worker_id
+                    || header.lease_owner != request.lease_owner
+                    || header.lease_seconds != request.lease_seconds
+                {
+                    return Err(AgentStoreError::InvalidInput(
+                        "cancel operation id is already frozen to a different tree request".into(),
+                    ));
+                }
+                let stored_workers = load_cancel_tree_workers(
+                    transaction.transaction(),
+                    owner,
+                    &request.operation_id,
+                )?;
+                let stored_entries =
+                    load_cancel_tree_runs(transaction.transaction(), owner, &request.operation_id)?;
+                let stored_digest = cancel_tree_plan_digest(&stored_workers, &stored_entries)?;
+                if stored_workers != postorder
+                    || stored_workers.len() != header.worker_count
+                    || stored_entries.len() != header.run_count
+                    || stored_digest != header.plan_digest
+                    || current_entries
+                        .iter()
+                        .any(|current| !stored_entries.iter().any(|stored| stored == current))
+                {
+                    return Err(AgentStoreError::CorruptData(
+                        "frozen cancel tree plan differs from current tree authority".into(),
+                    ));
+                }
+            } else if !request.retry_tickets.is_empty() {
+                return Err(AgentStoreError::InvalidInput(
+                    "new cancel operation cannot carry retry tickets".into(),
+                ));
+            }
+
+            let mut prepared = Vec::with_capacity(snapshots.len());
+            let mut consumed_retry_ids = BTreeSet::new();
+            for (before_worker, runs) in snapshots {
+                if !plan_is_new && before_worker.lifecycle == WorkerLifecycle::Open {
+                    return Err(AgentStoreError::CorruptData(
+                        "frozen cancel tree contains an open worker".into(),
+                    ));
+                }
+                let mut after_worker = before_worker.clone();
+                let changed = after_worker.lifecycle == WorkerLifecycle::Open;
+                if changed {
+                    after_worker.lifecycle = WorkerLifecycle::Draining;
+                    after_worker.updated_at = now;
+                    after_worker.revision = next_u64(after_worker.revision, "worker revision")?;
+                }
+                let mut prepared_runs = Vec::with_capacity(runs.len());
+                for before in runs {
+                    if before.state == RunState::Queued {
+                        let mut after = before.clone();
+                        after.state = RunState::Cancelled;
+                        after.failure_code = Some(RunFailureCode::Cancelled);
+                        after.finished_at = Some(now);
+                        after.updated_at = now;
+                        after.revision = next_u64(before.revision, "run revision")?;
+                        prepared_runs.push(PreparedCancelRun::Queued {
+                            before: Box::new(before),
+                            after: Box::new(after),
+                        });
+                        continue;
+                    }
+                    let active =
+                        active_control_operation(transaction.transaction(), owner, &before.id)?;
+                    let mut superseded_operation_id = None;
+                    if let Some(active) = active {
+                        if active.expires_at > now {
+                            if active.kind != ControlOperationKind::Cancel
+                                || active.operation_id != request.operation_id
+                                || active.lease_owner != request.lease_owner
+                            {
+                                return Err(AgentStoreError::ControlBusy {
+                                    id: before.id.clone(),
+                                });
+                            }
+                            let retry = request
+                                .retry_tickets
+                                .iter()
+                                .find(|ticket| ticket.run_id == before.id)
+                                .ok_or_else(|| AgentStoreError::InvalidCancelTicket {
+                                    id: before.id.clone(),
+                                })?;
+                            if retry.worker_id != before.worker_id
+                                || !control_ticket_matches_cancel(&active, retry, now)
+                            {
+                                return Err(AgentStoreError::InvalidCancelTicket {
+                                    id: before.id.clone(),
+                                });
+                            }
+                            consumed_retry_ids.insert(retry.run_id.clone());
+                            prepared_runs.push(PreparedCancelRun::Reuse(retry.clone()));
+                            continue;
                         }
-                        let retry = request
-                            .retry_tickets
-                            .iter()
-                            .find(|ticket| ticket.run_id == before.id)
-                            .ok_or_else(|| AgentStoreError::InvalidCancelTicket {
-                                id: before.id.clone(),
-                            })?;
-                        if retry.worker_id != before.worker_id
-                            || !control_ticket_matches_cancel(&active, retry, now)
-                        {
+                        if active.operation_id == request.operation_id {
                             return Err(AgentStoreError::InvalidCancelTicket {
                                 id: before.id.clone(),
                             });
                         }
-                        consumed_retry_ids.insert(retry.run_id.clone());
-                        prepared_runs.push(PreparedCancelRun::Reuse(retry.clone()));
-                        continue;
+                        superseded_operation_id = Some(active.operation_id);
+                    } else if before.state == RunState::Cancelling {
+                        return Err(AgentStoreError::CorruptData(
+                            "cancelling run has no active control operation".into(),
+                        ));
                     }
-                    if active.operation_id == request.operation_id {
-                        return Err(AgentStoreError::InvalidCancelTicket {
-                            id: before.id.clone(),
-                        });
-                    }
-                    superseded_operation_id = Some(active.operation_id);
-                } else if before.state == RunState::Cancelling {
-                    return Err(AgentStoreError::CorruptData(
-                        "cancelling run has no active control operation".into(),
-                    ));
-                }
 
-                let token = random_token()?;
-                let mut after = before.clone();
-                after.state = RunState::Cancelling;
-                after.updated_at = now;
-                after.revision = next_u64(before.revision, "run revision")?;
-                after.lease = None;
-                after.failure_code = None;
-                let operation = ActiveControlOperation {
-                    operation_id: request.operation_id.clone(),
-                    kind: ControlOperationKind::Cancel,
-                    generation: after.worker_generation,
-                    revision: after.revision,
-                    controller: after.controller.clone(),
-                    token_hash: token_hash(&token),
-                    lease_owner: request.lease_owner.clone(),
-                    expires_at: operation_expires_at,
-                };
-                prepared_runs.push(PreparedCancelRun::Controller {
-                    before: Box::new(before),
-                    after: Box::new(after),
-                    superseded_operation_id,
-                    operation,
-                    token,
-                });
-            }
-            prepared.push(PreparedCancelWorker {
-                before: before_worker,
-                after: after_worker,
-                changed,
-                runs: prepared_runs,
-            });
-        }
-        if consumed_retry_ids.len() != request.retry_tickets.len() {
-            return Err(AgentStoreError::InvalidCancelTicket {
-                id: request.operation_id.clone(),
-            });
-        }
-
-        if plan_is_new {
-            let header = CancelTreeHeader {
-                root_worker_id: root_worker_id.to_string(),
-                plan_digest: cancel_tree_plan_digest(&postorder, &current_entries)?,
-                worker_count: postorder.len(),
-                run_count: current_entries.len(),
-                lease_owner: request.lease_owner.clone(),
-                lease_seconds: request.lease_seconds,
-            };
-            insert_cancel_tree_plan(
-                transaction.transaction(),
-                owner,
-                &request.operation_id,
-                &header,
-                &postorder,
-                &current_entries,
-                now,
-            )?;
-        }
-
-        let mut tickets = Vec::new();
-        for worker_plan in prepared {
-            if worker_plan.changed {
-                update_worker(
-                    transaction.transaction(),
-                    &worker_plan.before,
-                    &worker_plan.after,
-                )?;
-            }
-            for run_plan in worker_plan.runs {
-                match run_plan {
-                    PreparedCancelRun::Queued { before, after } => {
-                        let before = *before;
-                        let after = *after;
-                        update_run(transaction.transaction(), &before, &after, None)?;
-                        insert_event(
-                            transaction.transaction(),
-                            &worker_plan.after,
-                            Some(&after),
-                            AgentEventKind::CancelSettled,
-                            now,
-                        )?;
-                    }
-                    PreparedCancelRun::Reuse(ticket) => tickets.push(ticket),
-                    PreparedCancelRun::Controller {
-                        before,
-                        after,
+                    let token = random_token()?;
+                    let mut after = before.clone();
+                    after.state = RunState::Cancelling;
+                    after.updated_at = now;
+                    after.revision = next_u64(before.revision, "run revision")?;
+                    after.lease = None;
+                    after.failure_code = None;
+                    let operation = ActiveControlOperation {
+                        operation_id: request.operation_id.clone(),
+                        kind: ControlOperationKind::Cancel,
+                        generation: after.worker_generation,
+                        revision: after.revision,
+                        controller: after.controller.clone(),
+                        token_hash: token_hash(&token),
+                        lease_owner: request.lease_owner.clone(),
+                        expires_at: operation_expires_at,
+                    };
+                    prepared_runs.push(PreparedCancelRun::Controller {
+                        before: Box::new(before),
+                        after: Box::new(after),
                         superseded_operation_id,
                         operation,
                         token,
-                    } => {
-                        let before = *before;
-                        let after = *after;
-                        if let Some(superseded) = superseded_operation_id {
-                            finish_control_operation(
-                                transaction.transaction(),
-                                owner,
-                                &before.id,
-                                &superseded,
-                                "superseded",
-                                now,
-                            )?;
-                        }
-                        update_run(transaction.transaction(), &before, &after, None)?;
-                        insert_control_operation(
-                            transaction.transaction(),
-                            owner,
-                            &after.id,
-                            &operation,
-                            now,
-                        )?;
-                        insert_event(
-                            transaction.transaction(),
-                            &worker_plan.after,
-                            Some(&after),
-                            AgentEventKind::CancelRequested,
-                            now,
-                        )?;
-                        tickets.push(CancelTicket {
-                            operation_id: operation.operation_id,
-                            worker_id: after.worker_id,
-                            run_id: after.id,
-                            generation: after.worker_generation,
-                            revision: after.revision,
-                            controller: after.controller,
-                            lease_owner: operation.lease_owner,
-                            expires_at: operation.expires_at,
-                            token,
-                        });
-                    }
+                    });
                 }
+                prepared.push(PreparedCancelWorker {
+                    before: before_worker,
+                    after: after_worker,
+                    changed,
+                    runs: prepared_runs,
+                });
             }
-            if worker_plan.changed {
-                insert_event(
+            if consumed_retry_ids.len() != request.retry_tickets.len() {
+                return Err(AgentStoreError::InvalidCancelTicket {
+                    id: request.operation_id.clone(),
+                });
+            }
+
+            if plan_is_new {
+                let header = CancelTreeHeader {
+                    root_worker_id: root_worker_id.to_string(),
+                    plan_digest: cancel_tree_plan_digest(&postorder, &current_entries)?,
+                    worker_count: postorder.len(),
+                    run_count: current_entries.len(),
+                    lease_owner: request.lease_owner.clone(),
+                    lease_seconds: request.lease_seconds,
+                };
+                insert_cancel_tree_plan(
                     transaction.transaction(),
-                    &worker_plan.after,
-                    None,
-                    AgentEventKind::CancelRequested,
+                    owner,
+                    &request.operation_id,
+                    &header,
+                    &postorder,
+                    &current_entries,
                     now,
                 )?;
             }
-        }
-        validate_database_files(&self.path)?;
-        transaction.commit()?;
-        Ok(CancelPlan {
-            root_worker_id: root_worker_id.to_string(),
-            tickets,
+
+            let mut tickets = Vec::new();
+            for worker_plan in prepared {
+                if worker_plan.changed {
+                    update_worker(
+                        transaction.transaction(),
+                        &worker_plan.before,
+                        &worker_plan.after,
+                    )?;
+                }
+                for run_plan in worker_plan.runs {
+                    match run_plan {
+                        PreparedCancelRun::Queued { before, after } => {
+                            let before = *before;
+                            let after = *after;
+                            update_run(transaction.transaction(), &before, &after, None)?;
+                            insert_event(
+                                transaction.transaction(),
+                                &worker_plan.after,
+                                Some(&after),
+                                AgentEventKind::CancelSettled,
+                                now,
+                            )?;
+                        }
+                        PreparedCancelRun::Reuse(ticket) => tickets.push(ticket),
+                        PreparedCancelRun::Controller {
+                            before,
+                            after,
+                            superseded_operation_id,
+                            operation,
+                            token,
+                        } => {
+                            let before = *before;
+                            let after = *after;
+                            if let Some(superseded) = superseded_operation_id {
+                                finish_control_operation(
+                                    transaction.transaction(),
+                                    owner,
+                                    &before.id,
+                                    &superseded,
+                                    "superseded",
+                                    now,
+                                )?;
+                            }
+                            update_run(transaction.transaction(), &before, &after, None)?;
+                            insert_control_operation(
+                                transaction.transaction(),
+                                owner,
+                                &after.id,
+                                &operation,
+                                now,
+                            )?;
+                            insert_event(
+                                transaction.transaction(),
+                                &worker_plan.after,
+                                Some(&after),
+                                AgentEventKind::CancelRequested,
+                                now,
+                            )?;
+                            tickets.push(CancelTicket {
+                                operation_id: operation.operation_id,
+                                worker_id: after.worker_id,
+                                run_id: after.id,
+                                generation: after.worker_generation,
+                                revision: after.revision,
+                                controller: after.controller,
+                                lease_owner: operation.lease_owner,
+                                expires_at: operation.expires_at,
+                                token,
+                            });
+                        }
+                    }
+                }
+                if worker_plan.changed {
+                    insert_event(
+                        transaction.transaction(),
+                        &worker_plan.after,
+                        None,
+                        AgentEventKind::CancelRequested,
+                        now,
+                    )?;
+                }
+            }
+            validate_database_files(&self.path)?;
+            transaction.commit()?;
+            Ok(CancelPlan {
+                root_worker_id: root_worker_id.to_string(),
+                tickets,
+            })
         })
     }
 
@@ -1891,74 +1968,75 @@ impl AgentStore for SqliteAgentStore {
     ) -> Result<AgentRunRecord> {
         validate_owner(owner)?;
         ticket.validate()?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let now = self.operation_now(transaction.transaction(), owner)?;
-        let before = require_run(transaction.transaction(), owner, &ticket.run_id)?;
-        let active = active_control_operation(transaction.transaction(), owner, &ticket.run_id)?
-            .ok_or_else(|| AgentStoreError::InvalidCancelTicket {
-                id: ticket.run_id.clone(),
-            })?;
-        if before.worker_id != ticket.worker_id
-            || before.worker_generation != ticket.generation
-            || before.revision != ticket.revision
-            || before.state != RunState::Cancelling
-            || !control_ticket_matches_cancel(&active, ticket, now)
-        {
-            return Err(AgentStoreError::InvalidCancelTicket {
-                id: ticket.run_id.clone(),
-            });
-        }
-        let worker = require_worker(transaction.transaction(), owner, &before.worker_id)?;
-        let (state, failure_code) = match outcome {
-            CancelOutcome::Cancelled => (RunState::Cancelled, RunFailureCode::Cancelled),
-            CancelOutcome::ControllerUnavailable => {
-                (RunState::Interrupted, RunFailureCode::ControlUnavailable)
+        self.with_write_transaction(|transaction| {
+            let now = self.operation_now(transaction.transaction(), owner)?;
+            let before = require_run(transaction.transaction(), owner, &ticket.run_id)?;
+            let active =
+                active_control_operation(transaction.transaction(), owner, &ticket.run_id)?
+                    .ok_or_else(|| AgentStoreError::InvalidCancelTicket {
+                        id: ticket.run_id.clone(),
+                    })?;
+            if before.worker_id != ticket.worker_id
+                || before.worker_generation != ticket.generation
+                || before.revision != ticket.revision
+                || before.state != RunState::Cancelling
+                || !control_ticket_matches_cancel(&active, ticket, now)
+            {
+                return Err(AgentStoreError::InvalidCancelTicket {
+                    id: ticket.run_id.clone(),
+                });
             }
-        };
-        let mut after = before.clone();
-        after.state = state;
-        after.failure_code = Some(failure_code);
-        after.finished_at = Some(now);
-        after.updated_at = now;
-        after.revision = next_u64(before.revision, "run revision")?;
-        after.controller = None;
-        after.lease = None;
-        let completion_abandoned = abandon_completion_if_prepared(
-            transaction.transaction(),
-            owner,
-            &before.id,
-            now,
-            after.revision,
-        )?;
-        update_run(transaction.transaction(), &before, &after, None)?;
-        finish_control_operation(
-            transaction.transaction(),
-            owner,
-            &before.id,
-            &ticket.operation_id,
-            "settled",
-            now,
-        )?;
-        insert_event(
-            transaction.transaction(),
-            &worker,
-            Some(&after),
-            AgentEventKind::CancelSettled,
-            now,
-        )?;
-        if completion_abandoned {
+            let worker = require_worker(transaction.transaction(), owner, &before.worker_id)?;
+            let (state, failure_code) = match outcome {
+                CancelOutcome::Cancelled => (RunState::Cancelled, RunFailureCode::Cancelled),
+                CancelOutcome::ControllerUnavailable => {
+                    (RunState::Interrupted, RunFailureCode::ControlUnavailable)
+                }
+            };
+            let mut after = before.clone();
+            after.state = state;
+            after.failure_code = Some(failure_code);
+            after.finished_at = Some(now);
+            after.updated_at = now;
+            after.revision = next_u64(before.revision, "run revision")?;
+            after.controller = None;
+            after.lease = None;
+            let completion_abandoned = abandon_completion_if_prepared(
+                transaction.transaction(),
+                owner,
+                &before.id,
+                now,
+                after.revision,
+            )?;
+            update_run(transaction.transaction(), &before, &after, None)?;
+            finish_control_operation(
+                transaction.transaction(),
+                owner,
+                &before.id,
+                &ticket.operation_id,
+                "settled",
+                now,
+            )?;
             insert_event(
                 transaction.transaction(),
                 &worker,
                 Some(&after),
-                AgentEventKind::CompletionAbandoned,
+                AgentEventKind::CancelSettled,
                 now,
             )?;
-        }
-        validate_database_files(&self.path)?;
-        transaction.commit()?;
-        Ok(after)
+            if completion_abandoned {
+                insert_event(
+                    transaction.transaction(),
+                    &worker,
+                    Some(&after),
+                    AgentEventKind::CompletionAbandoned,
+                    now,
+                )?;
+            }
+            validate_database_files(&self.path)?;
+            transaction.commit()?;
+            Ok(after)
+        })
     }
 
     fn claim_recovery_due(
@@ -1972,12 +2050,11 @@ impl AgentStore for SqliteAgentStore {
         validate_text("reconciler", reconciler, 256)?;
         validate_lease_seconds(lease_seconds)?;
         validate_limit(limit, "recovery limit")?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let now = self.operation_now(transaction.transaction(), owner)?;
-        let expires_at = add_seconds(now, lease_seconds, "recovery operation lease")?;
-        let mut statement = transaction.transaction().prepare(
-            "SELECT r.id FROM agent_runs r \
+        self.with_write_transaction(|transaction| {
+            let now = self.operation_now(transaction.transaction(), owner)?;
+            let expires_at = add_seconds(now, lease_seconds, "recovery operation lease")?;
+            let mut statement = transaction.transaction().prepare_cached(
+                "SELECT r.id FROM agent_runs r \
              LEFT JOIN run_control_operations c ON c.owner = r.owner AND c.run_id = r.id \
                AND c.status = 'active' \
              WHERE r.owner = ?1 AND ( \
@@ -1988,122 +2065,129 @@ impl AgentStore for SqliteAgentStore {
                WHEN r.deadline_at_ms <= ?2 THEN r.deadline_at_ms \
                WHEN r.state = 'cancelling' THEN c.lease_expires_at_ms \
                ELSE r.lease_expires_at_ms END, r.queue_sequence LIMIT ?3",
-        )?;
-        let run_ids = statement
-            .query_map(
-                params![
-                    owner,
-                    now.timestamp_millis(),
-                    usize_to_i64(limit, "recovery limit")?
-                ],
-                |row| row.get::<_, String>(0),
-            )?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        drop(statement);
+            )?;
+            let run_ids = statement
+                .query_map(
+                    params![
+                        owner,
+                        now.timestamp_millis(),
+                        usize_to_i64(limit, "recovery limit")?
+                    ],
+                    |row| row.get::<_, String>(0),
+                )?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(statement);
 
-        let mut tickets = Vec::with_capacity(run_ids.len());
-        for run_id in run_ids {
-            let before = require_run(transaction.transaction(), owner, &run_id)?;
-            let previous_control =
-                active_control_operation(transaction.transaction(), owner, &before.id)?;
-            let reason = match before.state {
-                RunState::Starting | RunState::Running => {
-                    if previous_control.is_some() {
+            let mut tickets = Vec::with_capacity(run_ids.len());
+            for run_id in run_ids {
+                let before = require_run(transaction.transaction(), owner, &run_id)?;
+                let previous_control =
+                    active_control_operation(transaction.transaction(), owner, &before.id)?;
+                let reason = match before.state {
+                    RunState::Starting | RunState::Running => {
+                        if previous_control.is_some() {
+                            return Err(AgentStoreError::CorruptData(
+                                "lease-controlled run already has a control operation".into(),
+                            ));
+                        }
+                        if before.deadline_at.is_some_and(|deadline| deadline <= now) {
+                            RecoveryReason::ExecutionTimedOut
+                        } else if before
+                            .lease
+                            .as_ref()
+                            .is_some_and(|lease| lease.expires_at <= now)
+                        {
+                            RecoveryReason::LeaseExpired
+                        } else {
+                            return Err(AgentStoreError::CorruptData(
+                                "selected recovery run is not due".into(),
+                            ));
+                        }
+                    }
+                    RunState::Cancelling => {
+                        let previous = previous_control.as_ref().ok_or_else(|| {
+                            AgentStoreError::CorruptData(
+                                "cancelling recovery candidate has no control operation".into(),
+                            )
+                        })?;
+                        if previous.expires_at > now {
+                            return Err(AgentStoreError::CorruptData(
+                                "selected control recovery is not due".into(),
+                            ));
+                        }
+                        match previous.kind {
+                            ControlOperationKind::Cancel => RecoveryReason::CancellationAbandoned,
+                            kind => kind.recovery_reason()?,
+                        }
+                    }
+                    _ => {
                         return Err(AgentStoreError::CorruptData(
-                            "lease-controlled run already has a control operation".into(),
+                            "selected recovery run has an invalid state".into(),
                         ));
                     }
-                    if before.deadline_at.is_some_and(|deadline| deadline <= now) {
-                        RecoveryReason::ExecutionTimedOut
-                    } else if before
-                        .lease
-                        .as_ref()
-                        .is_some_and(|lease| lease.expires_at <= now)
-                    {
-                        RecoveryReason::LeaseExpired
-                    } else {
-                        return Err(AgentStoreError::CorruptData(
-                            "selected recovery run is not due".into(),
-                        ));
-                    }
+                };
+                if let Some(previous) = previous_control {
+                    finish_control_operation(
+                        transaction.transaction(),
+                        owner,
+                        &before.id,
+                        &previous.operation_id,
+                        "superseded",
+                        now,
+                    )?;
                 }
-                RunState::Cancelling => {
-                    let previous = previous_control.as_ref().ok_or_else(|| {
-                        AgentStoreError::CorruptData(
-                            "cancelling recovery candidate has no control operation".into(),
-                        )
-                    })?;
-                    if previous.expires_at > now {
-                        return Err(AgentStoreError::CorruptData(
-                            "selected control recovery is not due".into(),
-                        ));
-                    }
-                    match previous.kind {
-                        ControlOperationKind::Cancel => RecoveryReason::CancellationAbandoned,
-                        kind => kind.recovery_reason()?,
-                    }
-                }
-                _ => {
-                    return Err(AgentStoreError::CorruptData(
-                        "selected recovery run has an invalid state".into(),
-                    ));
-                }
-            };
-            if let Some(previous) = previous_control {
-                finish_control_operation(
+
+                let token = random_token()?;
+                let operation_id = Uuid::now_v7().to_string();
+                let mut after = before.clone();
+                after.state = RunState::Cancelling;
+                after.updated_at = now;
+                after.revision = next_u64(before.revision, "run revision")?;
+                after.lease = None;
+                after.failure_code = None;
+                update_run(transaction.transaction(), &before, &after, None)?;
+                let operation = ActiveControlOperation {
+                    operation_id: operation_id.clone(),
+                    kind: ControlOperationKind::from_recovery(reason),
+                    generation: after.worker_generation,
+                    revision: after.revision,
+                    controller: after.controller.clone(),
+                    token_hash: token_hash(&token),
+                    lease_owner: reconciler.to_string(),
+                    expires_at,
+                };
+                insert_control_operation(
                     transaction.transaction(),
                     owner,
-                    &before.id,
-                    &previous.operation_id,
-                    "superseded",
+                    &after.id,
+                    &operation,
                     now,
                 )?;
+                let worker = require_worker(transaction.transaction(), owner, &after.worker_id)?;
+                insert_event(
+                    transaction.transaction(),
+                    &worker,
+                    Some(&after),
+                    AgentEventKind::RecoveryRequested,
+                    now,
+                )?;
+                tickets.push(RecoveryTicket {
+                    operation_id,
+                    worker_id: after.worker_id,
+                    run_id: after.id,
+                    generation: after.worker_generation,
+                    revision: after.revision,
+                    controller: after.controller,
+                    reason,
+                    lease_owner: reconciler.to_string(),
+                    expires_at,
+                    token,
+                });
             }
-
-            let token = random_token()?;
-            let operation_id = Uuid::now_v7().to_string();
-            let mut after = before.clone();
-            after.state = RunState::Cancelling;
-            after.updated_at = now;
-            after.revision = next_u64(before.revision, "run revision")?;
-            after.lease = None;
-            after.failure_code = None;
-            update_run(transaction.transaction(), &before, &after, None)?;
-            let operation = ActiveControlOperation {
-                operation_id: operation_id.clone(),
-                kind: ControlOperationKind::from_recovery(reason),
-                generation: after.worker_generation,
-                revision: after.revision,
-                controller: after.controller.clone(),
-                token_hash: token_hash(&token),
-                lease_owner: reconciler.to_string(),
-                expires_at,
-            };
-            insert_control_operation(transaction.transaction(), owner, &after.id, &operation, now)?;
-            let worker = require_worker(transaction.transaction(), owner, &after.worker_id)?;
-            insert_event(
-                transaction.transaction(),
-                &worker,
-                Some(&after),
-                AgentEventKind::RecoveryRequested,
-                now,
-            )?;
-            tickets.push(RecoveryTicket {
-                operation_id,
-                worker_id: after.worker_id,
-                run_id: after.id,
-                generation: after.worker_generation,
-                revision: after.revision,
-                controller: after.controller,
-                reason,
-                lease_owner: reconciler.to_string(),
-                expires_at,
-                token,
-            });
-        }
-        validate_database_files(&self.path)?;
-        transaction.commit()?;
-        Ok(tickets)
+            validate_database_files(&self.path)?;
+            transaction.commit()?;
+            Ok(tickets)
+        })
     }
 
     fn confirm_controller_gone(
@@ -2113,75 +2197,78 @@ impl AgentStore for SqliteAgentStore {
     ) -> Result<AgentRunRecord> {
         validate_owner(owner)?;
         ticket.validate()?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let now = self.operation_now(transaction.transaction(), owner)?;
-        let before = require_run(transaction.transaction(), owner, &ticket.run_id)?;
-        let active = active_control_operation(transaction.transaction(), owner, &ticket.run_id)?
-            .ok_or_else(|| AgentStoreError::InvalidRecoveryTicket {
-                id: ticket.run_id.clone(),
-            })?;
-        if before.worker_id != ticket.worker_id
-            || before.worker_generation != ticket.generation
-            || before.revision != ticket.revision
-            || before.state != RunState::Cancelling
-            || !control_ticket_matches_recovery(&active, ticket, now)
-        {
-            return Err(AgentStoreError::InvalidRecoveryTicket {
-                id: ticket.run_id.clone(),
-            });
-        }
-        let (state, failure_code) = match ticket.reason {
-            RecoveryReason::LeaseExpired => (RunState::Interrupted, RunFailureCode::ControllerLost),
-            RecoveryReason::ExecutionTimedOut => (RunState::TimedOut, RunFailureCode::TimedOut),
-            RecoveryReason::CancellationAbandoned => {
-                (RunState::Cancelled, RunFailureCode::Cancelled)
+        self.with_write_transaction(|transaction| {
+            let now = self.operation_now(transaction.transaction(), owner)?;
+            let before = require_run(transaction.transaction(), owner, &ticket.run_id)?;
+            let active =
+                active_control_operation(transaction.transaction(), owner, &ticket.run_id)?
+                    .ok_or_else(|| AgentStoreError::InvalidRecoveryTicket {
+                        id: ticket.run_id.clone(),
+                    })?;
+            if before.worker_id != ticket.worker_id
+                || before.worker_generation != ticket.generation
+                || before.revision != ticket.revision
+                || before.state != RunState::Cancelling
+                || !control_ticket_matches_recovery(&active, ticket, now)
+            {
+                return Err(AgentStoreError::InvalidRecoveryTicket {
+                    id: ticket.run_id.clone(),
+                });
             }
-        };
-        let worker = require_worker(transaction.transaction(), owner, &before.worker_id)?;
-        let mut after = before.clone();
-        after.state = state;
-        after.failure_code = Some(failure_code);
-        after.finished_at = Some(now);
-        after.updated_at = now;
-        after.revision = next_u64(before.revision, "run revision")?;
-        after.controller = None;
-        after.lease = None;
-        let completion_abandoned = abandon_completion_if_prepared(
-            transaction.transaction(),
-            owner,
-            &before.id,
-            now,
-            after.revision,
-        )?;
-        update_run(transaction.transaction(), &before, &after, None)?;
-        finish_control_operation(
-            transaction.transaction(),
-            owner,
-            &before.id,
-            &ticket.operation_id,
-            "settled",
-            now,
-        )?;
-        insert_event(
-            transaction.transaction(),
-            &worker,
-            Some(&after),
-            AgentEventKind::RecoverySettled,
-            now,
-        )?;
-        if completion_abandoned {
+            let (state, failure_code) = match ticket.reason {
+                RecoveryReason::LeaseExpired => {
+                    (RunState::Interrupted, RunFailureCode::ControllerLost)
+                }
+                RecoveryReason::ExecutionTimedOut => (RunState::TimedOut, RunFailureCode::TimedOut),
+                RecoveryReason::CancellationAbandoned => {
+                    (RunState::Cancelled, RunFailureCode::Cancelled)
+                }
+            };
+            let worker = require_worker(transaction.transaction(), owner, &before.worker_id)?;
+            let mut after = before.clone();
+            after.state = state;
+            after.failure_code = Some(failure_code);
+            after.finished_at = Some(now);
+            after.updated_at = now;
+            after.revision = next_u64(before.revision, "run revision")?;
+            after.controller = None;
+            after.lease = None;
+            let completion_abandoned = abandon_completion_if_prepared(
+                transaction.transaction(),
+                owner,
+                &before.id,
+                now,
+                after.revision,
+            )?;
+            update_run(transaction.transaction(), &before, &after, None)?;
+            finish_control_operation(
+                transaction.transaction(),
+                owner,
+                &before.id,
+                &ticket.operation_id,
+                "settled",
+                now,
+            )?;
             insert_event(
                 transaction.transaction(),
                 &worker,
                 Some(&after),
-                AgentEventKind::CompletionAbandoned,
+                AgentEventKind::RecoverySettled,
                 now,
             )?;
-        }
-        validate_database_files(&self.path)?;
-        transaction.commit()?;
-        Ok(after)
+            if completion_abandoned {
+                insert_event(
+                    transaction.transaction(),
+                    &worker,
+                    Some(&after),
+                    AgentEventKind::CompletionAbandoned,
+                    now,
+                )?;
+            }
+            validate_database_files(&self.path)?;
+            transaction.commit()?;
+            Ok(after)
+        })
     }
 
     fn release_worker(
@@ -2192,58 +2279,58 @@ impl AgentStore for SqliteAgentStore {
     ) -> Result<WorkerRecord> {
         validate_owner(owner)?;
         validate_text("worker id", worker_id, MAX_ID_BYTES)?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let now = self.operation_now(transaction.transaction(), owner)?;
-        let before = require_worker(transaction.transaction(), owner, worker_id)?;
-        ensure_revision(&before.id, before.revision, expected_revision)?;
-        if before.lifecycle != WorkerLifecycle::Draining {
-            return Err(AgentStoreError::InvalidTransition {
-                id: before.id,
-                from: before.lifecycle.to_string(),
-                to: WorkerLifecycle::Released.to_string(),
-            });
-        }
-        let has_nonterminal: bool = transaction.transaction().query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_runs WHERE owner = ?1 AND worker_id = ?2 \
+        self.with_write_transaction(|transaction| {
+            let now = self.operation_now(transaction.transaction(), owner)?;
+            let before = require_worker(transaction.transaction(), owner, worker_id)?;
+            ensure_revision(&before.id, before.revision, expected_revision)?;
+            if before.lifecycle != WorkerLifecycle::Draining {
+                return Err(AgentStoreError::InvalidTransition {
+                    id: before.id,
+                    from: before.lifecycle.to_string(),
+                    to: WorkerLifecycle::Released.to_string(),
+                });
+            }
+            let has_nonterminal: bool = transaction.transaction().query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_runs WHERE owner = ?1 AND worker_id = ?2 \
              AND state NOT IN ('succeeded','failed','timed_out','cancelled','interrupted'))",
-            params![owner, worker_id],
-            |row| row.get(0),
-        )?;
-        if has_nonterminal {
-            return Err(AgentStoreError::InvalidTransition {
-                id: before.id,
-                from: before.lifecycle.to_string(),
-                to: WorkerLifecycle::Released.to_string(),
-            });
-        }
-        let has_live_child: bool = transaction.transaction().query_row(
-            "SELECT EXISTS(SELECT 1 FROM workers WHERE owner = ?1 AND parent_id = ?2 \
+                params![owner, worker_id],
+                |row| row.get(0),
+            )?;
+            if has_nonterminal {
+                return Err(AgentStoreError::InvalidTransition {
+                    id: before.id,
+                    from: before.lifecycle.to_string(),
+                    to: WorkerLifecycle::Released.to_string(),
+                });
+            }
+            let has_live_child: bool = transaction.transaction().query_row(
+                "SELECT EXISTS(SELECT 1 FROM workers WHERE owner = ?1 AND parent_id = ?2 \
              AND lifecycle <> 'released')",
-            params![owner, worker_id],
-            |row| row.get(0),
-        )?;
-        if has_live_child {
-            return Err(AgentStoreError::InvalidInput(
-                "worker cannot be released before every child is released".into(),
-            ));
-        }
-        let mut after = before.clone();
-        after.lifecycle = WorkerLifecycle::Released;
-        after.released_at = Some(now);
-        after.updated_at = now;
-        after.revision = next_u64(before.revision, "worker revision")?;
-        update_worker(transaction.transaction(), &before, &after)?;
-        insert_event(
-            transaction.transaction(),
-            &after,
-            None,
-            AgentEventKind::WorkerReleased,
-            now,
-        )?;
-        validate_database_files(&self.path)?;
-        transaction.commit()?;
-        Ok(after)
+                params![owner, worker_id],
+                |row| row.get(0),
+            )?;
+            if has_live_child {
+                return Err(AgentStoreError::InvalidInput(
+                    "worker cannot be released before every child is released".into(),
+                ));
+            }
+            let mut after = before.clone();
+            after.lifecycle = WorkerLifecycle::Released;
+            after.released_at = Some(now);
+            after.updated_at = now;
+            after.revision = next_u64(before.revision, "worker revision")?;
+            update_worker(transaction.transaction(), &before, &after)?;
+            insert_event(
+                transaction.transaction(),
+                &after,
+                None,
+                AgentEventKind::WorkerReleased,
+                now,
+            )?;
+            validate_database_files(&self.path)?;
+            transaction.commit()?;
+            Ok(after)
+        })
     }
 
     fn enqueue_resume(&self, owner: &str, request: &EnqueueResume) -> Result<AgentRunRecord> {
@@ -2252,119 +2339,120 @@ impl AgentStore for SqliteAgentStore {
         validate_text("source run id", &request.source_run_id, MAX_ID_BYTES)?;
         request.proof.validate()?;
         let available_at = normalize_timestamp(request.available_at)?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let now = self.operation_now(transaction.transaction(), owner)?;
-        if get_run(transaction.transaction(), owner, &request.new_run_id)?.is_some() {
-            return Err(AgentStoreError::AlreadyExists {
-                id: request.new_run_id.clone(),
-            });
-        }
-        let source = require_run(transaction.transaction(), owner, &request.source_run_id)?;
-        if !source.execution_backend.is_claimable() {
-            return Err(AgentStoreError::ResumeRejected {
-                id: source.id,
-                reason: "source execution backend is unassigned".into(),
-            });
-        }
-        if !source.is_resume_eligible() {
-            return Err(AgentStoreError::ResumeRejected {
-                id: source.id,
-                reason: "source is not a resumable interrupted run or budget is exhausted".into(),
-            });
-        }
-        let worker = require_worker(transaction.transaction(), owner, &source.worker_id)?;
-        if worker.lifecycle != WorkerLifecycle::Open {
-            return Err(AgentStoreError::ResumeRejected {
-                id: source.id,
-                reason: "worker is not open".into(),
-            });
-        }
-        if worker.logical_session_id.as_deref()
-            != Some(request.proof.session().logical_session_id())
-        {
-            return Err(AgentStoreError::ResumeRejected {
-                id: source.id,
-                reason: "logical session proof does not match the worker".into(),
-            });
-        }
-        if source.policy_digest != request.proof.policy_digest() {
-            return Err(AgentStoreError::ResumeRejected {
-                id: source.id,
-                reason: "effective resume policy differs from the frozen source policy".into(),
-            });
-        }
-        let frozen_binding = source.resume_binding_digest.as_deref().ok_or_else(|| {
-            AgentStoreError::ResumeRejected {
-                id: source.id.clone(),
-                reason: "source run has no exact native-session binding".into(),
+        self.with_write_transaction(|transaction| {
+            let now = self.operation_now(transaction.transaction(), owner)?;
+            if get_run(transaction.transaction(), owner, &request.new_run_id)?.is_some() {
+                return Err(AgentStoreError::AlreadyExists {
+                    id: request.new_run_id.clone(),
+                });
             }
-        })?;
-        if frozen_binding != request.proof.session().binding_digest() {
-            return Err(AgentStoreError::ResumeRejected {
-                id: source.id,
-                reason: "native-session binding proof differs from the frozen source".into(),
-            });
-        }
-        let existing_resume: bool = transaction.transaction().query_row(
+            let source = require_run(transaction.transaction(), owner, &request.source_run_id)?;
+            if !source.execution_backend.is_claimable() {
+                return Err(AgentStoreError::ResumeRejected {
+                    id: source.id,
+                    reason: "source execution backend is unassigned".into(),
+                });
+            }
+            if !source.is_resume_eligible() {
+                return Err(AgentStoreError::ResumeRejected {
+                    id: source.id,
+                    reason: "source is not a resumable interrupted run or budget is exhausted"
+                        .into(),
+                });
+            }
+            let worker = require_worker(transaction.transaction(), owner, &source.worker_id)?;
+            if worker.lifecycle != WorkerLifecycle::Open {
+                return Err(AgentStoreError::ResumeRejected {
+                    id: source.id,
+                    reason: "worker is not open".into(),
+                });
+            }
+            if worker.logical_session_id.as_deref()
+                != Some(request.proof.session().logical_session_id())
+            {
+                return Err(AgentStoreError::ResumeRejected {
+                    id: source.id,
+                    reason: "logical session proof does not match the worker".into(),
+                });
+            }
+            if source.policy_digest != request.proof.policy_digest() {
+                return Err(AgentStoreError::ResumeRejected {
+                    id: source.id,
+                    reason: "effective resume policy differs from the frozen source policy".into(),
+                });
+            }
+            let frozen_binding = source.resume_binding_digest.as_deref().ok_or_else(|| {
+                AgentStoreError::ResumeRejected {
+                    id: source.id.clone(),
+                    reason: "source run has no exact native-session binding".into(),
+                }
+            })?;
+            if frozen_binding != request.proof.session().binding_digest() {
+                return Err(AgentStoreError::ResumeRejected {
+                    id: source.id,
+                    reason: "native-session binding proof differs from the frozen source".into(),
+                });
+            }
+            let existing_resume: bool = transaction.transaction().query_row(
             "SELECT EXISTS(SELECT 1 FROM agent_runs WHERE owner = ?1 AND resume_of_run_id = ?2)",
             params![owner, request.source_run_id],
             |row| row.get(0),
         )?;
-        if existing_resume {
-            return Err(AgentStoreError::ResumeRejected {
-                id: request.source_run_id.clone(),
-                reason: "a resume run already exists for this generation".into(),
-            });
-        }
-        let resume_attempt = source
-            .resume_attempt
-            .checked_add(1)
-            .ok_or_else(|| AgentStoreError::CorruptData("resume attempt overflow".into()))?;
-        let record = AgentRunRecord {
-            owner: owner.to_string(),
-            id: request.new_run_id.clone(),
-            worker_id: source.worker_id.clone(),
-            task_id: source.task_id.clone(),
-            trace_id: source.trace_id.clone(),
-            parent_run_id: source.parent_run_id.clone(),
-            resume_of_run_id: Some(source.id.clone()),
-            execution_backend: source.execution_backend,
-            state: RunState::Queued,
-            mode: source.mode,
-            target_key: source.target_key.clone(),
-            prompt_digest: source.prompt_digest.clone(),
-            policy_digest: source.policy_digest.clone(),
-            resume_binding_digest: source.resume_binding_digest.clone(),
-            available_at,
-            deadline_at: None,
-            timeout_seconds: source.timeout_seconds,
-            max_resume_attempts: source.max_resume_attempts,
-            resume_attempt,
-            created_at: now,
-            started_at: None,
-            updated_at: now,
-            finished_at: None,
-            revision: 0,
-            worker_generation: 0,
-            controller: None,
-            lease: None,
-            last_heartbeat_at: None,
-            last_activity_at: None,
-            failure_code: None,
-        };
-        validate_stored_run(&record)?;
-        insert_run(transaction.transaction(), &record)?;
-        insert_event(
-            transaction.transaction(),
-            &worker,
-            Some(&record),
-            AgentEventKind::ResumeQueued,
-            now,
-        )?;
-        validate_database_files(&self.path)?;
-        transaction.commit()?;
-        Ok(record)
+            if existing_resume {
+                return Err(AgentStoreError::ResumeRejected {
+                    id: request.source_run_id.clone(),
+                    reason: "a resume run already exists for this generation".into(),
+                });
+            }
+            let resume_attempt = source
+                .resume_attempt
+                .checked_add(1)
+                .ok_or_else(|| AgentStoreError::CorruptData("resume attempt overflow".into()))?;
+            let record = AgentRunRecord {
+                owner: owner.to_string(),
+                id: request.new_run_id.clone(),
+                worker_id: source.worker_id.clone(),
+                task_id: source.task_id.clone(),
+                trace_id: source.trace_id.clone(),
+                parent_run_id: source.parent_run_id.clone(),
+                resume_of_run_id: Some(source.id.clone()),
+                execution_backend: source.execution_backend,
+                state: RunState::Queued,
+                mode: source.mode,
+                target_key: source.target_key.clone(),
+                prompt_digest: source.prompt_digest.clone(),
+                policy_digest: source.policy_digest.clone(),
+                resume_binding_digest: source.resume_binding_digest.clone(),
+                available_at,
+                deadline_at: None,
+                timeout_seconds: source.timeout_seconds,
+                max_resume_attempts: source.max_resume_attempts,
+                resume_attempt,
+                created_at: now,
+                started_at: None,
+                updated_at: now,
+                finished_at: None,
+                revision: 0,
+                worker_generation: 0,
+                controller: None,
+                lease: None,
+                last_heartbeat_at: None,
+                last_activity_at: None,
+                failure_code: None,
+            };
+            validate_stored_run(&record)?;
+            insert_run(transaction.transaction(), &record)?;
+            insert_event(
+                transaction.transaction(),
+                &worker,
+                Some(&record),
+                AgentEventKind::ResumeQueued,
+                now,
+            )?;
+            validate_database_files(&self.path)?;
+            transaction.commit()?;
+            Ok(record)
+        })
     }
 
     fn unprojected_events(&self, owner: &str, projector: &str, limit: usize) -> Result<OutboxPage> {
@@ -2372,9 +2460,9 @@ impl AgentStore for SqliteAgentStore {
         validate_projector(projector)?;
         validate_limit(limit, "outbox limit")?;
         let now = self.now()?;
-        let connection = self.connection()?;
-        let sql = format!(
-            "SELECT {EVENT_COLUMNS} FROM agent_events e \
+        self.read(|connection| {
+            let sql = format!(
+                "SELECT {EVENT_COLUMNS} FROM agent_events e \
              WHERE e.owner = ?1 AND NOT EXISTS (SELECT 1 FROM agent_projector_progress p \
                WHERE p.owner = e.owner AND p.projector = ?2 \
                  AND p.event_sequence = e.sequence) \
@@ -2383,31 +2471,31 @@ impl AgentStore for SqliteAgentStore {
                    AND d.event_sequence = e.sequence AND (d.disposition = 'quarantined' \
                      OR (d.disposition = 'deferred' AND d.not_before_ms > ?3))) \
              ORDER BY e.sequence LIMIT ?4"
-        );
-        let mut statement = connection.prepare(&sql)?;
-        let mut items = statement
-            .query_map(
-                params![
-                    owner,
-                    projector,
-                    now.timestamp_millis(),
-                    usize_to_i64(limit.saturating_add(1), "outbox limit")?
-                ],
-                row_to_event,
-            )?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let has_more = items.len() > limit;
-        items.truncate(limit);
-        Ok(OutboxPage { items, has_more })
+            );
+            let mut statement = connection.prepare_cached(&sql)?;
+            let mut items = statement
+                .query_map(
+                    params![
+                        owner,
+                        projector,
+                        now.timestamp_millis(),
+                        usize_to_i64(limit.saturating_add(1), "outbox limit")?
+                    ],
+                    row_to_event,
+                )?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let has_more = items.len() > limit;
+            items.truncate(limit);
+            Ok(OutboxPage { items, has_more })
+        })
     }
 
     fn mark_projected(&self, owner: &str, projector: &str, event_id: &str) -> Result<()> {
         validate_owner(owner)?;
         validate_projector(projector)?;
         validate_text("event id", event_id, MAX_ID_BYTES)?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let event: Option<(i64, i64)> = transaction
+        self.with_write_transaction(|transaction| {
+            let event: Option<(i64, i64)> = transaction
             .transaction()
             .query_row(
             "SELECT sequence, occurred_at_ms FROM agent_events WHERE owner = ?1 AND event_id = ?2",
@@ -2415,28 +2503,29 @@ impl AgentStore for SqliteAgentStore {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
             .optional()?;
-        let Some((sequence, occurred_at_ms)) = event else {
-            return Err(AgentStoreError::NotFound {
-                id: event_id.to_string(),
-            });
-        };
-        let observed = self.operation_now(transaction.transaction(), owner)?;
-        let occurred_at = DateTime::from_timestamp_millis(occurred_at_ms).ok_or_else(|| {
-            AgentStoreError::CorruptData("projected event timestamp is invalid".into())
-        })?;
-        let projected_at = observed.max(occurred_at);
-        transaction.transaction().execute(
-            "INSERT OR IGNORE INTO agent_projector_progress \
+            let Some((sequence, occurred_at_ms)) = event else {
+                return Err(AgentStoreError::NotFound {
+                    id: event_id.to_string(),
+                });
+            };
+            let observed = self.operation_now(transaction.transaction(), owner)?;
+            let occurred_at = DateTime::from_timestamp_millis(occurred_at_ms).ok_or_else(|| {
+                AgentStoreError::CorruptData("projected event timestamp is invalid".into())
+            })?;
+            let projected_at = observed.max(occurred_at);
+            transaction.transaction().execute(
+                "INSERT OR IGNORE INTO agent_projector_progress \
              (owner, projector, event_sequence, projected_at_ms) VALUES (?1, ?2, ?3, ?4)",
-            params![owner, projector, sequence, projected_at.timestamp_millis()],
-        )?;
-        transaction.transaction().execute(
-            "DELETE FROM agent_projector_dispositions \
+                params![owner, projector, sequence, projected_at.timestamp_millis()],
+            )?;
+            transaction.transaction().execute(
+                "DELETE FROM agent_projector_dispositions \
              WHERE owner = ?1 AND projector = ?2 AND event_sequence = ?3",
-            params![owner, projector, sequence],
-        )?;
-        validate_database_files(&self.path)?;
-        transaction.commit()
+                params![owner, projector, sequence],
+            )?;
+            validate_database_files(&self.path)?;
+            transaction.commit()
+        })
     }
 
     fn defer_projection(
@@ -2458,8 +2547,7 @@ impl AgentStore for SqliteAgentStore {
         let delay_ms = i64::try_from(delay.as_millis()).map_err(|_| {
             AgentStoreError::InvalidInput("projection retry delay is invalid".into())
         })?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
+        self.with_write_transaction(|transaction| {
         let (sequence, occurred_at_ms) =
             projection_event_source(transaction.transaction(), owner, event_id)?;
         let observed = self.operation_now(transaction.transaction(), owner)?;
@@ -2493,6 +2581,7 @@ impl AgentStore for SqliteAgentStore {
         )?;
         validate_database_files(&self.path)?;
         transaction.commit()
+        })
     }
 
     fn quarantine_projection(
@@ -2505,8 +2594,7 @@ impl AgentStore for SqliteAgentStore {
         validate_owner(owner)?;
         validate_projector(projector)?;
         validate_text("event id", event_id, MAX_ID_BYTES)?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
+        self.with_write_transaction(|transaction| {
         let (sequence, occurred_at_ms) =
             projection_event_source(transaction.transaction(), owner, event_id)?;
         let observed = self.operation_now(transaction.transaction(), owner)?;
@@ -2529,6 +2617,7 @@ impl AgentStore for SqliteAgentStore {
         )?;
         validate_database_files(&self.path)?;
         transaction.commit()
+        })
     }
 }
 
@@ -3719,7 +3808,7 @@ fn load_cancel_tree_workers(
     owner: &str,
     operation_id: &str,
 ) -> Result<Vec<String>> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT worker_id FROM cancel_tree_operation_workers \
          WHERE owner = ?1 AND operation_id = ?2 ORDER BY ordinal",
     )?;
@@ -3733,7 +3822,7 @@ fn load_cancel_tree_runs(
     owner: &str,
     operation_id: &str,
 ) -> Result<Vec<CancelTreeRunEntry>> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT worker_id, run_id, action FROM cancel_tree_operation_runs \
          WHERE owner = ?1 AND operation_id = ?2 ORDER BY ordinal",
     )?;
@@ -4100,7 +4189,7 @@ fn nonterminal_runs_for_worker(
          ORDER BY CASE state WHEN 'cancelling' THEN 0 WHEN 'running' THEN 1 \
            WHEN 'starting' THEN 2 ELSE 3 END, created_at_ms, id"
     );
-    let mut statement = connection.prepare(&sql)?;
+    let mut statement = connection.prepare_cached(&sql)?;
     Ok(statement
         .query_map(params![owner, worker_id], row_to_run)?
         .collect::<std::result::Result<Vec<_>, _>>()?)
@@ -4124,7 +4213,7 @@ fn subtree_workers(
         ) SELECT {QUALIFIED_WORKER_COLUMNS} FROM workers worker JOIN tree ON tree.id = worker.id \
           WHERE worker.owner = ?1 ORDER BY worker.created_at_ms, worker.id"
     );
-    let mut statement = connection.prepare(&sql)?;
+    let mut statement = connection.prepare_cached(&sql)?;
     let workers = statement
         .query_map(
             params![
@@ -4245,36 +4334,6 @@ fn configure_connection(connection: &Connection) -> Result<()> {
     connection.pragma_update(None, "synchronous", "FULL")?;
     connection.pragma_update(None, "trusted_schema", "OFF")?;
     Ok(())
-}
-
-/// Switch the database to WAL and require SQLite to report `wal` back.
-///
-/// `PRAGMA journal_mode = WAL` returns the resulting mode instead of failing
-/// when the VFS cannot use WAL, so the returned row is checked rather than
-/// discarded. Busy and locked errors are retried until [`BUSY_TIMEOUT`].
-fn enable_wal(connection: &Connection) -> Result<()> {
-    let deadline = Instant::now() + BUSY_TIMEOUT;
-    loop {
-        match connection
-            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0))
-        {
-            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
-            Ok(_) => {
-                return Err(AgentStoreError::CorruptData(
-                    "agent database did not switch to WAL journal mode".into(),
-                ));
-            }
-            Err(rusqlite::Error::SqliteFailure(error, _))
-                if matches!(
-                    error.code,
-                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                ) && Instant::now() < deadline =>
-            {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
 }
 
 fn user_version(connection: &Connection) -> Result<u32> {
@@ -4406,7 +4465,7 @@ fn expected_schema_v1() -> Result<&'static [SchemaObject]> {
 }
 
 fn schema_manifest(connection: &Connection) -> Result<Vec<SchemaObject>> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT type, name, tbl_name, COALESCE(sql, '') FROM sqlite_schema \
          WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name",
     )?;
@@ -4551,7 +4610,7 @@ fn audit_completion_integrity(
 }
 
 fn audit_projection_dispositions(connection: &Connection) -> Result<()> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT owner, projector, disposition, reason, not_before_ms, recorded_at_ms \
          FROM agent_projector_dispositions ORDER BY owner, projector, event_sequence",
     )?;
@@ -4887,7 +4946,7 @@ fn audit_database_integrity_common(
 
 fn all_workers(connection: &Connection) -> Result<Vec<WorkerRecord>> {
     let sql = format!("SELECT {WORKER_COLUMNS} FROM workers ORDER BY owner, id");
-    let mut statement = connection.prepare(&sql)?;
+    let mut statement = connection.prepare_cached(&sql)?;
     Ok(statement
         .query_map([], row_to_worker)?
         .collect::<std::result::Result<Vec<_>, _>>()?)
@@ -4900,7 +4959,7 @@ fn all_runs(connection: &Connection, legacy_backend: bool) -> Result<Vec<AgentRu
         RUN_COLUMNS
     };
     let sql = format!("SELECT {columns} FROM agent_runs ORDER BY owner, id");
-    let mut statement = connection.prepare(&sql)?;
+    let mut statement = connection.prepare_cached(&sql)?;
     Ok(statement
         .query_map([], row_to_run)?
         .collect::<std::result::Result<Vec<_>, _>>()?)
@@ -4908,7 +4967,7 @@ fn all_runs(connection: &Connection, legacy_backend: bool) -> Result<Vec<AgentRu
 
 fn all_events(connection: &Connection) -> Result<Vec<AgentEvent>> {
     let sql = format!("SELECT {EVENT_COLUMNS} FROM agent_events ORDER BY owner, sequence");
-    let mut statement = connection.prepare(&sql)?;
+    let mut statement = connection.prepare_cached(&sql)?;
     Ok(statement
         .query_map([], row_to_event)?
         .collect::<std::result::Result<Vec<_>, _>>()?)
@@ -4924,14 +4983,14 @@ fn all_completions(
         COMPLETION_COLUMNS
     };
     let sql = format!("SELECT {columns} FROM agent_run_completions ORDER BY owner, run_id");
-    let mut statement = connection.prepare(&sql)?;
+    let mut statement = connection.prepare_cached(&sql)?;
     Ok(statement
         .query_map([], row_to_completion)?
         .collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
 fn audit_cancel_tree_plans(connection: &Connection) -> Result<()> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT owner, operation_id FROM cancel_tree_operations ORDER BY owner, operation_id",
     )?;
     let keys = statement
@@ -5213,197 +5272,10 @@ fn data_error(index: usize, value_type: Type, message: impl Into<String>) -> rus
     )
 }
 
-fn open_database(path: &Path) -> Result<Connection> {
-    #[cfg(unix)]
-    {
-        reject_symlink_components(path)?;
-        reject_existing_sidecar_symlinks(path)?;
-        validate_database_files(path)?;
-    }
-    #[cfg(windows)]
-    {
-        reject_symlink_components(path)?;
-        reject_existing_sidecar_symlinks(path)?;
-        validate_database_files_strict(path)?;
-    }
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    Ok(Connection::open_with_flags(path, flags)?)
-}
-
-fn process_connection_lock(path: &Path) -> Result<Arc<Mutex<()>>> {
-    let key = canonical_lock_key(path)?;
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
-    let mut locks = LOCKS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // The store holds the strong Arc; the registry only keeps Weak so the
-    // mutex dies with the last store. Retain live Weaks on every lookup so
-    // dead PathBuf keys cannot accumulate. The map is one entry per distinct
-    // DB path, so the sweep is cheap.
-    locks.retain(|_, weak| weak.upgrade().is_some());
-    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
-        return Ok(lock);
-    }
-    let lock = Arc::new(Mutex::new(()));
-    locks.insert(key, Arc::downgrade(&lock));
-    Ok(lock)
-}
-
-/// Normalize an agent database path into a stable per-file lock key without
-/// creating directories or files on disk.
-///
-/// Canonicalizes the deepest existing ancestor and replays any not-yet-created
-/// trailing components so `open` (before file/parent creation) and subsequent
-/// `open` calls (after creation) map to the same shard key. On Windows,
-/// non-verbatim DOS trailing dots and spaces are normalized to match Win32 and
-/// SQLite path resolution. On Windows and macOS, the key is case-folded so
-/// case-varied spellings of the same file share one mutex while Linux retains
-/// exact case sensitivity. Parent directories are created later, by
-/// `initialize` while it holds this lock, never during key resolution.
-fn canonical_lock_key(path: &Path) -> Result<PathBuf> {
-    if path.as_os_str().is_empty() || path.file_name().is_none() {
-        return Err(AgentStoreError::InvalidInput(
-            "agent database path must include a file name".into(),
-        ));
-    }
-    #[cfg(windows)]
-    let verbatim = is_windows_verbatim(path);
-    #[cfg(windows)]
-    if !verbatim && let Some(raw_name) = path.file_name() {
-        let _ = trim_windows_component(raw_name)?;
-    }
-    let absolute = std::path::absolute(path)?;
-    if absolute.file_name().is_none() {
-        return Err(AgentStoreError::InvalidInput(
-            "agent database path must include a file name".into(),
-        ));
-    }
-    let mut cursor = absolute.as_path();
-    let mut tail = Vec::new();
-    let canonical_base = loop {
-        match std::fs::canonicalize(cursor) {
-            Ok(canonical) => break canonical,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                let Some(parent) = cursor.parent() else {
-                    return Err(error.into());
-                };
-                let component = cursor
-                    .components()
-                    .next_back()
-                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
-                if matches!(component, Component::RootDir | Component::Prefix(_)) {
-                    return Err(error.into());
-                }
-                tail.push(component);
-                cursor = parent;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    };
-    let mut resolved = canonical_base;
-    for component in tail.into_iter().rev() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            Component::Normal(name) => {
-                #[cfg(windows)]
-                if !verbatim {
-                    resolved.push(trim_windows_component(name)?);
-                    continue;
-                }
-                resolved.push(name);
-            }
-            Component::RootDir | Component::Prefix(_) => {}
-        }
-    }
-    if resolved.file_name().is_none() {
-        return Err(AgentStoreError::InvalidInput(
-            "agent database path must include a file name".into(),
-        ));
-    }
-    Ok(fold_lock_key_case(resolved))
-}
-
-#[cfg(windows)]
-fn is_windows_verbatim(path: &Path) -> bool {
-    matches!(
-        path.components().next(),
-        Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim()
-    )
-}
-
-#[cfg(windows)]
-fn trim_windows_component(name: &std::ffi::OsStr) -> Result<std::ffi::OsString> {
-    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
-
-    let mut units: Vec<u16> = name.encode_wide().collect();
-    while matches!(units.last().copied(), Some(0x0020 | 0x002E)) {
-        units.pop();
-    }
-    if units.is_empty() {
-        return Err(AgentStoreError::InvalidInput(
-            "agent database path must include a file name".into(),
-        ));
-    }
-    Ok(std::ffi::OsString::from_wide(&units))
-}
-
-#[cfg(windows)]
-fn fold_lock_key_case(path: PathBuf) -> PathBuf {
-    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
-
-    if let Some(utf8) = path.to_str() {
-        return PathBuf::from(utf8.to_lowercase());
-    }
-    let mut folded = Vec::new();
-    for unit in path.as_os_str().encode_wide() {
-        if let Some(ch) = char::from_u32(u32::from(unit)) {
-            let mut buf = [0_u16; 2];
-            for lower in ch.to_lowercase() {
-                folded.extend_from_slice(lower.encode_utf16(&mut buf));
-            }
-        } else {
-            folded.push(unit);
-        }
-    }
-    PathBuf::from(std::ffi::OsString::from_wide(&folded))
-}
-
-#[cfg(target_os = "macos")]
-fn fold_lock_key_case(path: PathBuf) -> PathBuf {
-    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-
-    if let Some(utf8) = path.to_str() {
-        return PathBuf::from(utf8.to_lowercase());
-    }
-    let bytes = path.as_os_str().as_bytes().to_ascii_lowercase();
-    PathBuf::from(std::ffi::OsString::from_vec(bytes))
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn fold_lock_key_case(path: PathBuf) -> PathBuf {
-    path
-}
-
 fn database_parent(path: &Path) -> &Path {
     path.parent()
         .filter(|value| !value.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
-}
-
-fn acquire_op_lock(lock: &Mutex<()>) -> MutexGuard<'_, ()> {
-    lock.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn acquire_write_lock(path: &Path) -> Result<File> {
@@ -5963,6 +5835,21 @@ fn validate_database_file(path: &Path, required: bool) -> Result<()> {
     }
 }
 
+#[cfg(all(test, any(unix, windows)))]
+fn canonical_lock_key(path: &Path) -> Result<PathBuf> {
+    vyane_store::canonical_db_key(path).map_err(AgentStoreError::from)
+}
+
+#[cfg(all(test, any(unix, windows)))]
+fn process_connection_lock(path: &Path) -> Result<Arc<std::sync::RwLock<()>>> {
+    vyane_store::process_lifecycle_lock(path).map_err(AgentStoreError::from)
+}
+
+#[cfg(all(test, windows))]
+fn is_windows_verbatim(path: &Path) -> bool {
+    vyane_store::path::is_windows_verbatim(path)
+}
+
 #[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -6101,15 +5988,15 @@ mod tests {
         let d = SqliteAgentStore::open(&other).unwrap();
 
         assert!(
-            Arc::ptr_eq(&a.op_lock, &b.op_lock),
+            Arc::ptr_eq(a.engine.lifecycle_lock(), b.engine.lifecycle_lock()),
             "dir/x.sqlite3 and dir/./x.sqlite3 must share the process lock"
         );
         assert!(
-            Arc::ptr_eq(&a.op_lock, &c.op_lock),
+            Arc::ptr_eq(a.engine.lifecycle_lock(), c.engine.lifecycle_lock()),
             "dir/x.sqlite3 and dir/nested/../x.sqlite3 must share the process lock"
         );
         assert!(
-            !Arc::ptr_eq(&a.op_lock, &d.op_lock),
+            !Arc::ptr_eq(a.engine.lifecycle_lock(), d.engine.lifecycle_lock()),
             "distinct database files must not share the process lock"
         );
     }
@@ -6121,7 +6008,7 @@ mod tests {
         let other = directory.path().join("other.sqlite3");
 
         let store = SqliteAgentStore::open(&path).unwrap();
-        let stale = Arc::downgrade(&store.op_lock);
+        let stale = Arc::downgrade(store.engine.lifecycle_lock());
         drop(store);
 
         assert!(
@@ -6465,7 +6352,10 @@ mod lock_key_tests {
 
             let store = SqliteAgentStore::open(&upper).unwrap();
             let alias = SqliteAgentStore::open(&lower).unwrap();
-            assert!(Arc::ptr_eq(&store.op_lock, &alias.op_lock));
+            assert!(Arc::ptr_eq(
+                store.engine.lifecycle_lock(),
+                alias.engine.lifecycle_lock()
+            ));
             assert_eq!(lower_before, canonical_lock_key(&lower).unwrap());
             assert_eq!(lower_before, canonical_lock_key(&upper).unwrap());
         } else {
@@ -6473,7 +6363,10 @@ mod lock_key_tests {
 
             let store = SqliteAgentStore::open(&upper).unwrap();
             let other = SqliteAgentStore::open(&lower).unwrap();
-            assert!(!Arc::ptr_eq(&store.op_lock, &other.op_lock));
+            assert!(!Arc::ptr_eq(
+                store.engine.lifecycle_lock(),
+                other.engine.lifecycle_lock()
+            ));
         }
     }
 
@@ -6507,13 +6400,19 @@ mod lock_key_tests {
         let store = SqliteAgentStore::open(&plain).unwrap();
         for alias in [&dotted_file, &spaced_file, &verbatim] {
             let lock = process_connection_lock(alias).unwrap();
-            assert!(Arc::ptr_eq(&store.op_lock, &lock), "{alias:?}");
+            assert!(
+                Arc::ptr_eq(store.engine.lifecycle_lock(), &lock),
+                "{alias:?}"
+            );
         }
         assert_eq!(plain_key, canonical_lock_key(&dotted_file).unwrap());
 
         let parent_store = SqliteAgentStore::open(&plain_parent).unwrap();
         let parent_alias = process_connection_lock(&dotted_parent).unwrap();
-        assert!(Arc::ptr_eq(&parent_store.op_lock, &parent_alias));
+        assert!(Arc::ptr_eq(
+            parent_store.engine.lifecycle_lock(),
+            &parent_alias
+        ));
         assert_eq!(parent_key, canonical_lock_key(&spaced_parent).unwrap());
 
         assert!(matches!(
@@ -6576,32 +6475,35 @@ mod lock_key_tests {
     }
 
     #[test]
-    fn locked_connection_closes_sqlite_handle_before_releasing_process_lock() {
+    fn exclusive_connection_closes_sqlite_handle_before_releasing_lifecycle_lock() {
         let directory = private_tempdir();
         let path = directory.path().join("drop-order.sqlite3");
         let store = SqliteAgentStore::open(&path).unwrap();
 
-        let held = store.connection().unwrap();
+        let held = store.engine.exclusive_connection().unwrap();
         held.execute_batch("BEGIN EXCLUSIVE").unwrap();
 
-        let waiter_lock = Arc::clone(&store.op_lock);
+        let waiter_lock = Arc::clone(store.engine.lifecycle_lock());
         let waiter_path = path.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
             ready_tx.send(()).unwrap();
-            let _guard = acquire_op_lock(&waiter_lock);
-            // Releasing `_op` before closing `Connection` would let this
-            // zero-timeout `BEGIN EXCLUSIVE` race the still-open handle.
+            let _guard = waiter_lock
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Releasing the lifecycle lock before closing the exclusive
+            // connection would let this zero-timeout `BEGIN EXCLUSIVE` race
+            // the still-open handle.
             let raw = Connection::open_with_flags(
                 &waiter_path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE
-                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                    | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )
             .unwrap();
             raw.busy_timeout(Duration::ZERO).unwrap();
             raw.execute_batch("BEGIN EXCLUSIVE")
-                .expect("exclusive lock must be free once op_lock is released");
+                .expect("exclusive lock must be free once the lifecycle lock is released");
             raw.execute_batch("ROLLBACK").unwrap();
         });
 
