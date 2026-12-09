@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use vyane_core::Sandbox;
+use vyane_core::text::lower_hex;
 
 /// Environment variable that turns the checkout lock off.
 ///
@@ -721,17 +722,7 @@ fn path_string(path: &Path) -> String {
 fn lock_digest(root: &Path) -> String {
     let text = root.to_string_lossy();
     let digest = Sha256::digest(text.as_bytes());
-    encode_hex(&digest[..16])
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    out
+    lower_hex(&digest[..16])
 }
 
 fn read_metadata(path: &Path) -> Option<LockHolder> {

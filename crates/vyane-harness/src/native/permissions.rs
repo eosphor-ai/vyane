@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
+use vyane_core::text::{lower_hex, sha256_hex};
 
 use super::{ToolCall, ToolContext};
 
@@ -643,10 +644,7 @@ impl ApprovalPlan {
 }
 
 fn approval_plan_hash(canonical_plan_json: &[u8]) -> String {
-    Sha256::digest(canonical_plan_json)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    sha256_hex(canonical_plan_json)
 }
 
 fn approval_binding_hash(canonical_plan_json: &[u8], tool_call_id: &str) -> String {
@@ -655,11 +653,7 @@ fn approval_binding_hash(canonical_plan_json: &[u8], tool_call_id: &str) -> Stri
     digest.update(canonical_plan_json);
     digest.update([0]);
     digest.update(tool_call_id.as_bytes());
-    digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    lower_hex(&digest.finalize())
 }
 
 fn canonical_plan_json(

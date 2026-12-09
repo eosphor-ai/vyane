@@ -8,6 +8,7 @@ use reqwest::{RequestBuilder, Response, StatusCode, Url};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sha2::{Digest as _, Sha256};
+use vyane_core::text::lower_hex;
 use vyane_core::{
     AuthStyle, CancellationToken, Endpoint, ErrorKind, NativeExecutionAuthority, NativeSideEffect,
     Result, VyaneError,
@@ -572,7 +573,7 @@ pub fn endpoint_routing_digest(base: &str) -> Result<String> {
         digest.update(u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
         digest.update(field);
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(lower_hex(&digest.finalize()))
 }
 
 fn canonical_base_path(url: &Url) -> Result<String> {

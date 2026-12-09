@@ -37,6 +37,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use thiserror::Error;
 use tokio::time::Instant;
+use vyane_core::text::truncate_utf8;
 
 use crate::wake_delivery::{WakeDispatch, WakeSink, WakeSinkError, WakeSinkReceipt};
 use crate::wake_envelope::ValidatedWakeEnvelope;
@@ -1063,17 +1064,6 @@ fn collapse_whitespace(input: &str) -> String {
         started = true;
     }
     out
-}
-
-fn truncate_utf8(input: &str, max_bytes: usize) -> &str {
-    if input.len() <= max_bytes {
-        return input;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    &input[..end]
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use sha2::{Digest as _, Sha256};
+use vyane_core::text::lower_hex;
 use vyane_core::{Ledger, RunQuery, RunRecord};
 use vyane_ledger::{
     EventCategory, EventCursor, EventDurability, EventLog, EventLogError, EventRecord, EventSource,
@@ -63,12 +64,7 @@ pub(crate) fn dispatch_terminal_event_id(run_id: &str) -> String {
         let mut digest = Sha256::new();
         digest.update(b"vyane.dispatch.terminal.v1\0");
         digest.update(run_id.as_bytes());
-        let encoded = digest
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        format!("{EVENT_ID_PREFIX}{encoded}")
+        format!("{EVENT_ID_PREFIX}{}", lower_hex(&digest.finalize()))
     }
 }
 

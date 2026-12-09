@@ -33,6 +33,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
+pub(crate) use vyane_core::text::lower_hex as hex_lower;
 
 /// Header carrying `sha256=<hex>`.
 pub(crate) const SIGNATURE_HEADER: &str = "x-vyane-signature-256";
@@ -89,15 +90,6 @@ pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
         .zip(right)
         .fold(0_u8, |difference, (a, b)| difference | (a ^ b))
         == 0
-}
-
-pub(crate) fn hex_lower(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
 }
 
 fn decode_hex_32(raw: &str) -> Option<[u8; 32]> {
