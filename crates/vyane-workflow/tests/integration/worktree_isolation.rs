@@ -1206,7 +1206,7 @@ fn hostile_git_environment_and_repository_hooks_are_ignored() {
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "hostile_environment_child",
+            "worktree_isolation::hostile_environment_child",
             "--ignored",
             "--nocapture",
             "--test-threads=1",

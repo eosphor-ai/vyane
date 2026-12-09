@@ -7,7 +7,7 @@
 
 // Only `private_tempdir` is needed here.
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

@@ -269,7 +269,7 @@ fn non_utf8_path_is_rejected() {
 
 #[test]
 fn planner_source_does_not_name_a_process_deleter_or_network_client() {
-    let source = include_str!("../src/worktree.rs");
+    let source = include_str!("../../src/worktree.rs");
     for forbidden in [
         "std::process",
         "Command::",

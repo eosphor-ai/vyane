@@ -391,7 +391,7 @@ fn positive_env_budget_enables_recycling() {
 
 #[test]
 fn default_dispatch_does_not_reference_the_warm_session_manager() {
-    let source = include_str!("../src/dispatch.rs");
+    let source = include_str!("../../src/dispatch.rs");
     assert!(
         source.contains("fn dispatch"),
         "dispatch.rs should still define dispatch"

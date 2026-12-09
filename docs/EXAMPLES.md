@@ -136,8 +136,8 @@ These existing regression checks can be rerun without external model access:
 ```sh
 cargo test -p vyane-cli --test integration cli_acceptance::dispatch_openai_chat_writes_success_ledger_and_json_parses -- --exact
 cargo test -p vyane-cli --test integration cli_acceptance::dispatch_failover_and_history_work_end_to_end -- --exact
-cargo test -p vyane-kernel --test acceptance broadcast_preserves_input_order_with_partial_failure -- --exact
-cargo test -p vyane-kernel --test acceptance failover_table_is_mirrored_for_every_error_kind -- --exact
+cargo test -p vyane-kernel --test integration acceptance::broadcast_preserves_input_order_with_partial_failure -- --exact
+cargo test -p vyane-kernel --test integration acceptance::failover_table_is_mirrored_for_every_error_kind -- --exact
 ```
 
 The CLI fixtures exercise HTTP dispatch and recorded failover/history. The
@@ -145,5 +145,5 @@ kernel fixtures cover broadcast ordering with partial failure and the full
 error-classification table. They use local mocks, not installed vendor CLIs.
 See the [CLI implementation](../crates/vyane-cli/src/command.rs),
 [CLI fixtures](../crates/vyane-cli/tests/integration/cli_acceptance.rs),
-[kernel fixtures](../crates/vyane-kernel/tests/acceptance.rs), and
+[kernel fixtures](../crates/vyane-kernel/tests/integration/acceptance.rs), and
 [broader capability/migration limits](PROJECT-STATUS.md).

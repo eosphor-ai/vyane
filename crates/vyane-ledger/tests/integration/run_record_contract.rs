@@ -6,7 +6,7 @@ use tempfile::TempDir;
 use vyane_core::{Ledger, RunQuery};
 use vyane_ledger::JsonlLedger;
 
-const RECORDS: &str = include_str!("fixtures/run-record-contract.jsonl");
+const RECORDS: &str = include_str!("../fixtures/run-record-contract.jsonl");
 
 fn values() -> Vec<Value> {
     RECORDS

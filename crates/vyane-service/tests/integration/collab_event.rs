@@ -6,7 +6,7 @@
 #![allow(clippy::unwrap_used)]
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use std::fs;
 use std::path::Path;
