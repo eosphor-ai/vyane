@@ -1680,19 +1680,31 @@ mod tests {
     fn lock_timeout_returns_within_the_budget() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("agent-presence.json");
-        let store = PresenceStore::open(&path).with_lock_timeout(Duration::from_millis(150));
+        let budget = Duration::from_millis(150);
+        let store = PresenceStore::open(&path).with_lock_timeout(budget);
         fs::write(&path, b"{\"agents\":{}}\n").unwrap();
-        let lock_path = store.lock_path().unwrap();
-        let held = open_lock(&lock_path).unwrap();
+        let held = open_lock(&store.lock_path().unwrap()).unwrap();
         assert!(fs4::fs_std::FileExt::try_lock_exclusive(&held).unwrap());
-        let started = Instant::now();
-        let error = store.list(&ListQuery::default(), 10.0).unwrap_err();
-        let elapsed = started.elapsed();
+        // The holder keeps the lock until the waiter has returned, so any
+        // return proves the wait did not depend on the holder releasing it.
+        // The ceiling catches a wait that ignores its finite timeout or mixes
+        // up its unit; it is not a scheduler-latency measurement, which is
+        // what a sub-second ceiling ended up measuring on loaded machines.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = store.list(&ListQuery::default(), 10.0);
+            let _ = tx.send((result.map(|_| ()), started.elapsed()));
+        });
+        let received = rx.recv_timeout(Duration::from_secs(10));
         drop(held);
-        assert_eq!(error.as_str(), "store_busy");
+        waiter.join().unwrap();
+        let (result, elapsed) =
+            received.expect("lock wait outlasted its 150ms budget by more than 10s");
+        assert_eq!(result.unwrap_err().as_str(), "store_busy");
         assert!(
-            elapsed < Duration::from_secs(1),
-            "lock wait took {elapsed:?}, budget was 150ms"
+            elapsed >= budget,
+            "gave up after {elapsed:?}, before the {budget:?} budget"
         );
     }
 
@@ -1740,7 +1752,15 @@ mod tests {
     fn concurrent_check_ins_both_remain() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("agent-presence.json");
-        let barrier = Arc::new(Barrier::new(2));
+        // This test is about lost updates, not lock latency: on a loaded
+        // machine one writer's fsync can outlast DEFAULT_LOCK_TIMEOUT, and the
+        // other writer then correctly reports store_busy. Waiters get a wait
+        // long enough to always reach their turn; the bound itself is
+        // covered by lock_timeout_returns_within_the_budget.
+        let wait = Duration::from_secs(30);
+        let held = open_lock(&presence_lock_path(&path).unwrap()).unwrap();
+        assert!(fs4::fs_std::FileExt::try_lock_exclusive(&held).unwrap());
+        let barrier = Arc::new(Barrier::new(3));
         let mut handles = Vec::new();
         for name in ["alpha", "beta"] {
             let path = path.clone();
@@ -1749,12 +1769,18 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
                 PresenceStore::open(path)
+                    .with_lock_timeout(wait)
                     .check_in(&check(&name, &name, "live"), 100.0)
-                    .unwrap();
+                    .unwrap()
+                    .written
             }));
         }
+        // Both writers start while the table is locked, so they contend for
+        // the same release instead of racing past each other by timing.
+        barrier.wait();
+        drop(held);
         for handle in handles {
-            handle.join().unwrap();
+            assert!(handle.join().unwrap());
         }
         let listed = PresenceStore::open(path)
             .list(&ListQuery::default(), 101.0)
