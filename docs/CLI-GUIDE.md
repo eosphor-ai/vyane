@@ -423,6 +423,44 @@ configuration and environment produces the same report; no retry causes an
 execution. This adds a CLI consumer of existing Rust diagnostics and does not
 claim full configuration-lifecycle or cross-implementation parity.
 
+A provider with an empty `base_url` (no endpoint override) or a profile with an
+empty `model` is accepted when the target is a CLI harness: the CLI then uses
+its own sign-in, endpoint and default model. A direct-HTTP target on such a
+provider is reported as `profile_unresolvable` for that profile.
+
+## Local coding-agent CLI detection
+
+`vyane check --probe-harnesses` adds a probe of each named CLI harness
+(`claude-code`, `codex-cli`, `cursor-cli`, `grok-build`, `agy`, `opencode`,
+`kimi-code`, `codebuddy`). It looks each adapter's default program up on `PATH`
+with the same rules the adapters use to launch it, and never runs it. With
+`--json` the static report gains one top-level object:
+
+```json
+"harnesses": { "claude-code": { "available": true, "reason": "found" } }
+```
+
+`reason` is one of `found`, `forwarding_shim` (a Windows `.cmd`/`.bat` shim
+that unwraps to a direct executable), `batch_wrapper_refused` (a Windows batch
+file that would hand task text to `cmd.exe`), `script_wrapper_only` (Windows:
+only a `.ps1`, `.js` or similar wrapper exists, which Vyane never launches),
+`not_executable` (POSIX: no execute bit), `not_found`, `unsupported_platform`
+or `sandbox_unavailable`. Only `found` and `forwarding_shim` are available.
+Output carries no filesystem path unless `--show-paths` is also given. Without
+`--probe-harnesses` the output is unchanged.
+
+`vyane init --detect-harnesses` uses the same probe and writes one provider and
+one profile per available `claude-code`, `codex-cli`, `cursor-cli`,
+`grok-build` or `agy` CLI instead of the HTTP presets. Providers have an empty
+`base_url` and no `api_key_env`, so no credential reference is written and the
+CLI keeps its own sign-in; models are empty so each CLI uses its own default,
+except `agy`, which requires an explicit model and gets a placeholder. The
+default profile binds `claude-code` or `codex-cli`; `cursor-cli`, `grok-build`
+and `agy` get named profiles only and stay out of automatic routing, failover
+and broadcast pools. `--dry-run`, `--json`, `--force` backups and atomic writes
+behave as for the presets, and the JSON report adds the path-free `harnesses`
+probe. When no supported CLI is usable the command exits 2 without writing.
+
 ## Static workflow plans over MCP
 
 `vyane_workflow_plan` accepts a required nonempty `workflow_toml` string and

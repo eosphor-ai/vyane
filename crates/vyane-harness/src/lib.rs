@@ -201,6 +201,10 @@ pub use generic::{GenericCliHarness, GenericCliOutput};
 pub use grok_build::GrokBuildHarness;
 pub use kimi_code::KimiCodeHarness;
 pub use opencode::OpencodeHarness;
+pub use probe::{
+    BinaryProbe, BinaryProbeReason, PROBED_HARNESS_BINARIES, probe_binary, probe_binary_with,
+    probe_harness,
+};
 pub use sandbox::{SandboxBackend, SandboxCapability, detect_sandbox_capabilities};
 pub use spawn::{BoundedCommandOutput, CommandOutput, CommandSpec, OutputCap, ResidentChild};
 pub use vyane_protocol::codex_app_server::{

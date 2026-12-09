@@ -4,7 +4,13 @@
 //! publishes it as a private file. An existing symlink is refused. `--force`
 //! keeps a private `.bak-*` copy and then replaces the regular file atomically.
 //! The command does not probe the network and does not read credentials.
+//!
+//! `--detect-harnesses` looks up supported coding-agent CLIs on `PATH`
+//! without running them and configures each one found instead of the HTTP
+//! presets. The CLIs keep their own sign-in, so no credential reference is
+//! written.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -13,6 +19,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use serde::Serialize;
+use vyane_config::init_template::{DETECTABLE_HARNESSES, harness_starter_provider};
 use vyane_config::{
     ConfigLayers, InitConfigSpec, ProfileWriteError, StarterProvider, render_starter_config_toml,
     write_starter_config,
@@ -21,7 +28,8 @@ use vyane_core::securefile::{
     OpenFlags, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, fsync_directory, make_private, make_private_fd,
     open_nofollow,
 };
-use vyane_core::{AuthStyle, Protocol, SecureFileError};
+use vyane_core::{AuthStyle, HarnessKind, Protocol, SecureFileError};
+use vyane_service::HarnessProbeCheck;
 
 use crate::cli::InitArgs;
 
@@ -40,8 +48,11 @@ const INVALID_PROTOCOL: &str =
     "invalid --provider protocol; expected openai_chat, openai_responses, or anthropic_messages";
 const SYMLINK_REFUSAL: &str = "refusing to write starter config through symlink";
 const EXISTS_REFUSAL: &str = "config file already exists; pass --force to back up and overwrite";
+const NO_HARNESS_DETECTED: &str = "no supported coding-agent CLI (claude-code, codex-cli, cursor-cli, grok-build, agy) is usable on PATH; run `vyane check --probe-harnesses` for reasons";
+const NO_POOL_HARNESS_FOR_DEFAULT: &str = "--default-profile needs claude-code or codex-cli on PATH; only explicit-only harnesses were detected";
 
 type InitResult<T> = std::result::Result<T, String>;
+type HarnessReport = BTreeMap<&'static str, HarnessProbeCheck>;
 
 enum ParentPrep {
     Ready,
@@ -68,6 +79,7 @@ struct Emit<'a> {
     provider_ids: &'a [String],
     default_profile: Option<&'a str>,
     toml: Option<&'a str>,
+    harnesses: Option<&'a HarnessReport>,
 }
 
 #[derive(Serialize)]
@@ -81,6 +93,9 @@ struct InitReport<'a> {
     providers: &'a [String],
     default_profile: Option<&'a str>,
     toml: Option<&'a str>,
+    /// Present only with `--detect-harnesses`; path-free probe results.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    harnesses: Option<&'a HarnessReport>,
 }
 
 pub fn run(args: InitArgs) -> Result<ExitCode> {
@@ -94,8 +109,14 @@ pub fn run(args: InitArgs) -> Result<ExitCode> {
 }
 
 fn execute(args: InitArgs) -> InitResult<()> {
-    let providers = resolve_providers(&args.providers)?;
-    let default_profile = resolve_profile(args.default_profile.as_deref())?;
+    let detected = args.detect_harnesses.then(detect_harnesses);
+    let (providers, default_profile) = match detected.as_ref() {
+        Some(report) => detected_providers(report, args.default_profile.as_deref())?,
+        None => (
+            resolve_providers(&args.providers)?,
+            resolve_profile(args.default_profile.as_deref())?,
+        ),
+    };
     let path = resolve_destination(&args)?;
     let spec = InitConfigSpec {
         providers,
@@ -120,6 +141,7 @@ fn execute(args: InitArgs) -> InitResult<()> {
             provider_ids: &provider_ids,
             default_profile: spec.default_profile.as_deref(),
             toml: Some(rendered.as_str()),
+            harnesses: detected.as_ref(),
         });
     }
     let published = publish(&path, &spec, args.force)?;
@@ -133,7 +155,44 @@ fn execute(args: InitArgs) -> InitResult<()> {
         provider_ids: &provider_ids,
         default_profile: spec.default_profile.as_deref(),
         toml: None,
+        harnesses: detected.as_ref(),
     })
+}
+
+/// Probe the harnesses `--detect-harnesses` can configure. Path-free: the
+/// report may be printed.
+fn detect_harnesses() -> HarnessReport {
+    let mut report = vyane_service::probe_harness_binaries(false);
+    report.retain(|harness, _| DETECTABLE_HARNESSES.contains(harness));
+    report
+}
+
+/// One provider and profile per available detected harness, pool members
+/// first. The default profile binds a pool harness (`claude-code` or
+/// `codex-cli`); with only explicit-only harnesses there is none.
+fn detected_providers(
+    report: &HarnessReport,
+    raw_default: Option<&str>,
+) -> InitResult<(Vec<StarterProvider>, Option<String>)> {
+    let providers: Vec<StarterProvider> = DETECTABLE_HARNESSES
+        .iter()
+        .filter(|harness| report.get(*harness).is_some_and(|check| check.available))
+        .filter_map(|harness| harness_starter_provider(harness))
+        .collect();
+    if providers.is_empty() {
+        return Err(NO_HARNESS_DETECTED.to_owned());
+    }
+    let default_profile = resolve_profile(raw_default)?;
+    let has_pool_harness = providers
+        .iter()
+        .any(|provider| HarnessKind::from(provider.id.as_str()).is_builtin_pool());
+    if has_pool_harness {
+        return Ok((providers, default_profile));
+    }
+    if raw_default.is_some() {
+        return Err(NO_POOL_HARNESS_FOR_DEFAULT.to_owned());
+    }
+    Ok((providers, None))
 }
 
 fn resolve_providers(entries: &[String]) -> InitResult<Vec<StarterProvider>> {
@@ -490,6 +549,7 @@ fn emit(request: Emit<'_>) -> InitResult<()> {
             providers: request.provider_ids,
             default_profile: request.default_profile,
             toml: request.toml,
+            harnesses: request.harnesses,
         };
         let body =
             serde_json::to_string_pretty(&report).map_err(|err| format!("write JSON: {err}"))?;
@@ -506,7 +566,8 @@ fn emit(request: Emit<'_>) -> InitResult<()> {
 
 fn confirmation(request: &Emit<'_>) -> String {
     let providers = request.provider_ids.join(", ");
-    let profile = request.default_profile.unwrap_or("default");
+    // Only `--detect-harnesses` without a pool harness leaves this unset.
+    let profile = request.default_profile.unwrap_or("none");
     match request.backup_path {
         Some(backup) => format!(
             "wrote {}; providers: {providers}; default profile: {profile}; backup: {}",
