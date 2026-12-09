@@ -639,7 +639,9 @@ fn effort_budget(effort: Effort) -> u32 {
         Effort::Medium => 4096,
         Effort::High => 8192,
         Effort::Xhigh => 16_384,
-        Effort::Max => 32_768,
+        // Within every documented Gemini 2.5 thinking-budget range
+        // (Flash and Flash-Lite stop at 24576).
+        Effort::Max => 24_576,
     }
 }
 
@@ -1415,6 +1417,6 @@ mod tests {
             .into_iter()
             .map(effort_budget)
             .collect();
-        assert_eq!(budgets, [1024, 4096, 8192, 16_384, 32_768]);
+        assert_eq!(budgets, [1024, 4096, 8192, 16_384, 24_576]);
     }
 }

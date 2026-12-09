@@ -1551,10 +1551,7 @@ async fn unsupported_effort_on_primary_harness_is_rejected_before_make() {
         ("codex-cli", Effort::Max),
         ("codex-app-server", Effort::Max),
         ("agy", Effort::Xhigh),
-        ("cursor-cli", Effort::Low),
-        ("kimi-code", Effort::High),
-        ("opencode", Effort::Medium),
-        ("codebuddy", Effort::Low),
+        ("agy", Effort::Max),
     ] {
         let factory = MockFactory::new();
         let make_calls = factory.make_calls();
@@ -1572,6 +1569,14 @@ async fn unsupported_effort_on_primary_harness_is_rejected_before_make() {
 
         assert_eq!(error.kind, ErrorKind::Unsupported, "{harness} {effort}");
         assert_eq!(make_calls.load(Ordering::SeqCst), 0, "{harness} {effort}");
+        // Actionable: names the harness, the level, the supported levels and
+        // the remedy, and says nothing about the unrelated sandbox tier.
+        assert_eq!(
+            error.message,
+            HarnessKind::from(harness).unsupported_effort_message(effort),
+            "{harness} {effort}"
+        );
+        assert!(!error.to_string().contains("sandbox"), "{error}");
         let typed = error
             .source
             .as_deref()
@@ -1582,6 +1587,32 @@ async fn unsupported_effort_on_primary_harness_is_rejected_before_make() {
             CapabilityAdmissionDecision::Rejected(CapabilityRejectionReason::EffortUnsupported),
             "{harness} {effort}"
         );
+    }
+}
+
+#[tokio::test]
+async fn profile_effort_on_a_harness_without_effort_is_dropped_and_the_target_runs() {
+    for harness in ["cursor-cli", "kimi-code", "opencode", "codebuddy"] {
+        let factory = MockFactory::new();
+        let make_calls = factory.make_calls();
+        let probe = factory.probe();
+        let d = dispatcher(factory.into_arc(), MockLedger::new(), MockSessions::new());
+        let task = TaskSpec::new("think").with_sandbox(Sandbox::ReadOnly);
+
+        let outcome = d
+            .dispatch(
+                &task,
+                vec![harness_effort_target(harness, "primary", Effort::High)],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.record.status, RunStatus::Success, "{harness}");
+        assert_eq!(make_calls.load(Ordering::SeqCst), 1, "{harness}");
+        let jobs = probe.harness_jobs();
+        assert_eq!(jobs.len(), 1, "{harness}");
+        assert_eq!(jobs[0].params.effort, None, "{harness}");
     }
 }
 

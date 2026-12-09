@@ -126,6 +126,22 @@ const LOW_TO_MAX_EFFORTS: &[Effort] = &[
 const LOW_TO_XHIGH_EFFORTS: &[Effort] = &[Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh];
 const LOW_TO_HIGH_EFFORTS: &[Effort] = &[Effort::Low, Effort::Medium, Effort::High];
 
+/// How a CLI harness treats one structured [`Effort`] level.
+///
+/// Dispatch drops a profile-supplied level on a [`Self::NotMapped`] harness
+/// with a warning and refuses [`Self::UnsupportedLevel`] before spawn. A
+/// caller that takes an explicit per-request level can use
+/// [`HarnessKind::effort_support`] to refuse either case up front.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffortSupport {
+    /// The adapter maps this level onto its CLI.
+    Supported,
+    /// The adapter maps no effort level at all.
+    NotMapped,
+    /// The adapter maps effort, but not this level.
+    UnsupportedLevel,
+}
+
 /// Declarative runtime capabilities advertised by one CLI harness adapter.
 ///
 /// Every flag reflects what the Rust adapter actually implements today, never
@@ -175,6 +191,18 @@ impl HarnessCapabilities {
     #[must_use]
     pub fn supports_effort(self, effort: Effort) -> bool {
         self.supported_efforts.contains(&effort)
+    }
+
+    /// How this harness treats one structured effort level.
+    #[must_use]
+    pub fn effort_support(self, effort: Effort) -> EffortSupport {
+        if self.supports_effort(effort) {
+            EffortSupport::Supported
+        } else if self.supported_efforts.is_empty() {
+            EffortSupport::NotMapped
+        } else {
+            EffortSupport::UnsupportedLevel
+        }
     }
 
     /// Whether this harness maps any structured effort level onto its CLI.
@@ -297,6 +325,43 @@ impl HarnessKind {
             },
             _ => HarnessCapabilities::unsupported(),
         }
+    }
+
+    /// How this harness treats `effort`; see [`EffortSupport`].
+    #[must_use]
+    pub fn effort_support(&self, effort: Effort) -> EffortSupport {
+        self.capabilities().effort_support(effort)
+    }
+
+    /// Error text for refusing `effort` on this harness before spawn.
+    ///
+    /// Names the harness, the requested level, the levels it maps, and the
+    /// remedy.
+    #[must_use]
+    pub fn unsupported_effort_message(&self, effort: Effort) -> String {
+        let supported = self.capabilities().supported_efforts;
+        let levels = if supported.is_empty() {
+            "none; it maps no effort level".to_string()
+        } else {
+            supported
+                .iter()
+                .map(Effort::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        format!(
+            "harness `{self}` does not support effort `{effort}` (supported levels: {levels}); \
+             choose a supported level or remove `effort` from the profile params"
+        )
+    }
+
+    /// Warning text for dropping `effort` on a harness that maps no effort.
+    #[must_use]
+    pub fn ignored_effort_message(&self, effort: Effort) -> String {
+        format!(
+            "harness `{self}` maps no effort level; ignoring effort `{effort}` for this target \
+             (remove `effort` from the profile params to silence this warning)"
+        )
     }
 
     /// Whether the adapter for this harness passes a native session handle
@@ -797,6 +862,37 @@ mod tests {
                 );
             }
         }
+        // Support classification and caller-facing wording.
+        let codex = HarnessKind::CodexCli;
+        assert_eq!(
+            codex.effort_support(Effort::Xhigh),
+            EffortSupport::Supported
+        );
+        assert_eq!(
+            codex.effort_support(Effort::Max),
+            EffortSupport::UnsupportedLevel
+        );
+        assert_eq!(
+            HarnessKind::from("cursor-cli").effort_support(Effort::Low),
+            EffortSupport::NotMapped
+        );
+        assert_eq!(
+            codex.unsupported_effort_message(Effort::Max),
+            "harness `codex-cli` does not support effort `max` (supported levels: low, medium, \
+             high, xhigh); choose a supported level or remove `effort` from the profile params"
+        );
+        let unmapped = HarnessKind::from("kimi-code").unsupported_effort_message(Effort::High);
+        assert!(unmapped.contains("`kimi-code`"), "{unmapped}");
+        assert!(unmapped.contains("supported levels: none"), "{unmapped}");
+        let ignored = HarnessKind::from("opencode").ignored_effort_message(Effort::Medium);
+        assert!(
+            ignored.contains("`opencode`") && ignored.contains("ignoring effort `medium`"),
+            "{ignored}"
+        );
+        for message in [&unmapped, &ignored] {
+            assert!(!message.contains("sandbox"), "{message}");
+        }
+
         // Only Claude Code and Grok Build accept `max`.
         for harness in ALL_CLI_HARNESSES {
             assert_eq!(

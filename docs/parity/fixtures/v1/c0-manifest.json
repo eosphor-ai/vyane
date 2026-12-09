@@ -274,7 +274,7 @@
       "fixture_sha256": "ab2e554baa5d3b91e18c58abf43fe2e5456eb058e4e7da90e405c6e174c07e8b",
       "id": "effort",
       "normalized_fixture": "docs/parity/fixtures/v1/c0-effort.json",
-      "scope": "Closed Effort serde, public route_task effort collapse, and config load of an out-of-set token."
+      "scope": "Effort serde including max, public route_task effort handling of max and out-of-set tokens, and config load of a max profile effort."
     },
     {
       "cases": [
