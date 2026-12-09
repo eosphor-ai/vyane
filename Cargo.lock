@@ -2652,6 +2652,7 @@ dependencies = [
  "vyane-quota",
  "vyane-router",
  "vyane-service",
+ "vyane-store",
  "vyane-task",
  "vyane-workflow",
  "wiremock",

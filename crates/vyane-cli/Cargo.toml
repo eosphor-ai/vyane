@@ -66,5 +66,8 @@ toml = { workspace = true }
 vyane-provider = { workspace = true }
 wiremock = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+vyane-store = { workspace = true }
+
 [lints]
 workspace = true
