@@ -15,6 +15,7 @@ use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension as _, Row, Transaction, TransactionBehavior, params};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
+use vyane_core::text::lower_hex as hex_lower;
 use vyane_store::{EngineConfig, SchemaSpec, SqliteEngine, StoreError};
 
 use crate::model::{
@@ -5135,16 +5136,6 @@ fn completion_token(permit: &ActiveExecutionPermit, completion_id: &str) -> Stri
         hasher.update(value.as_bytes());
     }
     hex_lower(&hasher.finalize())
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push(char::from(HEX[usize::from(byte >> 4)]));
-        output.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    output
 }
 
 fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {

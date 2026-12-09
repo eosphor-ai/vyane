@@ -483,12 +483,7 @@ pub fn criterion_key(index: usize, criterion: &AcceptanceCriterion) -> String {
     digest.update(criterion.kind.as_bytes());
     digest.update(b":");
     digest.update(criterion.target.as_bytes());
-    digest
-        .finalize()
-        .iter()
-        .take(6)
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    vyane_core::text::lower_hex(&digest.finalize()[..6])
 }
 
 pub fn parse_command(target: &str) -> Option<Vec<String>> {

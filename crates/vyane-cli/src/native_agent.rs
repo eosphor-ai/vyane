@@ -889,7 +889,7 @@ fn target_matches(snapshot: &NativeTargetSnapshot, bound: &vyane_core::BoundTarg
 fn params_snapshot(params: &vyane_core::GenParams) -> NativeGenParamsSnapshot {
     let extra_digest = (!params.extra.is_empty()).then(|| {
         let encoded = serde_json::to_string(&params.extra).unwrap_or_default();
-        format!("{:x}", Sha256::digest(encoded.as_bytes()))
+        vyane_core::text::sha256_hex(encoded.as_bytes())
     });
     // Kind-only pure effort when frozen into native genparams (WP-420).
     if let Some(effort) = params.effort {
@@ -947,7 +947,7 @@ fn completion_key(run_id: &str, generation: u64) -> String {
     digest.update((run_id.len() as u64).to_be_bytes());
     digest.update(run_id.as_bytes());
     digest.update(generation.to_be_bytes());
-    format!("{:x}", digest.finalize())
+    vyane_core::text::lower_hex(&digest.finalize())
 }
 
 fn completion_message(input: &NativeAgentInput, key: &str, body: String) -> NewMessage {
