@@ -473,6 +473,18 @@ async fn mcp_task_tools_are_owner_scoped_and_cancel_through_the_cli_path() {
     for absent in ["owner", "controller", "origin", "kind"] {
         assert!(items[0].get(absent).is_none(), "{absent}: {listed}");
     }
+    assert_eq!(listed["truncated"], false, "{listed}");
+
+    // A bounded page is newest first and says when older tasks exist; the
+    // foreign and REST rows seeded alongside never count toward it.
+    let (newer, _, _) = seed_tasks(&data_dir);
+    let page = mcp_call(&client, "vyane_task_list", json!({ "limit": 1 })).await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 1, "{page}");
+    assert_eq!(page["items"][0]["id"], newer.as_str(), "{page}");
+    assert_eq!(page["truncated"], true, "{page}");
+    let both = mcp_call(&client, "vyane_task_list", json!({ "limit": 2 })).await;
+    assert_eq!(both["items"][1]["id"], own.as_str(), "{both}");
+    assert_eq!(both["truncated"], false, "{both}");
 
     for other in [&foreign, &rest] {
         for tool in ["vyane_task_status", "vyane_task_cancel"] {

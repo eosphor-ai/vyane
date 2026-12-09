@@ -10,9 +10,9 @@ use rmcp::{
     model::{CallToolRequestParams, CallToolResult},
 };
 use vyane_mcp::{
-    TaskCancelView, TaskControl, TaskControlError, TaskControlFuture, TaskView, VyaneMcpServer,
-    WorkflowControl, WorkflowControlError, WorkflowControlFuture, WorkflowSubmitRequest,
-    WorkflowView,
+    TaskCancelView, TaskControl, TaskControlError, TaskControlFuture, TaskListPage, TaskView,
+    VyaneMcpServer, WorkflowControl, WorkflowControlError, WorkflowControlFuture,
+    WorkflowSubmitRequest, WorkflowView,
 };
 use vyane_service::{StoragePaths, VyaneService};
 use vyane_task::{FailureCode, TaskState};
@@ -30,6 +30,7 @@ struct FakeTaskControl {
     statuses: Mutex<Vec<String>>,
     cancellations: Mutex<Vec<String>>,
     list_error: Mutex<Option<TaskControlError>>,
+    list_limits: Mutex<Vec<usize>>,
 }
 
 fn view(state: TaskState) -> TaskView {
@@ -53,12 +54,16 @@ fn view(state: TaskState) -> TaskView {
 }
 
 impl TaskControl for FakeTaskControl {
-    fn list(&self) -> TaskControlFuture<'_, Result<Vec<TaskView>, TaskControlError>> {
+    fn list(&self, limit: usize) -> TaskControlFuture<'_, Result<TaskListPage, TaskControlError>> {
         Box::pin(async move {
+            self.list_limits.lock().unwrap().push(limit);
             if let Some(error) = self.list_error.lock().unwrap().take() {
                 return Err(error);
             }
-            Ok(vec![view(TaskState::Running)])
+            Ok(TaskListPage {
+                items: vec![view(TaskState::Running)],
+                truncated: limit == 1,
+            })
         })
     }
 
@@ -255,6 +260,7 @@ async fn task_tools_are_owner_scoped_strict_and_never_echo_input() -> anyhow::Re
         connect(VyaneMcpServer::new(service).with_task_control(fake.clone())).await?;
 
     let listed = call(&client, "vyane_task_list", serde_json::json!({})).await;
+    assert_eq!(listed["truncated"], false);
     assert_eq!(listed["items"][0]["id"], OWN_TASK);
     assert_eq!(listed["items"][0]["state"], "running");
     let fields = listed["items"][0]
@@ -326,19 +332,40 @@ async fn task_tools_are_owner_scoped_strict_and_never_echo_input() -> anyhow::Re
             assert!(!invalid.to_string().contains(CANARY), "{tool}");
         }
     }
-    let invalid_list = call(
+    let one = call(
         &client,
         "vyane_task_list",
-        serde_json::json!({ "owner": CANARY }),
+        serde_json::json!({ "limit": 1 }),
     )
     .await;
-    assert_eq!(invalid_list["error"]["code"], "invalid_argument");
+    assert_eq!(one["truncated"], true);
+    let most = call(
+        &client,
+        "vyane_task_list",
+        serde_json::json!({ "limit": 200 }),
+    )
+    .await;
+    assert_eq!(most["truncated"], false);
+    assert_eq!(*fake.list_limits.lock().unwrap(), [50, 1, 200]);
+    for arguments in [
+        serde_json::json!({ "owner": CANARY }),
+        serde_json::json!({ "limit": 0 }),
+        serde_json::json!({ "limit": 201 }),
+        serde_json::json!({ "limit": -1 }),
+        serde_json::json!({ "limit": CANARY }),
+    ] {
+        let invalid_list = call(&client, "vyane_task_list", arguments).await;
+        assert_eq!(invalid_list["error"]["code"], "invalid_argument");
+        assert!(!invalid_list.to_string().contains(CANARY));
+    }
+    assert_eq!(fake.list_limits.lock().unwrap().len(), 3);
     assert_eq!(fake.statuses.lock().unwrap().len(), statuses_before);
     assert_eq!(fake.cancellations.lock().unwrap().len(), cancels_before);
 
     for (error, code) in [
         (TaskControlError::NotFound, "not_found"),
         (TaskControlError::Unavailable, "unavailable"),
+        (TaskControlError::CancelTimedOut, "unavailable"),
         (TaskControlError::Internal, "internal"),
     ] {
         *fake.list_error.lock().unwrap() = Some(error);
@@ -368,6 +395,16 @@ async fn dispatch_and_broadcast_advertise_and_validate_effort() -> anyhow::Resul
                 .as_str()
                 .is_some_and(|text| text.contains("xhigh") && text.contains("max")),
             "{name}: {effort}"
+        );
+        let reference = effort["anyOf"]
+            .as_array()
+            .and_then(|options| options.iter().find_map(|option| option["$ref"].as_str()))
+            .unwrap_or_else(|| panic!("{name}: effort is not an enum reference: {effort}"));
+        let definition = reference.strip_prefix("#/$defs/").unwrap();
+        assert_eq!(
+            schema["$defs"][definition]["enum"],
+            serde_json::json!(["low", "medium", "high", "xhigh", "max"]),
+            "{name}"
         );
         let required = schema["required"].as_array().cloned().unwrap_or_default();
         assert!(!required.iter().any(|field| field == "effort"), "{name}");

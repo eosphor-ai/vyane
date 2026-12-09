@@ -1847,7 +1847,7 @@ async fn run_task_list(args: TaskListArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-pub(crate) fn list_all_local_tasks(store: &SqliteTaskStore) -> Result<Vec<TaskRecord>> {
+fn list_all_local_tasks(store: &SqliteTaskStore) -> Result<Vec<TaskRecord>> {
     let mut query = TaskQuery {
         kinds: vec![TaskKind::Dispatch],
         origins: vec![TaskOrigin::CliDetached],

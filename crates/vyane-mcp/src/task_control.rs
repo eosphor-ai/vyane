@@ -25,15 +25,16 @@ pub type TaskControlFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>
 /// [`TaskControlError::NotFound`]; the implementation must not distinguish
 /// these cases.
 pub trait TaskControl: Send + Sync {
-    /// List the caller's background dispatch tasks, newest first.
-    fn list(&self) -> TaskControlFuture<'_, Result<Vec<TaskView>, TaskControlError>>;
+    /// List at most `limit` of the caller's background dispatch tasks, newest
+    /// first. `limit` is between 1 and [`MAX_TASK_LIST_LIMIT`].
+    fn list(&self, limit: usize) -> TaskControlFuture<'_, Result<TaskListPage, TaskControlError>>;
 
     /// Read one task. `id` is a canonical lowercase UUID.
     fn status(&self, id: String) -> TaskControlFuture<'_, Result<TaskView, TaskControlError>>;
 
     /// Request cancellation through the embedding process's verified cancel
-    /// path and return the task as observed afterwards. `id` is a canonical
-    /// lowercase UUID.
+    /// path, bounded in time, and return the task as stored afterwards. `id`
+    /// is a canonical lowercase UUID.
     fn cancel(&self, id: String)
     -> TaskControlFuture<'_, Result<TaskCancelView, TaskControlError>>;
 }
@@ -63,13 +64,28 @@ pub struct TaskView {
     pub persistence: Option<DispatchPersistence>,
 }
 
+/// Default number of tasks `vyane_task_list` returns.
+pub const DEFAULT_TASK_LIST_LIMIT: usize = 50;
+
+/// Largest `limit` `vyane_task_list` accepts. With bounded task views this
+/// keeps every page far below the tool output cap.
+pub const MAX_TASK_LIST_LIMIT: usize = 200;
+
+/// One newest-first page of tasks.
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskListPage {
+    pub items: Vec<TaskView>,
+    /// True when older tasks exist beyond this page.
+    pub truncated: bool,
+}
+
 /// Result of one cancellation request.
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskCancelView {
-    /// True when the verified cancel path reported the task cancelled or
-    /// already finished. False when it refused or could not confirm (for
-    /// example, the worker's identity could not be verified); `task` then
-    /// shows the state it left.
+    /// True when the stored task state after the request is `cancelled` or
+    /// `interrupted`. False otherwise, for example when the task had already
+    /// finished or the verified cancel path refused to signal; `task` shows
+    /// the stored state either way.
     pub confirmed: bool,
     pub task: TaskView,
 }
@@ -81,6 +97,8 @@ pub enum TaskControlError {
     NotFound,
     /// The task store or the cancel path is unavailable.
     Unavailable,
+    /// The cancel path did not finish within its time limit and was stopped.
+    CancelTimedOut,
     /// Any other failure.
     Internal,
 }
@@ -92,6 +110,7 @@ impl TaskControlError {
         match self {
             Self::NotFound => "not_found",
             Self::Unavailable => "unavailable",
+            Self::CancelTimedOut => "cancel_timed_out",
             Self::Internal => "internal",
         }
     }
@@ -102,6 +121,7 @@ impl std::fmt::Display for TaskControlError {
         formatter.write_str(match self {
             Self::NotFound => "task was not found",
             Self::Unavailable => "task control is unavailable",
+            Self::CancelTimedOut => "task cancellation did not finish within its time limit",
             Self::Internal => "task operation failed",
         })
     }

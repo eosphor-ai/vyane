@@ -67,10 +67,26 @@ dispatch rows: another owner's task, a REST task, or a workflow row is
 fields as a REST `/v1/tasks` entry (`id`, `task_digest`, `target`, `state`,
 timestamps, `revision`, `ledger_run_id`, `failure_code`, `persistence`) and never
 the task text, paths, or raw errors. Reads use the same reconciliation as
-`vyane task status` and never create the task database. Cancel runs
+`vyane task status` and never create the task database. `vyane_task_list`
+returns `{ items, truncated }`: at most `limit` tasks (1 through 200, default
+50), newest first, with `truncated` true when older tasks exist. Cancel runs
 `vyane task cancel <id>` as a child process, so it takes the same
-identity-verified path; it returns `{ confirmed, task }`, where `confirmed` is
-false when that path refused or could not confirm the cancellation.
+identity-verified path, and stops that child if it has not finished within 60
+seconds (the tool then returns `unavailable`). It returns `{ confirmed, task }`
+with the task as stored afterwards; `confirmed` is true when that state is
+`cancelled` or `interrupted`, and false otherwise, for example when the task
+had already finished or the cancel path refused to signal a worker it could
+not verify.
+
+These three tools exist only on the `vyane mcp` server, stdio or `--http`;
+`VyaneMcpServer::new` and other embedders do not get them unless they inject
+their own port. Cancel is not limited to marking metadata: like
+`vyane task cancel`, it signals the detached worker's process group, and its
+nested harness, after verifying their recorded identity. Anyone who can call
+the server can therefore stop your detached runs. Over stdio that is the
+client that started the server; `vyane mcp --http` without `--bearer-env`
+lets any local process that can reach the loopback port do it, so set a
+bearer token when other local users or programs are not trusted.
 
 `vyane_dispatch` and `vyane_broadcast` take an optional `effort`; see
 [Reasoning effort levels](#reasoning-effort-levels). An unsupported level for a

@@ -61,7 +61,8 @@ mod task_control;
 
 pub use capabilities::RUNTIME_CAPABILITIES_SCOPE;
 pub use task_control::{
-    TaskCancelView, TaskControl, TaskControlError, TaskControlFuture, TaskView,
+    DEFAULT_TASK_LIST_LIMIT, MAX_TASK_LIST_LIMIT, TaskCancelView, TaskControl, TaskControlError,
+    TaskControlFuture, TaskListPage, TaskView,
 };
 
 pub use http_server::{
@@ -403,6 +404,7 @@ pub struct DispatchArgs {
     /// effort rules: a harness that maps no effort drops it, and a primary
     /// outside its harness's levels fails.
     #[serde(default)]
+    #[schemars(with = "Option<EffortLevel>")]
     pub effort: Option<String>,
 }
 
@@ -437,6 +439,7 @@ pub struct BroadcastArgs {
     /// effort rules, so a target whose harness cannot take the level reports
     /// its own error item.
     #[serde(default)]
+    #[schemars(with = "Option<EffortLevel>")]
     pub effort: Option<String>,
 }
 
@@ -782,6 +785,30 @@ pub struct SessionInspectArgs {
     /// Saved session id in the local owner scope.
     #[schemars(length(min = 1, max = 1024))]
     pub session_id: String,
+}
+
+/// Arguments for `vyane_task_list`.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskListArgs {
+    /// Most tasks to return, newest first: 1 through 200. Absent means 50.
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 200))]
+    pub limit: Option<usize>,
+}
+
+/// Reasoning-effort level.
+// Schema only: the `effort` argument is still parsed with `Effort`'s
+// `FromStr`, so a rejected value gets a fixed message.
+#[derive(JsonSchema)]
+#[schemars(rename_all = "lowercase")]
+#[allow(dead_code)]
+enum EffortLevel {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
 }
 
 /// Arguments shared by task status and cancellation.
@@ -1194,6 +1221,10 @@ impl SafeToolError {
             TaskControlError::Unavailable => Self {
                 code: PublicErrorCode::Unavailable,
                 message: "task control is unavailable",
+            },
+            TaskControlError::CancelTimedOut => Self {
+                code: PublicErrorCode::Unavailable,
+                message: "task cancellation did not finish within its time limit",
             },
             TaskControlError::Internal => Self {
                 code: PublicErrorCode::Internal,
@@ -1860,13 +1891,18 @@ impl VyaneMcpServer {
 
     /// List the caller's detached background dispatch tasks.
     #[tool(
-        description = "List your detached background dispatch tasks, newest first. Returns { items: [...] } with id, task_digest, target, state, timestamps, revision, ledger_run_id, failure_code and persistence; never the task text, paths, or raw errors.",
-        input_schema = rmcp::handler::server::tool::schema_for_type::<rmcp::model::EmptyObject>()
+        description = "List your detached background dispatch tasks, newest first, at most limit (1-200, default 50). Returns { items: [...], truncated } with id, task_digest, target, state, timestamps, revision, ledger_run_id, failure_code and persistence; truncated=true means older tasks exist. Never the task text, paths, or raw errors.",
+        input_schema = rmcp::handler::server::tool::schema_for_type::<TaskListArgs>()
     )]
     async fn vyane_task_list(&self, arguments: JsonObject) -> Result<CallToolResult, McpError> {
-        if !arguments.is_empty() {
+        let args: TaskListArgs = match parse_arguments(arguments) {
+            Ok(args) => args,
+            Err(error) => return Ok(error_json(error)),
+        };
+        let limit = args.limit.unwrap_or(DEFAULT_TASK_LIST_LIMIT);
+        if !(1..=MAX_TASK_LIST_LIMIT).contains(&limit) {
             return Ok(error_json(SafeToolError::invalid_argument(
-                "arguments do not match the tool schema",
+                "limit must be between 1 and 200",
             )));
         }
         let Some(control) = &self.task_control else {
@@ -1874,8 +1910,8 @@ impl VyaneMcpServer {
                 TaskControlError::Unavailable,
             )));
         };
-        match control.list().await {
-            Ok(items) => Ok(success_json(&ToolItems { items })),
+        match control.list(limit).await {
+            Ok(page) => Ok(success_json(&page)),
             Err(error) => Ok(error_json(SafeToolError::task_control(error))),
         }
     }
@@ -1904,7 +1940,7 @@ impl VyaneMcpServer {
     /// Cancel one of the caller's background tasks through the verified
     /// local cancel path.
     #[tool(
-        description = "Cancel one of your detached background dispatch tasks by id through the same identity-verified path as `vyane task cancel`. Returns { confirmed, task }: confirmed=true when the task is cancelled or had already finished, false when cancellation was refused or could not be confirmed. Another owner's task is not_found.",
+        description = "Cancel one of your detached background dispatch tasks by id through the same identity-verified path as `vyane task cancel`, bounded in time. Returns { confirmed, task } with the task as stored afterwards: confirmed=true when it is now cancelled or interrupted, false otherwise (for example it had already finished, or the cancel path refused to signal). Another owner's task is not_found.",
         input_schema = rmcp::handler::server::tool::schema_for_type::<TaskIdArgs>()
     )]
     async fn vyane_task_cancel(&self, arguments: JsonObject) -> Result<CallToolResult, McpError> {
