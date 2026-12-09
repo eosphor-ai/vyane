@@ -8,11 +8,11 @@ publication-order evidence updated by
 
 | Surface | Observed state |
 | --- | --- |
-| `Cargo.toml`, workspace package manifests and `Cargo.lock` | 18 workspace crates at `0.1.0`; member versions inherit the workspace version. |
+| `Cargo.toml`, workspace package manifests and `Cargo.lock` | 19 workspace crates at `0.1.0`; member versions inherit the workspace version. |
 | Remote Git tags / GitHub Releases | `v0.1.0` is the first source tag, cut on the commit that records that changelog section. No crates.io release is implied. Older tags are not invented. |
 | `docs/CHANGELOG.md` | `0.1.0 - 2026-10-23` plus a new empty `Unreleased` section. |
 | Roadmap v0.1–v0.4 headings | Implementation scope labels, not registry versions or release history. |
-| Publication preflight | The publication order now covers all 18 workspace crates, including `vyane-quota`, in dependency order. Offline regression exercises the real preflight with synthetic archives; real Cargo packaging remains unverified. |
+| Publication preflight | The publication order now covers all 19 workspace crates, including `vyane-quota` and `vyane-store`, in dependency order. Offline regression exercises the real preflight with synthetic archives; real Cargo packaging remains unverified. |
 | Registry distribution | Not established by a source build or GitHub release inventory. Do not recommend `cargo install vyane-cli` until the actual published artifact and ownership are verified. |
 
 Do not invent tags for older commits or claim that a source tag uploaded

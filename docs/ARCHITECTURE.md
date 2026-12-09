@@ -66,24 +66,29 @@ crates are listed; dev-dependencies are omitted.
 ```
  leaves     vyane-core      (types · traits · errors · env policy · workdir pin;
                              no orchestration runtime)
-            vyane-agent  ·  vyane-goal  ·  vyane-router  ·  vyane-quota
+            vyane-router  ·  vyane-quota
                             (no workspace dependency)
 
- core only  vyane-provider · vyane-protocol · vyane-harness · vyane-ledger
-            vyane-message  · vyane-task · vyane-kernel (traits only)
+ core only  vyane-store · vyane-provider · vyane-protocol · vyane-ledger
+            vyane-kernel (traits only)
                             (each ──▶ core and nothing else)
 
+ storage    vyane-task · vyane-agent · vyane-goal · vyane-message
+                           ──▶ store                                  (+ core)
+
  mid        vyane-config   ──▶ provider                               (+ core)
-            vyane-workflow ──▶ kernel                                 (+ core)
+            vyane-harness  ──▶ protocol                               (+ core)
+            vyane-workflow ──▶ kernel · router                        (+ core)
             vyane-broker   ──▶ agent · message · ledger               (+ core)
 
  facade     vyane-service  ──▶ agent · broker · config · goal · harness · kernel
-                               · ledger · message · protocol · router (+ core)
+                               · ledger · message · protocol · provider
+                               · router                               (+ core)
                 (config loading, selector resolution,
                  dispatch/broadcast/history/sessions/feedback/outcomes)
 
- front-end  vyane-mcp      ──▶ service · workflow                     (+ core)
-            vyane-cli      ──▶ every crate above except provider
+ front-end  vyane-mcp      ──▶ service · workflow · kernel · router   (+ core)
+            vyane-cli      ──▶ every crate above except provider and store
                 (assembler: CLI, REST API, workflow daemon, MCP launcher)
 ```
 
@@ -109,20 +114,21 @@ Two consequences:
 | `vyane-config` | `vyane-provider` | parse TOML, resolve profiles + failover chains → `BoundTarget` |
 | `vyane-provider` | — | provider registry, endpoints, auth styles, env-injection rules |
 | `vyane-protocol` | — | `ChatClient` over HTTP (OpenAI Chat / Responses, Anthropic Messages), including bounded non-streaming OpenAI Chat and Anthropic Messages typed tool turns, separately authorized turn paths for those two protocols, and the shared HTTP base validator and endpoint-routing digest |
-| `vyane-harness` | — | `Harness` wrapping coding CLIs, additive process-local execution context, pinned-workdir child handoff, process-group control, guarded native filesystem tools, a bounded native turn driver, and an in-process local JSON presence table separate from the message store |
+| `vyane-harness` | `vyane-protocol` | `Harness` wrapping coding CLIs, additive process-local execution context, pinned-workdir child handoff, process-group control, guarded native filesystem tools, a bounded native turn driver, and an in-process local JSON presence table separate from the message store |
 | `vyane-kernel` | — (traits only) | early execution identity, whole-chain capability admission, prepared dispatch, dispatch / broadcast / failover state machine |
 | `vyane-ledger` | — | JSONL `Ledger`, filesystem `SessionStore` with strict revisioned native-session snapshots/CAS transitions, cost table |
-| `vyane-task` | — | owner-qualified SQLite task lifecycle snapshots/events, revision + executor-epoch CAS, transactional schema migration |
+| `vyane-store` | — | resident SQLite engine shared by every same-process handle on one database file: `synchronous = FULL` WAL writer, bounded read-only reader pool, canonical path keys, and periodic at-rest path/permission rechecks |
+| `vyane-task` | `vyane-store` | owner-qualified SQLite task lifecycle snapshots/events, revision + executor-epoch CAS, transactional schema migration |
 | `vyane-quota` | — (independent leaf crate) | bounded, platform-neutral upstream quota snapshots through optional `QuotaConnector` adapters; no provider endpoint, credential loader, background task or routing action; connector error detail truncated to 1024 bytes |
-| `vyane-goal` | — (independent leaf crate) | owner-scoped SQLite goal snapshots plus immutable lifecycle/progress events; acceptance descriptors are data, not executable checks |
-| `vyane-agent` | — (independent leaf crate) | owner-scoped SQLite AgentRun queue and worker-topology truth, fenced two-stage recovery admission, non-serializable active permits and native execution scopes with atomic durable revalidation, bounded tree cancellation, and body-free outbox |
-| `vyane-message` | — (leaf crate; `vyane-core` only for the shared identifier rule) | owner-scoped SQLite message/delivery truth, fenced leases, external receipts, per-projector body-free outbox |
+| `vyane-goal` | `vyane-store` | owner-scoped SQLite goal snapshots plus immutable lifecycle/progress events; acceptance descriptors are data, not executable checks |
+| `vyane-agent` | `vyane-store` | owner-scoped SQLite AgentRun queue and worker-topology truth, fenced two-stage recovery admission, non-serializable active permits and native execution scopes with atomic durable revalidation, bounded tree cancellation, and body-free outbox |
+| `vyane-message` | `vyane-store` | owner-scoped SQLite message/delivery truth, fenced leases, external receipts, per-projector body-free outbox |
 | `vyane-broker` | `vyane-agent`, `vyane-message`, `vyane-ledger` | bounded owner-bound delivery pump, replay-safe adapter boundary, maintenance, body-free message/AgentRun EventLog projectors, and an explicit unwired resident library driver |
 | `vyane-router` | — (independent leaf crate; `serde` only) | target selection / routing policy |
-| `vyane-workflow` | `vyane-kernel` | declarative DAG execution, bounded source bundles, atomic journals, and explicit resume |
-| `vyane-service` | `vyane-agent`, `vyane-broker`, `vyane-config`, `vyane-goal`, `vyane-harness`, `vyane-kernel`, `vyane-ledger`, `vyane-message`, `vyane-protocol`, `vyane-router` | shared facade plus principal-derived `OwnerScopedService`, allowlisted run/session views, owner-scoped session control, explicit projection construction, the fresh-sessionless authority bridge, fixed-owner one-shot drivers, a paired in-process backend and its resident library supervisor; ordinary dispatch constructs none of the optional AgentRun components. When automatic routing omits a quota snapshot path, it reads `$XDG_STATE_HOME/aios/quota-snapshot.json` or `~/.local/state/aios/quota-snapshot.json` and may drop a busy subscription profile; a missing or unreadable file matches the unfiltered route, and a named target is not filtered. `vyane quota-snapshot` prints a read-only freshness view of that same file and does not change the filter. `vyane-quota` does not make that decision |
-| `vyane-mcp` | `vyane-service`, `vyane-workflow`, `rmcp` 3.3 | twelve base tools plus an object-safe workflow-control port; it owns no daemon descriptor or credential; stdio dual-era handshake keeps `initialize` on 2025-11-25 and advertises MCP 2026-07-28 through discovery |
-| `vyane-cli` | every other workspace crate except `vyane-provider` (reached through `vyane-config`), plus `axum` | assembler: CLI + bearer-authenticated loopback-only REST API + authenticated local workflow daemon + fifteen-tool MCP launcher with a verified daemon adapter. `vyane acp` is a separate stdio canned stub (`--stub` is optional and is the default) and does not load config, dispatch, or open storage |
+| `vyane-workflow` | `vyane-kernel`, `vyane-router` | declarative DAG execution, bounded source bundles, atomic journals, and explicit resume |
+| `vyane-service` | `vyane-agent`, `vyane-broker`, `vyane-config`, `vyane-goal`, `vyane-harness`, `vyane-kernel`, `vyane-ledger`, `vyane-message`, `vyane-protocol`, `vyane-provider`, `vyane-router` | shared facade plus principal-derived `OwnerScopedService`, allowlisted run/session views, owner-scoped session control, explicit projection construction, the fresh-sessionless authority bridge, fixed-owner one-shot drivers, a paired in-process backend and its resident library supervisor; ordinary dispatch constructs none of the optional AgentRun components. When automatic routing omits a quota snapshot path, it reads `$XDG_STATE_HOME/aios/quota-snapshot.json` or `~/.local/state/aios/quota-snapshot.json` and may drop a busy subscription profile; a missing or unreadable file matches the unfiltered route, and a named target is not filtered. `vyane quota-snapshot` prints a read-only freshness view of that same file and does not change the filter. `vyane-quota` does not make that decision |
+| `vyane-mcp` | `vyane-service`, `vyane-workflow`, `vyane-kernel`, `vyane-router`, `rmcp` 3.3 | thirteen base tools plus object-safe workflow-control and background-task ports; it owns no daemon descriptor or credential; stdio dual-era handshake keeps `initialize` on 2025-11-25 and advertises MCP 2026-07-28 through discovery |
+| `vyane-cli` | every other workspace crate except `vyane-provider` (reached through `vyane-config`) and `vyane-store` (reached through the store crates), plus `axum` | assembler: CLI + bearer-authenticated loopback-only REST API + authenticated local workflow daemon + nineteen-tool MCP launcher (13 base tools plus 3 workflow-control tools and 3 background-task tools) with a verified daemon adapter and a detached-task adapter whose cancel runs `vyane task cancel`. By default `vyane acp` is a separate stdio canned stub that does not load config, dispatch, or open storage; `--harness <id|auto>`, `VYANE_ACP_REAL=1`, or `VYANE_ACP_BACKEND=service` opt into the real backend, which loads config and dispatches through the service |
 
 `ChatClient::complete_turn` is an additive typed boundary. Its default fallback
 keeps text-only clients source-compatible but delegates only when the request

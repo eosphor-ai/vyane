@@ -15,19 +15,24 @@ Full provider setup, architecture and parity detail live in linked English guide
 | Locale | File | Content source | Review status |
 | --- | --- | --- | --- |
 | English | [README.md](../README.md) | Canonical | Source and command verification recorded in the PR |
-| 简体中文 | [README.zh-CN.md](../README.zh-CN.md) | English README | Machine-assisted draft; native-speaker review pending |
-| 日本語 | [README.ja.md](../README.ja.md) | English README | Machine-assisted draft; native-speaker review pending |
-| 한국어 | [README.ko.md](../README.ko.md) | English README | Machine-assisted draft; native-speaker review pending |
-| Español | [README.es.md](../README.es.md) | English README | Machine-assisted draft; native-speaker review pending |
-| Français | [README.fr.md](../README.fr.md) | English README | Machine-assisted draft; native-speaker review pending |
-| Deutsch | [README.de.md](../README.de.md) | English README | Machine-assisted draft; native-speaker review pending |
-| Português (Brasil) | [README.pt-BR.md](../README.pt-BR.md) | English README | Machine-assisted draft; native-speaker review pending |
+| 简体中文 | [README.zh-CN.md](../README.zh-CN.md) | English README | **Stale** (synchronized at `a409e89`; English changed since); machine-assisted draft; native-speaker review pending |
+| 日本語 | [README.ja.md](../README.ja.md) | English README | **Stale** (synchronized at `a409e89`; English changed since); machine-assisted draft; native-speaker review pending |
+| 한국어 | [README.ko.md](../README.ko.md) | English README | **Stale** (synchronized at `a409e89`; English changed since); machine-assisted draft; native-speaker review pending |
+| Español | [README.es.md](../README.es.md) | English README | **Stale** (synchronized at `a409e89`; English changed since); machine-assisted draft; native-speaker review pending |
+| Français | [README.fr.md](../README.fr.md) | English README | **Stale** (synchronized at `a409e89`; English changed since); machine-assisted draft; native-speaker review pending |
+| Deutsch | [README.de.md](../README.de.md) | English README | **Stale** (synchronized at `a409e89`; English changed since); machine-assisted draft; native-speaker review pending |
+| Português (Brasil) | [README.pt-BR.md](../README.pt-BR.md) | English README | **Stale** (synchronized at `a409e89`; English changed since); machine-assisted draft; native-speaker review pending |
 
 Each README records source baseline `a409e89`, workspace `0.1.0`, and update date
 2026-11-29. The baseline identifies the implementation whose facts were checked;
 the English text is the README in the same documentation revision. The source
 text hash in `translation-source.json` detects English text drift, not semantic
 accuracy. Git history identifies the exact English documentation revision.
+
+As of the English README at source baseline `3b092339` (2026-12-09), every
+translation is stale: each still describes `a409e89`, carries a stale notice at
+its top, and keeps the source hash it was synchronized with. A synchronized
+translation pass, then native review, is still needed.
 
 ## Update rules
 
