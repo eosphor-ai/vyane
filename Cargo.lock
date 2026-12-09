@@ -2823,6 +2823,7 @@ dependencies = [
  "thiserror",
  "uuid",
  "vyane-core",
+ "vyane-store",
 ]
 
 [[package]]
