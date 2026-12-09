@@ -114,6 +114,7 @@ fn params(target: &str, workdir: &Path, sandbox: Sandbox) -> DispatchParams {
         system: Default::default(),
         timeout_secs: Default::default(),
         labels: Default::default(),
+        effort: None,
     }
 }
 
@@ -804,6 +805,7 @@ fn task_params(
         system: system.map(str::to_owned),
         timeout_secs,
         labels: Vec::new(),
+        effort: None,
     }
 }
 

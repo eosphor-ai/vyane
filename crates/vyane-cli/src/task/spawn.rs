@@ -311,6 +311,7 @@ mod tests {
             config: None,
             target_snapshot: Vec::new(),
             capability_plan: None,
+            effort: None,
         });
 
         #[cfg(target_os = "linux")]
@@ -411,6 +412,7 @@ mod tests {
             config: None,
             target_snapshot: Vec::new(),
             capability_plan: None,
+            effort: None,
         });
         spawn_detached_with_executable(&paths, &envelope, &executable, Some(&pinned)).unwrap();
 
@@ -460,6 +462,7 @@ mod tests {
             config: None,
             target_snapshot: Vec::new(),
             capability_plan: None,
+            effort: None,
         });
 
         let error = spawn_detached_with_executable(

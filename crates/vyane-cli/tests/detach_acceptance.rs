@@ -603,6 +603,63 @@ async fn detached_auto_route_freezes_profile_effort_and_labels() {
     assert_eq!(records[0]["labels"]["routing.effort"], "low");
 }
 
+/// `--effort` survives the hand-off: a named target's worker applies the frozen
+/// level before comparing the parent's target snapshot, and an `auto` route
+/// replays it from the recorded routing labels.
+// MockServer-backed detached CLI fixtures use two workers so delayed or
+// concurrent wire paths stay schedulable under suite load.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detached_dispatch_carries_the_request_effort() {
+    let server = MockServer::start().await;
+    mock_openai_delayed(&server, "effort detached", Duration::ZERO).await;
+    let config_dir = common::private_tempdir();
+    let data_dir = common::private_tempdir();
+    let config = write_config(
+        &config_dir,
+        &format!(
+            "{}\n        [profiles.cheap.params]\n        effort = \"low\"\n",
+            auto_config_for(&server)
+        ),
+    );
+
+    for (target, effort) in [("cheap", "high"), ("auto", "xhigh")] {
+        let output = vyane()
+            .env("VYANE_CLI_TEST_KEY", "sk-test")
+            .env("VYANE_DATA_DIR", data_dir.path())
+            .arg("--config")
+            .arg(&config)
+            .args([
+                "dispatch", "hello", "--target", target, "--effort", effort, "--detach",
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let id = String::from_utf8(output)
+            .expect("utf8 id")
+            .trim()
+            .to_string();
+        let status = poll_until_terminal(data_dir.path(), &id, Duration::from_secs(15));
+        assert_eq!(status["state"], "succeeded", "{target}: {status}");
+    }
+
+    let requests = server.received_requests().await.expect("received requests");
+    let efforts = requests
+        .iter()
+        .map(|request| {
+            let body: Value = serde_json::from_slice(&request.body).expect("request json");
+            body["reasoning_effort"].clone()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(efforts, [json!("high"), json!("xhigh")]);
+
+    let records = ledger_records(data_dir.path());
+    assert_eq!(records.len(), 2);
+    assert!(records[0]["labels"].get("routing.effort").is_none());
+    assert_eq!(records[1]["labels"]["routing.effort"], "xhigh");
+}
+
 /// `--detach` with the task on standard input: the submitter reads it, freezes
 /// it into the private request envelope, and the worker runs that exact text
 /// against the target the `--provider`/`--model` spelling resolved to. The

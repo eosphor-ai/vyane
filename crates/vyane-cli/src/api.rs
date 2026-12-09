@@ -44,12 +44,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use vyane_core::text::lower_hex;
-use vyane_core::{CancellationToken, ErrorKind, RunStatus, Sandbox, VyaneError};
+use vyane_core::{CancellationToken, Effort, ErrorKind, RunStatus, Sandbox, VyaneError};
 use vyane_kernel::{DispatchOutcome, StreamDispatchEvent};
 use vyane_service::{
     BroadcastParams, DispatchParams, FeedbackList, FeedbackView, GoalNextActionView, GoalReadError,
     GoalReadService, HistoryFilter, OutcomeReport, OwnerContext, OwnerScopedService, RunView,
-    SessionView, VyaneService, parse_labels,
+    SessionView, UnsupportedRequestEffort, VyaneService, parse_labels,
 };
 use vyane_task::{
     ControllerRef, FailureCode, NewTask, SqliteTaskStore, TaskKind, TaskOrigin, TaskQuery,
@@ -1429,6 +1429,10 @@ pub struct DispatchRequest {
     /// Each entry is a `key=value` label, matching `--label` on the CLI.
     #[serde(default)]
     pub labels: Option<Vec<String>>,
+    /// Optional reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`)
+    /// that overrides the profile default, matching `--effort` on the CLI.
+    #[serde(default)]
+    pub effort: Option<String>,
 }
 
 /// Body for `POST /v1/broadcast`. Like [`DispatchRequest`] but `targets` is a
@@ -1448,6 +1452,10 @@ pub struct BroadcastRequest {
     pub timeout_secs: Option<u64>,
     #[serde(default)]
     pub labels: Option<Vec<String>>,
+    /// Optional reasoning effort applied to every target, matching
+    /// `vyane broadcast --effort`.
+    #[serde(default)]
+    pub effort: Option<String>,
 }
 
 /// Query params for `GET /v1/runs`.
@@ -1633,6 +1641,10 @@ impl ApiError {
     /// generic message reaches the client to avoid leaking internal paths,
     /// endpoint URLs, or secret-resolution details.
     fn from_service_error(e: anyhow::Error) -> Self {
+        // A per-request effort refusal names only the harness and levels.
+        if let Some(refusal) = e.downcast_ref::<UnsupportedRequestEffort>() {
+            return Self::bad_request(refusal.message());
+        }
         let msg = e.to_string();
         let display = format!("{e:#}");
         eprintln!(
@@ -2113,6 +2125,7 @@ async fn dispatch(
     Json(req): Json<DispatchRequest>,
 ) -> Result<Json<DispatchResponse>, ApiError> {
     let sandbox = parse_sandbox(req.sandbox.as_deref())?;
+    let effort = parse_effort(req.effort.as_deref())?;
     let labels = req.labels.unwrap_or_default();
     // Validate label shape up front (mirrors the CLI's input-phase check) so a
     // malformed `key=value` is rejected before any dispatch work begins.
@@ -2133,6 +2146,7 @@ async fn dispatch(
         system: req.system,
         timeout_secs: req.timeout_secs,
         labels,
+        effort,
     };
 
     // v1: a fresh, never-cancelled token. Timeout-to-cancel wiring is a future
@@ -2193,6 +2207,7 @@ async fn dispatch_stream(
     Json(req): Json<DispatchRequest>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>, ApiError> {
     let sandbox = parse_sandbox(req.sandbox.as_deref())?;
+    let effort = parse_effort(req.effort.as_deref())?;
     let labels = req.labels.unwrap_or_default();
     let _ = parse_labels(labels.clone()).map_err(|error| {
         eprintln!(
@@ -2218,6 +2233,7 @@ async fn dispatch_stream(
         system: req.system.clone(),
         timeout_secs: req.timeout_secs,
         labels: labels.clone(),
+        effort,
     };
     let mut task = vyane_service::build_task_spec(
         req.task,
@@ -2235,16 +2251,23 @@ async fn dispatch_stream(
         ApiError::bad_request("invalid dispatch request")
     })?;
     validate_external_task_labels(&task)?;
-    let plan = state
-        .service
-        .plan_dispatch(&selector, &mut task)
-        .map_err(|error| {
-            eprintln!(
-                "{}",
-                crate::output::format_stream_route_error_line(&format!("{error:#}"))
-            );
-            ApiError::bad_request("invalid dispatch request")
-        })?;
+    let plan = vyane_service::plan_dispatch_with_effort(
+        state.service.config(),
+        &selector,
+        &mut task,
+        None,
+        effort,
+    )
+    .map_err(|error| {
+        if let Some(refusal) = error.downcast_ref::<UnsupportedRequestEffort>() {
+            return ApiError::bad_request(refusal.message());
+        }
+        eprintln!(
+            "{}",
+            crate::output::format_stream_route_error_line(&format!("{error:#}"))
+        );
+        ApiError::bad_request("invalid dispatch request")
+    })?;
     let bound = streamable_bound(&plan.chain, false)?;
 
     let cancel = CancellationToken::new();
@@ -2385,6 +2408,7 @@ async fn broadcast(
     Json(req): Json<BroadcastRequest>,
 ) -> Result<Json<ItemsEnvelope<BroadcastItem>>, ApiError> {
     let sandbox = parse_sandbox(req.sandbox.as_deref())?;
+    let effort = parse_effort(req.effort.as_deref())?;
     let labels = req.labels.unwrap_or_default();
     let _ = parse_labels(labels.clone()).map_err(|error| {
         eprintln!(
@@ -2402,6 +2426,7 @@ async fn broadcast(
         system: req.system,
         timeout_secs: req.timeout_secs,
         labels,
+        effort,
     };
 
     let cancel = CancellationToken::new();
@@ -2677,6 +2702,7 @@ async fn submit_task(
     Json(req): Json<DispatchRequest>,
 ) -> Result<(StatusCode, Json<TaskEntry>), ApiError> {
     let sandbox = parse_sandbox(req.sandbox.as_deref())?;
+    let effort = parse_effort(req.effort.as_deref())?;
     let labels = req.labels.unwrap_or_default();
     let _ = parse_labels(labels.clone()).map_err(|error| {
         eprintln!(
@@ -2695,6 +2721,7 @@ async fn submit_task(
         system: req.system,
         timeout_secs: req.timeout_secs,
         labels,
+        effort,
     };
     // Resolve and validate before any caller-controlled target string enters
     // durable metadata. This also turns `auto` into the selected profile key.
@@ -2704,10 +2731,14 @@ async fn submit_task(
         .map_err(ApiError::from_service_error)?;
     vyane_service::validate_user_routing_labels(&task.labels)
         .map_err(ApiError::from_service_error)?;
-    let plan = state
-        .service
-        .plan_dispatch(&params.target, &mut task)
-        .map_err(ApiError::from_service_error)?;
+    let plan = vyane_service::plan_dispatch_with_effort(
+        state.service.config(),
+        &params.target,
+        &mut task,
+        None,
+        params.effort,
+    )
+    .map_err(ApiError::from_service_error)?;
     state
         .service
         .validate_dispatch_admission(&task, &plan.chain)
@@ -2850,6 +2881,17 @@ fn parse_sandbox(raw: Option<&str>) -> Result<Sandbox, ApiError> {
             "unknown sandbox `{other}` (expected read_only, write, or full)"
         ))),
     }
+}
+
+/// Parse an optional request effort with [`Effort`]'s `FromStr`. A rejected
+/// value gets the fixed parser message and is never echoed.
+fn parse_effort(raw: Option<&str>) -> Result<Option<Effort>, ApiError> {
+    raw.map(|value| {
+        value
+            .parse::<Effort>()
+            .map_err(|error| ApiError::bad_request(error.to_string()))
+    })
+    .transpose()
 }
 
 /// Parse a run-status filter string with the shared service parser. A
@@ -3248,6 +3290,7 @@ mod tests {
             system: None,
             timeout_secs: None,
             labels: None,
+            effort: None,
         }
     }
 
@@ -4593,6 +4636,7 @@ mod tests {
                 system: None,
                 timeout_secs: None,
                 labels: None,
+                effort: None,
             }),
         )
         .await
@@ -5449,6 +5493,114 @@ mod tests {
             .unwrap();
         assert_eq!(asynchronous.status(), StatusCode::BAD_REQUEST);
         assert!(supervisor.list_rest_tasks().await.unwrap().is_empty());
+    }
+
+    fn codex_harness_test_service(data_dir: &FsPath) -> VyaneService {
+        let mut providers = ProviderRegistry::new();
+        providers.insert(
+            "test-provider",
+            Provider {
+                base_url: "https://api.example.test".into(),
+                api_key_env: None,
+                auth_style: AuthStyle::Bearer,
+                protocol: Protocol::OpenaiChat,
+                default_model: Some(ModelId::new("test-model")),
+                extra: Default::default(),
+                env_inject: Default::default(),
+            },
+        );
+        VyaneService::from_loaded_with_paths(
+            vyane_service::LoadedConfig {
+                config: vyane_config::ResolvedConfig {
+                    providers,
+                    profiles: std::collections::BTreeMap::from([(
+                        "codex".into(),
+                        ProfilePatch {
+                            provider: Some("test-provider".into()),
+                            protocol: Some(Protocol::OpenaiChat),
+                            harness: Some("codex-cli".into()),
+                            model: Some(ModelId::new("test-model")),
+                            ..Default::default()
+                        },
+                    )]),
+                    native_permission_ceilings: Vec::new(),
+                    harness_permission_ceilings: Vec::new(),
+                    model_rates: Default::default(),
+                },
+                files: Vec::new(),
+                secrets: std::collections::BTreeMap::new(),
+            },
+            vyane_service::StoragePaths::from_data_dir(data_dir),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn request_effort_is_validated_and_unmappable_levels_are_a_400_before_any_work() {
+        const CANARY: &str = "EFFORT-CANARY-VALUE";
+        let (_directory, supervisor) = temp_supervisor().await;
+        let service_directory = crate::test_support::private_tempdir();
+        let app = router_from_parts(
+            codex_harness_test_service(service_directory.path()),
+            supervisor.clone(),
+            API_TOKEN,
+        )
+        .unwrap();
+        let post = |uri: &str, body: String| {
+            axum::http::Request::post(uri)
+                .header("content-type", "application/json")
+                .header("host", "127.0.0.1:9721")
+                .header("authorization", format!("Bearer {API_TOKEN}"))
+                .body(axum::body::Body::from(body))
+                .unwrap()
+        };
+        let refusal = vyane_core::HarnessKind::CodexCli.unsupported_effort_message(Effort::Max);
+
+        for uri in ["/v1/dispatch", "/v1/dispatch/stream", "/v1/tasks"] {
+            let response = app
+                .clone()
+                .oneshot(post(
+                    uri,
+                    r#"{"task":"hello","target":"codex","effort":"max"}"#.into(),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(response_json(response).await["error"], refusal, "{uri}");
+
+            let response = app
+                .clone()
+                .oneshot(post(
+                    uri,
+                    format!(r#"{{"task":"hello","target":"codex","effort":"{CANARY}"}}"#),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+            let body = response_json(response).await;
+            assert_eq!(
+                body["error"], "effort must be one of low, medium, high, xhigh, max",
+                "{uri}"
+            );
+            assert!(!body.to_string().contains(CANARY), "{uri}");
+        }
+
+        let response = app
+            .clone()
+            .oneshot(post(
+                "/v1/broadcast",
+                format!(r#"{{"task":"hello","targets":"codex","effort":"{CANARY}"}}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!response_json(response).await.to_string().contains(CANARY));
+
+        assert!(supervisor.list_rest_tasks().await.unwrap().is_empty());
+        assert!(
+            !service_directory.path().join("ledger.jsonl").exists(),
+            "a refused request must not reach the run ledger"
+        );
     }
 
     #[tokio::test]

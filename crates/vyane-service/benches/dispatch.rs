@@ -97,6 +97,7 @@ fn bench_dispatch(c: &mut Criterion) {
         system: None,
         timeout_secs: None,
         labels: Vec::new(),
+        effort: None,
     };
     let first = rt
         .block_on(service.dispatch(params(), CancellationToken::new()))

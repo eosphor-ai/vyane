@@ -581,6 +581,7 @@ async fn continuity_execute(
                     "source=goal-continuity".into(),
                     format!("continuity_step={}", approval.step_id),
                 ],
+                effort: None,
             },
             cancel,
         )

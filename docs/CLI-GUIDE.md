@@ -15,11 +15,15 @@ exposes a different subset of operations; they are not interchangeable:
 | **REST API** | `vyane serve --addr 127.0.0.1:9721` | programmatic access from any HTTP client |
 | **MCP** | `vyane mcp` (or `vyane mcp --http 127.0.0.1:8765`) | let other agents (Claude, Codex, …) call vyane as a tool over stdio or loopback HTTP |
 
-The production CLI MCP surface contains sixteen tools: dispatch, broadcast,
-`vyane_roundtable`, `vyane_collaborate`, `vyane_decompose`, history, sessions, session inspect, `vyane_route`, `vyane_check`,
-`vyane_workflow_plan`, `vyane_feedback`, `vyane_outcomes`, and authenticated
-durable workflow submit/status/cancel. The library's base server contains thirteen
-tools; only submit/status/cancel require an injected control port.
+The production CLI MCP surface (`vyane mcp`, over stdio or `--http`) contains
+nineteen tools: dispatch, broadcast, `vyane_roundtable`, `vyane_collaborate`,
+`vyane_decompose`, history, sessions, session inspect, `vyane_route`,
+`vyane_check`, `vyane_workflow_plan`, `vyane_feedback`, `vyane_outcomes`,
+authenticated durable workflow submit/status/cancel, and background task
+list/status/cancel. The library's base server (`VyaneMcpServer::new`, also
+used by `run_stdio` and `run_http`) contains thirteen tools; workflow
+submit/status/cancel and the three task tools each require an injected control
+port, so `with_workflow_control` alone exposes sixteen.
 `vyane_collaborate` is described under [Bounded collaboration](#bounded-collaboration).
 `vyane_roundtable` runs `RoundtableRunner` over two to eight `id=provider/model[@role]`
 targets (`task`, `targets`, optional `max_rounds` 1–8, optional `converge_threshold`),
@@ -56,6 +60,42 @@ the caller id, lifecycle state, and a closed failure code. Explicit step
 workdirs and sandboxes above read-only are rejected before daemon contact. This is durable
 workflow control, not general task, board, collaboration, or multi-principal
 MCP parity.
+
+`vyane_task_list`, `vyane_task_status` (`id`), and `vyane_task_cancel` (`id`)
+manage this host's detached dispatch tasks, the ones `vyane dispatch --detach`
+starts and `vyane task` lists. They see only the local owner's detached
+dispatch rows: another owner's task, a REST task, or a workflow row is
+`not_found`. `id` must be a canonical lowercase UUID. A task view has the same
+fields as a REST `/v1/tasks` entry (`id`, `task_digest`, `target`, `state`,
+timestamps, `revision`, `ledger_run_id`, `failure_code`, `persistence`) and never
+the task text, paths, or raw errors. Reads use the same reconciliation as
+`vyane task status` and never create the task database. `vyane_task_list`
+returns `{ items, truncated }`: at most `limit` tasks (1 through 200, default
+50), newest first, with `truncated` true when older tasks exist. Cancel runs
+`vyane task cancel <id>` as a child process, so it takes the same
+identity-verified path, and stops that child if it has not finished within 60
+seconds (the tool then returns `unavailable`). It returns `{ confirmed, task }`
+with the task as stored afterwards; `confirmed` is true when that state is
+`cancelled` or `interrupted`, and false otherwise, for example when the task
+had already finished or the cancel path refused to signal a worker it could
+not verify. `confirmed` reports the stored task state, not proof that every
+process has exited; `vyane task cancel` itself reports when process cleanup
+could not be completed.
+
+These three tools exist only on the `vyane mcp` server, stdio or `--http`;
+`VyaneMcpServer::new` and other embedders do not get them unless they inject
+their own port. Cancel is not limited to marking metadata: like
+`vyane task cancel`, it signals the detached worker's process group, and its
+nested harness, after verifying their recorded identity. Anyone who can call
+the server can therefore stop your detached runs. Over stdio that is the
+client that started the server; `vyane mcp --http` without `--bearer-env`
+lets any local process that can reach the loopback port do it, so set a
+bearer token when other local users or programs are not trusted.
+
+`vyane_dispatch` and `vyane_broadcast` take an optional `effort`; see
+[Reasoning effort levels](#reasoning-effort-levels). An unsupported level for a
+single named CLI harness target returns `invalid_argument` with the fixed
+message `effort level is not supported by the target harness`.
 
 ## Task input and target shortcuts
 
@@ -343,7 +383,7 @@ vyane mcp-smoke --json --tool-limit 2 --timeout 10
 
 `--timeout` is the client read timeout in seconds. The default is 10.
 `--tool-limit` is how many tool names to keep after sorting them. The default
-is 16, matching all 16 tools advertised by `vyane mcp`. A limit of zero or less
+is 19, matching all 19 tools advertised by `vyane mcp`. A limit of zero or less
 keeps an empty `tools` list; `tool_count` is still the number of names the
 server advertised. `--json` prints one JSON object for scripts.
 
@@ -356,7 +396,7 @@ With `--tool-limit 2` the shape is:
 {
   "status": "success",
   "transport": "stdio",
-  "tool_count": 16,
+  "tool_count": 19,
   "tools": [
     "vyane_broadcast",
     "vyane_check"
@@ -368,7 +408,7 @@ With `--tool-limit 2` the shape is:
 `elapsed_ms` varies from run to run. Without `--json` the same result prints:
 
 ```text
-MCP stdio smoke OK: 16 tool(s), 40ms
+MCP stdio smoke OK: 19 tool(s), 40ms
   vyane_broadcast, vyane_check
 ```
 
@@ -1006,6 +1046,13 @@ support:
 | `POST` | `/v1/webhooks/:source` | opt-in HMAC-SHA256 signed webhook intake (`--webhook-secret-env NAME`) |
 | `GET` | `/v1/webhooks` | opt-in Bearer-protected list of accepted webhook metadata (`--webhook-secret-env NAME`) |
 
+The `POST /v1/dispatch`, `/v1/dispatch/stream`, `/v1/tasks`, and `/v1/broadcast`
+bodies take an optional `effort` (`low`, `medium`, `high`, `xhigh`, or `max`);
+see [Reasoning effort levels](#reasoning-effort-levels). Any other value is a
+`400` with a fixed message that does not repeat it. A single named CLI harness
+target that cannot map the level is a `400` naming the harness, the level, and
+the supported levels, returned before anything runs or any task row exists.
+
 ### Layered decomposition (`POST /v1/decompose`)
 
 `POST /v1/decompose` sits behind the existing `vyane serve` bearer-token,
@@ -1472,6 +1519,32 @@ extended thinking uses a thinking budget: `low` 1024, `medium` 4096,
 `high` 8192 and `xhigh` 16384 tokens, and `max` takes the largest budget
 below the request's `max_output_tokens` (at most 32768). Gemini uses the same
 fixed budgets, with `max` at 24576.
+
+### Per-request effort
+
+`vyane dispatch --effort <LEVEL>` and `vyane broadcast --effort <LEVEL>` (MCP
+and REST `effort`) set the level for one request. It replaces the profile's
+`effort` on every leg of the chain, and for `--target auto` it becomes the route
+effort (recorded as `routing.effort`). Without it, nothing changes.
+
+- A non-`auto` target that resolves to exactly one CLI harness target is
+  checked before anything is spawned. If that harness maps no effort, or maps
+  effort but not this level, the request is refused: the CLI exits 2, REST
+  returns `400`, and MCP returns `invalid_argument`. Unlike a profile effort,
+  an explicit level is never silently dropped on a single target.
+- `auto` routes, failover chains, and every broadcast target are not checked up
+  front; the rules above apply to each leg. A leg whose harness maps no effort
+  drops the level with a warning, a primary outside its harness's levels fails
+  the dispatch (for broadcast, only that target's item), and such a fallback is
+  skipped.
+- Direct HTTP targets accept every level, mapped as described above.
+- `--detach` passes the level to the worker, which applies it before comparing
+  the parent's target snapshot.
+
+```sh
+vyane dispatch --target review --effort high "fix the parser"
+vyane broadcast --targets review,second --effort medium "summarize"
+```
 
 ## Smart routing
 

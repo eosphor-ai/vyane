@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use vyane_config::caller_exclusion::{CallerEndpointConfig, effective_exclusions};
 use vyane_config::{RawFailoverElement, ResolvedConfig};
-use vyane_core::{BoundTarget, Effort, TaskSpec};
+use vyane_core::{BoundTarget, Effort, EffortSupport, TaskSpec};
 use vyane_router::{
     ComplexitySignals, RouteDecision, RouteEffort, RoutePreferenceTable, RouteTargetPreference,
     effort_for_tier,
@@ -142,6 +142,104 @@ pub fn plan_dispatch_with(
         chain,
         route: Some(route),
     })
+}
+
+/// Same as [`plan_dispatch_with`], with an optional explicit per-request
+/// effort level that overrides the profile default.
+///
+/// `None` is exactly [`plan_dispatch_with`]. With a level:
+///
+/// - `auto` routes with that level as the route effort, so every failover leg
+///   of the selected profile carries it and the decision records it as
+///   `routing.effort`. The harness is not known before routing, so kernel
+///   admission decides per leg.
+/// - Any other selector resolves the chain and then calls
+///   [`apply_request_effort`]: every leg carries the level, and a chain of one
+///   named CLI harness target that cannot map it is refused here with
+///   [`UnsupportedRequestEffort`], before anything is spawned.
+pub fn plan_dispatch_with_effort(
+    loaded: &LoadedConfig,
+    selector: &str,
+    task: &mut TaskSpec,
+    quota_snapshot: Option<&Path>,
+    effort: Option<Effort>,
+) -> Result<DispatchPlan> {
+    let Some(effort) = effort else {
+        return plan_dispatch_with(loaded, selector, task, quota_snapshot);
+    };
+    if selector.eq_ignore_ascii_case("auto") {
+        // `routing.effort` is the router's explicit-effort input. User labels
+        // cannot set it (`validate_user_routing_labels` runs before planning),
+        // so only this typed request field reaches it.
+        task.labels
+            .insert("routing.effort".into(), effort.as_str().into());
+        return plan_dispatch_with(loaded, selector, task, quota_snapshot);
+    }
+    let mut plan = plan_dispatch_with(loaded, selector, task, quota_snapshot)?;
+    apply_request_effort(&mut plan.chain, effort)?;
+    Ok(plan)
+}
+
+/// An explicit per-request effort that the single named CLI harness target
+/// cannot map.
+///
+/// The message comes from [`vyane_core::HarnessKind::unsupported_effort_message`]:
+/// it names the harness, the requested level and the supported levels, and
+/// never a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsupportedRequestEffort {
+    message: String,
+}
+
+impl UnsupportedRequestEffort {
+    /// The refusal text (harness, requested level, supported levels).
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl std::fmt::Display for UnsupportedRequestEffort {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for UnsupportedRequestEffort {}
+
+/// Override every leg's effort with an explicit per-request level.
+///
+/// No leg is checked: kernel admission still drops the level, with a warning,
+/// on a harness that maps no effort, refuses a primary whose harness maps
+/// effort but not this level, and skips such a fallback. Broadcast uses this
+/// for each target's chain.
+pub fn override_chain_effort(chain: &mut [BoundTarget], effort: Effort) {
+    for bound in chain {
+        bound.params.effort = Some(effort);
+    }
+}
+
+/// Apply an explicit per-request effort to a resolved, non-`auto` chain.
+///
+/// Every leg carries `effort`. When the chain is exactly one target on a
+/// named CLI harness, a level that harness cannot map, either because it maps
+/// no effort at all or because the level is outside its set, is refused with
+/// [`UnsupportedRequestEffort`]. A failover chain is passed through to kernel
+/// admission (see [`override_chain_effort`]). Direct HTTP targets have no
+/// harness and accept every level.
+pub fn apply_request_effort(chain: &mut [BoundTarget], effort: Effort) -> Result<()> {
+    override_chain_effort(chain, effort);
+    if let [bound] = chain
+        && let Some(harness) = bound.target.harness.as_ref()
+        && harness.is_known_cli()
+        && harness.effort_support(effort) != EffortSupport::Supported
+    {
+        return Err(UnsupportedRequestEffort {
+            message: harness.unsupported_effort_message(effort),
+        }
+        .into());
+    }
+    Ok(())
 }
 
 /// Caller self-dispatch exclusion policy applied during automatic routing.

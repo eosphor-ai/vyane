@@ -411,6 +411,7 @@ impl DaemonAgentHost {
                 system: request.system.clone(),
                 timeout_secs: Some(timeout_seconds),
                 labels: request.labels.clone(),
+                effort: None,
             })
             .map_err(|_| AgentApiError::bad_request())?;
         let target_snapshot = prepared

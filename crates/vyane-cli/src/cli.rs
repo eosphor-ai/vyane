@@ -172,12 +172,12 @@ pub struct McpSmokeArgs {
     )]
     pub timeout: f64,
 
-    /// Maximum tool names to print (default: 16).
+    /// Maximum tool names to print (default: 19).
     #[arg(
         long,
         value_name = "N",
         allow_negative_numbers = true,
-        default_value_t = 16
+        default_value_t = 19
     )]
     pub tool_limit: i64,
 
@@ -1761,6 +1761,12 @@ pub struct DispatchArgs {
     /// snapshot keeps the unfiltered route.
     #[arg(long, value_name = "PATH")]
     pub quota_snapshot: Option<PathBuf>,
+    /// Reasoning effort for this run (low, medium, high, xhigh, or max),
+    /// overriding the profile default. A single named target whose harness
+    /// cannot map the level is refused before anything is spawned; `auto` and
+    /// failover legs follow the profile effort rules.
+    #[arg(long, value_name = "LEVEL")]
+    pub effort: Option<vyane_core::Effort>,
     /// Opt in to dispatching a single explicitly named target whose harness is
     /// explicit-only (`opencode`, `cursor-cli`, `grok-build`, `kimi-code`,
     /// `codebuddy`, `agy`). Rejected for `--target auto`, failover chains, and
@@ -1826,6 +1832,9 @@ pub struct BroadcastArgs {
     /// Label to store on each run record; repeatable as key=value.
     #[arg(long, value_name = "k=v")]
     pub label: Vec<String>,
+    /// Reasoning effort for every target (low, medium, high, xhigh, or max), overriding profile defaults; each target follows the profile effort rules.
+    #[arg(long, value_name = "LEVEL")]
+    pub effort: Option<vyane_core::Effort>,
     /// Emit machine-readable JSON.
     #[arg(long)]
     pub json: bool,
@@ -2678,7 +2687,7 @@ mod tests {
             panic!("expected mcp-smoke");
         };
         assert_eq!(args.timeout, 10.0);
-        assert_eq!(args.tool_limit, 16);
+        assert_eq!(args.tool_limit, 19);
         assert!(!args.json);
 
         let parsed = Cli::try_parse_from([

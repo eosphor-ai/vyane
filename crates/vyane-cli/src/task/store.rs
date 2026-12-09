@@ -149,6 +149,11 @@ pub struct JobSpec {
     /// evidence; no process-local directory handle is serialized here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capability_plan: Option<CapabilityPlanSnapshot>,
+    /// Explicit `--effort` for a named (non-`auto`) target. The worker applies
+    /// it to the re-resolved chain before comparing `target_snapshot`; an
+    /// `auto` route replays its effort from the recorded routing labels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
 }
 
 /// One-shot request transport from a detached parent to its worker.
@@ -774,6 +779,7 @@ mod tests {
             config: None,
             target_snapshot: Vec::new(),
             capability_plan: None,
+            effort: None,
         }
     }
 
@@ -1185,6 +1191,7 @@ mod tests {
             config: None,
             target_snapshot: Vec::new(),
             capability_plan: None,
+            effort: None,
         };
         stale.write_job(&job).unwrap();
 
