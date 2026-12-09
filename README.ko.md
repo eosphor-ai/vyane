@@ -6,6 +6,8 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md) · [Français](README.fr.md) · [Deutsch](README.de.md) · [Português (Brasil)](README.pt-BR.md)
 
+> **Stale translation.** This page was last synchronized with the English README at source baseline `a409e89` (2026-11-29). The [English README](README.md) has changed since then and is authoritative; read it for current facts. See [translation status](docs/TRANSLATING.md).
+
 여러 코딩 에이전트나 모델 제공자를 사용하는 개발자를 위한 도구입니다. 실행 대상에 이름을 붙이고, 하나 또는 여러 대상에 작업을 보내고, 결과와 시도 기록을 함께 보관할 수 있습니다. 코딩 작업에는 Claude Code나 Codex CLI를 사용하고, 텍스트 응답은 모델 API를 직접 호출해 받을 수 있습니다.
 
 > **개발 초기 단계입니다.** 18개 크레이트 Rust 워크스페이스(`0.1.0`, MSRV Rust 1.88, MIT OR Apache-2.0)의 소스 설치만 제공하며 API가 불안정합니다. 일부 기능은 부분 구현 상태이거나 CLI에 연결되지 않은 라이브러리 모듈이거나 아직 없습니다. 네이티브 세션 재개와 재시작 후 자동 재실행은 미완성입니다. [현재 제약](docs/PROJECT-STATUS.md)을 확인하세요.

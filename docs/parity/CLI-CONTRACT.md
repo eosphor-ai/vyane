@@ -1,6 +1,6 @@
 # CLI help and exit-code snapshots
 
-`crates/vyane-cli/tests/cli_contract.rs` invokes the real `vyane` binary and
+`crates/vyane-cli/tests/integration/cli_contract.rs` invokes the real `vyane` binary and
 compares complete stdout, stderr and numeric exit codes with the checked-in
 `tests/fixtures/cli-contract.json` fixture. Run it with:
 
