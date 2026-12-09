@@ -51,6 +51,7 @@ use chrono::{DateTime, Datelike, TimeZone, Utc};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 use vyane_core::error::{ErrorKind, Result, VyaneError};
+use vyane_core::text::{lower_hex, sha256_hex};
 
 /// Directory name, next to the live ledger, that holds monthly archives.
 pub const ARCHIVE_DIR_NAME: &str = "history-archive";
@@ -1221,23 +1222,9 @@ fn sha256_file(path: &Path) -> Result<String> {
                 }
                 hasher.update(&buf[..n]);
             }
-            Ok(hex_encode(&hasher.finalize()))
+            Ok(lower_hex(&hasher.finalize()))
         }
     }
-}
-
-fn sha256_hex(data: &[u8]) -> String {
-    hex_encode(&Sha256::digest(data))
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(char::from(HEX[usize::from(byte >> 4)]));
-        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    out
 }
 
 fn len_u64(bytes: &[u8]) -> Result<u64> {

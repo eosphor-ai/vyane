@@ -1,5 +1,4 @@
 use std::fmt;
-use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,12 +7,13 @@ use reqwest::{RequestBuilder, Response, StatusCode, Url};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sha2::{Digest as _, Sha256};
+use vyane_core::text::lower_hex;
 use vyane_core::{
     AuthStyle, CancellationToken, Endpoint, ErrorKind, NativeExecutionAuthority, NativeSideEffect,
     Result, VyaneError,
 };
 
-use crate::retry::{RetryConfig, RetryDecision};
+use crate::retry::RetryConfig;
 
 /// Reqwest's connect timeout. Request timeouts are caller supplied through
 /// [`ClientOptions::request_timeout`] or disabled when unset.
@@ -572,7 +572,7 @@ pub fn endpoint_routing_digest(base: &str) -> Result<String> {
         digest.update(u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
         digest.update(field);
     }
-    Ok(format!("{:x}", digest.finalize()))
+    Ok(lower_hex(&digest.finalize()))
 }
 
 fn canonical_base_path(url: &Url) -> Result<String> {
@@ -680,33 +680,6 @@ fn join_url(base: &str, path: &str) -> Result<Url> {
     }
 
     Ok(url)
-}
-
-#[allow(dead_code)]
-pub(crate) async fn retry_with_policy<T, Fut, Op>(
-    retry: &RetryConfig,
-    mut operation: Op,
-) -> Result<T>
-where
-    Fut: Future<Output = Result<T>>,
-    Op: FnMut(u32) -> Fut,
-{
-    let mut last = None;
-    for attempt in 1..=retry.max_attempts() {
-        match operation(attempt).await {
-            Ok(value) => return Ok(value),
-            Err(error) => {
-                let decision = retry.decision_for(attempt, error.kind);
-                if let RetryDecision::Retry(delay) = decision {
-                    last = Some(error);
-                    retry.sleep(delay).await;
-                    continue;
-                }
-                return Err(error);
-            }
-        }
-    }
-    Err(last.unwrap_or_else(|| VyaneError::new(ErrorKind::Other, "retry loop exited empty")))
 }
 
 #[cfg(test)]

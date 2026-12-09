@@ -31,6 +31,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use uuid::Uuid;
+use vyane_core::text::redact_credentials as redact;
 
 use super::CancelGate;
 
@@ -40,7 +41,6 @@ const REJECT_OPTION_ID: &str = "reject-once";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_TIMEOUT_MS: u64 = 600_000;
 const RAW_INPUT_CHARS: usize = 200;
-const REDACTED: &str = "[redacted]";
 
 /// Read from the environment once, when the shell starts.
 pub(crate) const MODE_VAR: &str = "VYANE_ACP_PERMISSION";
@@ -349,144 +349,11 @@ pub(crate) fn denied_update(session_id: &str, tool: &ToolCall<'_>, reason: DenyR
     )
 }
 
-const SECRET_PREFIXES: &[&str] = &[
-    "sk-",
-    "sk_",
-    "pk_",
-    "rk_",
-    "ghp_",
-    "gho_",
-    "ghu_",
-    "ghs_",
-    "ghr_",
-    "github_pat_",
-    "xoxb-",
-    "xoxp-",
-    "xoxa-",
-    "xoxs-",
-    "glpat-",
-    "hf_",
-    "npm_",
-    "AKIA",
-    "ASIA",
-    "AIza",
-    "eyJ",
-];
-const SECRET_KEY_SUFFIXES: &[&str] = &[
-    "password",
-    "passwd",
-    "secret",
-    "token",
-    "apikey",
-    "privatekey",
-    "accesskey",
-    "authorization",
-    "credential",
-    "credentials",
-    "bearer",
-];
-
-/// Mask text that looks like a key or token: known credential prefixes, long
-/// mixed letter and digit runs, and the value after a name such as `password`,
-/// `token`, or `Authorization`. It errs toward masking.
-pub(crate) fn redact(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut mask_value = false;
-    for (is_word, segment) in segments(text) {
-        if !is_word {
-            if mask_value && !segment.chars().all(is_value_separator) {
-                mask_value = false;
-            }
-            out.push_str(segment);
-            continue;
-        }
-        let core = segment.trim_end_matches(is_word_edge);
-        let tail = &segment[core.len()..];
-        if is_secret_key(core) || (mask_value && core.eq_ignore_ascii_case("basic")) {
-            // Keep the name; mask what follows it. `Authorization: Bearer x`
-            // and `Authorization: Basic x` keep the mask armed across the
-            // scheme word.
-            mask_value = true;
-            out.push_str(segment);
-        } else if mask_value || looks_secret(core) {
-            mask_value = false;
-            out.push_str(REDACTED);
-            out.push_str(tail);
-        } else {
-            out.push_str(segment);
-        }
-    }
-    out
-}
-
-fn segments(text: &str) -> Vec<(bool, &str)> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    let mut current: Option<bool> = None;
-    for (index, ch) in text.char_indices() {
-        let word = is_word_char(ch);
-        match current {
-            Some(kind) if kind == word => {}
-            Some(kind) => {
-                parts.push((kind, &text[start..index]));
-                start = index;
-                current = Some(word);
-            }
-            None => current = Some(word),
-        }
-    }
-    if let Some(kind) = current {
-        parts.push((kind, &text[start..]));
-    }
-    parts
-}
-
-fn is_word_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '+' | '/' | '.' | '~')
-}
-
-fn is_word_edge(ch: char) -> bool {
-    matches!(ch, '.' | '-' | '_' | '/' | '+' | '~')
-}
-
-fn is_value_separator(ch: char) -> bool {
-    matches!(
-        ch,
-        ' ' | '\t' | '=' | ':' | '"' | '\'' | '[' | ']' | '{' | '}'
-    )
-}
-
-fn is_secret_key(word: &str) -> bool {
-    let normalized: String = word
-        .chars()
-        .filter(|ch| !matches!(ch, '-' | '_'))
-        .map(|ch| ch.to_ascii_lowercase())
-        .collect();
-    SECRET_KEY_SUFFIXES
-        .iter()
-        .any(|suffix| normalized.ends_with(suffix))
-}
-
-fn looks_secret(word: &str) -> bool {
-    if word.len() >= 10
-        && SECRET_PREFIXES
-            .iter()
-            .any(|prefix| word.starts_with(prefix))
-    {
-        return true;
-    }
-    if word.len() < 24 || word.contains('.') {
-        return false;
-    }
-    let digits = word.chars().filter(char::is_ascii_digit).count();
-    let letters = word.chars().filter(char::is_ascii_alphabetic).count();
-    digits >= 2 && letters >= 2
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use vyane_core::text::REDACTED;
 
     const SAMPLE: &str = "sk-live-4f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c";
 

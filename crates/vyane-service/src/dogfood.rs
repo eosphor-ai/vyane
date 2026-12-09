@@ -17,12 +17,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use sha2::{Digest as _, Sha256};
 use vyane_agent::{
     AgentStore, CancelOutcome, CancelRequest, ClaimedRun, ControllerKind, ControllerRef,
     ExecutionBackend, NewAgentRun, NewRunCompletion, NewWorker, RunLeaseReceipt, RunMode, RunState,
     SqliteAgentStore,
 };
+use vyane_core::text::sha256_hex;
 use vyane_core::{
     AttemptFailureClass, AttemptStatus, BillingModeCategory, CompletionReceipt, CostEvidence,
     EndpointClass, GATE_CI_PACKAGING, GATE_INDEPENDENT_REVIEW, GATE_INTEGRATION, GATE_TRUTH_PROBE,
@@ -1791,13 +1791,7 @@ pub fn inventory_live_pids(pids: &[u32]) -> Vec<u32> {
 
 #[must_use]
 pub fn digest_bytes(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    sha256_hex(bytes)
 }
 
 /// Default lease duration for dogfood claims.

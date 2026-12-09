@@ -18,6 +18,7 @@ use std::fmt;
 
 use sha2::{Digest as _, Sha256};
 use vyane_core::Target;
+use vyane_core::text::lower_hex;
 use vyane_kernel::RoundRecord;
 use vyane_ledger::{
     EventCategory, EventDurability, EventLog, EventLogError, EventSource, NewEvent,
@@ -183,7 +184,7 @@ pub fn collab_terminal_event_id(collaboration_id: &str) -> String {
         let mut digest = Sha256::new();
         digest.update(b"vyane.collab.terminal.v1\0");
         digest.update(collaboration_id.as_bytes());
-        format!("{EVENT_ID_PREFIX}{}", hex_encode(digest.finalize()))
+        format!("{EVENT_ID_PREFIX}{}", lower_hex(&digest.finalize()))
     }
 }
 
@@ -229,14 +230,6 @@ pub async fn record_collab_terminal_event(
         .append(COLLAB_EVENT_STREAM, event, EventDurability::Durable)
         .await
         .map(|_| ())
-}
-
-fn hex_encode(bytes: impl AsRef<[u8]>) -> String {
-    bytes
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 fn fits_reference(value: &str) -> bool {

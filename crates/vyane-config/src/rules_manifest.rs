@@ -13,8 +13,8 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
 use thiserror::Error;
+use vyane_core::text::sha256_hex;
 
 /// Schema version this loader accepts.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -546,17 +546,6 @@ fn hash_pair(prefix: &str, delta: &str) -> (String, String, String) {
 
 fn sha256_text(text: &str) -> String {
     sha256_hex(text.as_bytes())
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        hex.push(char::from(HEX[usize::from(byte >> 4)]));
-        hex.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    hex
 }
 
 fn chunk_hashes(text: &str) -> HashSet<String> {

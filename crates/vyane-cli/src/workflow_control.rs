@@ -587,12 +587,7 @@ fn workflow_controller_error(error: anyhow::Error) -> VyaneError {
 fn controller_filename(controller: &HarnessController) -> String {
     let mut digest = Sha256::new();
     digest.update(controller.birth_fingerprint.as_bytes());
-    let digest = digest.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
+    let hex = vyane_core::text::lower_hex(&digest.finalize());
     format!(
         "{CONTROLLER_PREFIX}{}-{hex}{CONTROLLER_SUFFIX}",
         controller.pid

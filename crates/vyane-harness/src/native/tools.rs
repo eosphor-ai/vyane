@@ -8,11 +8,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::FutureExt as _;
 use serde_json::Value;
-use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use vyane_core::text::{sha256_hex, truncate_utf8};
 use vyane_core::{
     NativeExecutionAuthority, NativeSideEffect, PinnedWorkdir, Result as VyaneResult,
 };
@@ -1197,22 +1197,11 @@ fn bounded_utf8(value: &str, max_bytes: usize) -> String {
     if max_bytes == 0 {
         return String::new();
     }
-    let mut end = max_bytes.saturating_sub('…'.len_utf8());
-    while end > 0 && !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    let mut bounded = value[..end].to_string();
+    let mut bounded = truncate_utf8(value, max_bytes.saturating_sub('…'.len_utf8())).to_string();
     if max_bytes >= '…'.len_utf8() {
         bounded.push('…');
     }
     bounded
-}
-
-fn sha256_hex(value: &[u8]) -> String {
-    Sha256::digest(value)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 #[cfg(test)]

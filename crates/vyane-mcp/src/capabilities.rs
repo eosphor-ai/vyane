@@ -208,11 +208,7 @@ pub(crate) fn safe_token(value: &str) -> Option<String> {
 
 /// Copy `value` only when it is a lowercase SHA-256 hex digest.
 fn sha256_hex(value: &str) -> Option<String> {
-    let ok = value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-    ok.then(|| value.to_owned())
+    vyane_core::text::is_lower_hex(value, 64).then(|| value.to_owned())
 }
 
 #[cfg(test)]

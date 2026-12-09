@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 #[allow(unused_imports)]
-mod common;
+use crate::common;
 
 use std::future::Future;
 use std::sync::Mutex;

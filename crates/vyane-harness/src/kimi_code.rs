@@ -68,6 +68,7 @@ use vyane_core::target::{HarnessKind, Sandbox};
 use vyane_core::traits::{Harness, HarnessJob, HarnessOutcome, HarnessStreamEvent};
 
 use crate::agent_stream::{ToolNameIndex, bounded_outcome_summary};
+use crate::spawn::sanitize_extra;
 use crate::spawn::{
     RunControl, RunResult, Termination, env_key_list, materialize_env, parent_env_snapshot,
     run_capture_with_pinned, run_stream_capture_with_pinned,
@@ -254,27 +255,6 @@ fn take_model(extra: &mut Map<String, Value>, job_model: &str) -> Result<Option<
             "kimi-code refuses to spawn because model must be a string",
         )),
     }
-}
-
-fn sanitize_extra(extra: &Map<String, Value>) -> Map<String, Value> {
-    let mut safe = Map::new();
-    for (key, value) in extra {
-        match value {
-            Value::String(text) if text.starts_with('-') => {}
-            Value::Array(items) => {
-                let filtered = items
-                    .iter()
-                    .filter(|item| !matches!(item, Value::String(text) if text.starts_with('-')))
-                    .cloned()
-                    .collect();
-                safe.insert(key.clone(), Value::Array(filtered));
-            }
-            other => {
-                safe.insert(key.clone(), other.clone());
-            }
-        }
-    }
-    safe
 }
 
 fn extra_flags(extra: &Map<String, Value>) -> Result<Vec<String>> {

@@ -19,6 +19,7 @@ use std::fmt;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
+use vyane_core::text::truncate_utf8;
 
 /// Minimum number of distinct participants.
 pub const MIN_PARTICIPANTS: usize = 2;
@@ -732,18 +733,6 @@ fn bound_reason(raw: &str, limit: usize) -> String {
         current = next;
     }
     current
-}
-
-/// Longest prefix of `text` whose UTF-8 length is at most `max_bytes`.
-fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
 }
 
 fn redact_secrets(text: &str) -> String {
