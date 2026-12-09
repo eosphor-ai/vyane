@@ -1124,7 +1124,7 @@ fn windows_same_file(file: &File, path: &Path, owner_dir: &File) -> EventResult<
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-mod win_file_id {
+pub(crate) mod win_file_id {
     use std::ffi::{OsStr, c_void};
     use std::fs::File;
     use std::os::windows::ffi::OsStrExt as _;
@@ -1191,9 +1191,10 @@ mod win_file_id {
     #[repr(C, align(8))]
     struct DirBuf([u8; 1024]);
 
-    pub(super) struct HandleId {
-        pub(super) volume_serial: u32,
-        pub(super) file_index: u64,
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct HandleId {
+        pub(crate) volume_serial: u32,
+        pub(crate) file_index: u64,
     }
 
     #[link(name = "kernel32")]
@@ -1221,7 +1222,7 @@ mod win_file_id {
         ) -> i32;
     }
 
-    pub(super) fn handle_id(file: &File) -> Result<HandleId, EventLogError> {
+    pub(crate) fn handle_id(file: &File) -> Result<HandleId, EventLogError> {
         let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::uninit();
         // SAFETY: `file` is an open Windows handle. The buffer is writable and
         // large enough for `BY_HANDLE_FILE_INFORMATION`. On success the API

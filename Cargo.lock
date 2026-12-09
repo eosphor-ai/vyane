@@ -2882,6 +2882,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "criterion",
  "dirs",
  "futures",
  "getrandom 0.4.3",
