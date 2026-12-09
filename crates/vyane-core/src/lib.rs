@@ -99,7 +99,9 @@ pub use receipt::{
     ReceiptAttempt, ReceiptError, ReceiptFinalStatus, ReceiptResult, RecoveryCleanupState,
     ReviewFindingDisposition, RiskClass, RouteConfig, TaskCase,
 };
-pub use run::{Attempt, AttemptOutcome, RunQuery, RunRecord, RunStatus, Usage};
+pub use run::{
+    APPLIED_EFFORT_LABEL, Attempt, AttemptOutcome, RunQuery, RunRecord, RunStatus, Usage,
+};
 pub use securefile::{
     IS_WINDOWS, LinkStat, OpenFlags, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, PinnedDirectory,
     PrivateProblem, SecureFileError, SecureTarget, StatSnapshot, current_user_id, fsync_directory,

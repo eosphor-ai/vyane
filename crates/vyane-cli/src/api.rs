@@ -5557,7 +5557,8 @@ mod tests {
                 .body(axum::body::Body::from(body))
                 .unwrap()
         };
-        let refusal = vyane_core::HarnessKind::CodexCli.unsupported_effort_message(Effort::Max);
+        let refusal =
+            vyane_core::HarnessKind::CodexCli.unsupported_request_effort_message(Effort::Max);
 
         for uri in ["/v1/dispatch", "/v1/dispatch/stream", "/v1/tasks"] {
             let response = app

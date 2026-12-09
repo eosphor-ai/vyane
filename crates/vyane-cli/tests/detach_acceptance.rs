@@ -716,6 +716,9 @@ async fn detached_dispatch_carries_the_request_effort() {
     assert_eq!(records.len(), 2);
     assert!(records[0]["labels"].get("routing.effort").is_none());
     assert_eq!(records[1]["labels"]["routing.effort"], "xhigh");
+    // The level the leg actually ran with is recorded for both routes.
+    assert_eq!(records[0]["labels"]["routing.applied_effort"], "high");
+    assert_eq!(records[1]["labels"]["routing.applied_effort"], "xhigh");
 }
 
 /// `--detach` with the task on standard input: the submitter reads it, freezes

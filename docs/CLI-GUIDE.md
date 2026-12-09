@@ -1548,7 +1548,12 @@ effort (recorded as `routing.effort`). Without it, nothing changes.
   checked before anything is spawned. If that harness maps no effort, or maps
   effort but not this level, the request is refused: the CLI exits 2, REST
   returns `400`, and MCP returns `invalid_argument`. Unlike a profile effort,
-  an explicit level is never silently dropped on a single target.
+  an explicit level is never silently dropped on a single target. The message
+  names the supported levels and tells you to choose one for this request (or
+  to send it without a level when the harness maps none); a level that came
+  from profile params keeps the "remove `effort` from the profile params"
+  remedy. A failover primary refused by kernel admission (next item) still uses
+  the profile wording.
 - `auto` routes, failover chains, and every broadcast target are not checked up
   front; the rules above apply to each leg. A leg whose harness maps no effort
   drops the level with a warning, a primary outside its harness's levels fails
@@ -1557,6 +1562,12 @@ effort (recorded as `routing.effort`). Without it, nothing changes.
 - Direct HTTP targets accept every level, mapped as described above.
 - `--detach` passes the level to the worker, which applies it before comparing
   the parent's target snapshot.
+- Every run record (and so `dispatch --json`, `history --json` and the ledger)
+  carries the reserved label `routing.applied_effort`: the level the leg that
+  produced the outcome actually ran with, whether it came from the request or
+  from profile params. It is absent when no level applied, including when
+  admission dropped the level for a harness that maps no effort. For `auto`,
+  `routing.effort` stays the route's decision.
 
 ```sh
 vyane dispatch --target review --effort high "fix the parser"

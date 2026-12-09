@@ -155,6 +155,13 @@ pub struct RunRecord {
     pub labels: std::collections::BTreeMap<String, String>,
 }
 
+/// Reserved run-record label holding the effort level the leg that produced
+/// the outcome actually ran with (`low` ... `max`), after per-request
+/// overrides and after kernel admission dropped a level the harness cannot map.
+/// Absent when no level applied. It sits in the `routing.*` namespace that
+/// user labels may not set, next to the routing decision's `routing.effort`.
+pub const APPLIED_EFFORT_LABEL: &str = "routing.applied_effort";
+
 fn default_owner() -> String {
     "local".to_string()
 }

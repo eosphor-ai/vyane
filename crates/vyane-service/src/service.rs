@@ -973,7 +973,7 @@ impl VyaneService {
                 EffortSupport::UnsupportedLevel => {
                     return Err(VyaneError::new(
                         ErrorKind::Unsupported,
-                        params.harness.unsupported_effort_message(level),
+                        params.harness.unsupported_request_effort_message(level),
                     )
                     .into());
                 }
@@ -3401,8 +3401,8 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("does not support `write`"));
 
-        // A level outside a non-empty declared set fails closed with the
-        // same actionable wording as kernel admission.
+        // A level outside a non-empty declared set fails closed. The level was
+        // chosen for this request, so the remedy points at the request.
         for (harness, effort) in [("codex-cli", Effort::Max), ("agy", Effort::Xhigh)] {
             let mut params = explicit_params(harness, Sandbox::ReadOnly, None);
             params.effort = Some(effort);
@@ -3412,7 +3412,9 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(
-                err.contains(&HarnessKind::from(harness).unsupported_effort_message(effort)),
+                err.contains(
+                    &HarnessKind::from(harness).unsupported_request_effort_message(effort)
+                ),
                 "{harness}: {err}"
             );
             assert!(!err.contains("sandbox"), "{harness}: {err}");

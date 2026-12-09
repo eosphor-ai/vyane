@@ -183,9 +183,10 @@ pub fn plan_dispatch_with_effort(
 /// An explicit per-request effort that the single named CLI harness target
 /// cannot map.
 ///
-/// The message comes from [`vyane_core::HarnessKind::unsupported_effort_message`]:
-/// it names the harness, the requested level and the supported levels, and
-/// never a path.
+/// The message comes from
+/// [`vyane_core::HarnessKind::unsupported_request_effort_message`]: it names the
+/// harness, the requested level and the supported levels, points at the request
+/// rather than at profile params, and never names a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsupportedRequestEffort {
     message: String,
@@ -235,7 +236,7 @@ pub fn apply_request_effort(chain: &mut [BoundTarget], effort: Effort) -> Result
         && harness.effort_support(effort) != EffortSupport::Supported
     {
         return Err(UnsupportedRequestEffort {
-            message: harness.unsupported_effort_message(effort),
+            message: harness.unsupported_request_effort_message(effort),
         }
         .into());
     }
