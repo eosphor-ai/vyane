@@ -16,12 +16,12 @@ use serde::Serialize;
 use vyane_broker::ResidentBrokerSupervisor;
 use vyane_config::{ResolvedConfig, SecretBroker, SecretMaterial};
 use vyane_core::{
-    AdapterTransport, Attempt, AttemptOutcome, BoundTarget, CancellationToken, Effort, EnvPolicy,
-    ErrorKind, GenParams, Harness, HarnessJob, HarnessKind, HarnessLifecycleReporter,
-    HarnessSpawnAuthority, HarnessStreamEvent, ModelId, NativeSessionState,
-    NativeSessionTransition, Protocol, ProviderId, RunQuery, RunRecord, RunStatus, Sandbox,
-    SessionRef, SessionSnapshot, Target, TaskSpec, Usage, VyaneError, assert_resume_handle,
-    estimate_configured_cost,
+    AdapterTransport, Attempt, AttemptOutcome, BoundTarget, CancellationToken, Effort,
+    EffortSupport, EnvPolicy, ErrorKind, GenParams, Harness, HarnessJob, HarnessKind,
+    HarnessLifecycleReporter, HarnessSpawnAuthority, HarnessStreamEvent, ModelId,
+    NativeSessionState, NativeSessionTransition, Protocol, ProviderId, RunQuery, RunRecord,
+    RunStatus, Sandbox, SessionRef, SessionSnapshot, Target, TaskSpec, Usage, VyaneError,
+    assert_resume_handle, estimate_configured_cost,
 };
 use vyane_kernel::{
     DispatchOutcome, DispatchPersistence, PersistenceStep, PreparedDispatch, StreamDispatchEvent,
@@ -949,6 +949,25 @@ impl VyaneService {
             )
             .into());
         }
+        // Same rule as kernel admission: a harness that maps no effort drops
+        // the level with a warning; a level outside a non-empty set is refused.
+        let mut effort = params.effort;
+        if let Some(level) = effort {
+            match params.harness.effort_support(level) {
+                EffortSupport::Supported => {}
+                EffortSupport::NotMapped => {
+                    tracing::warn!("{}", params.harness.ignored_effort_message(level));
+                    effort = None;
+                }
+                EffortSupport::UnsupportedLevel => {
+                    return Err(VyaneError::new(
+                        ErrorKind::Unsupported,
+                        params.harness.unsupported_effort_message(level),
+                    )
+                    .into());
+                }
+            }
+        }
 
         if let Some(handle) = params.resume.as_deref() {
             if handle.trim().is_empty() {
@@ -1018,7 +1037,7 @@ impl VyaneService {
             protocol,
             endpoint: None,
             params: GenParams {
-                effort: params.effort,
+                effort,
                 ..GenParams::default()
             },
             workdir: task.workdir.clone(),
@@ -3307,6 +3326,10 @@ mod tests {
             &received[0],
             HarnessStreamEvent::Delta(text) if text == "oneshot answer"
         ));
+        // OpenCode maps no effort: the requested `high` is dropped, not sent.
+        let jobs = seen.lock().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].params.effort, None);
     }
 
     #[tokio::test]
@@ -3346,6 +3369,23 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("does not support `write`"));
+
+        // A level outside a non-empty declared set fails closed with the
+        // same actionable wording as kernel admission.
+        for (harness, effort) in [("codex-cli", Effort::Max), ("agy", Effort::Xhigh)] {
+            let mut params = explicit_params(harness, Sandbox::ReadOnly, None);
+            params.effort = Some(effort);
+            let err = svc
+                .dispatch_harness_stream(params, CancellationToken::new(), |_| {})
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&HarnessKind::from(harness).unsupported_effort_message(effort)),
+                "{harness}: {err}"
+            );
+            assert!(!err.contains("sandbox"), "{harness}: {err}");
+        }
 
         // Invalid resume handles fail closed before spawn.
         let err = svc

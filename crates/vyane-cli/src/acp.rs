@@ -1746,7 +1746,7 @@ fn initialize_result(
                 "streaming": harness_caps.streaming,
                 "nativeResume": harness_caps.native_resume,
                 "supportedSandboxes": sandboxes,
-                "reasoningEffort": harness_caps.reasoning_effort
+                "reasoningEffort": harness_caps.reasoning_effort()
             }
         });
     }
@@ -2037,7 +2037,7 @@ fn validate_config_value_for_shell(
         }
         "thought_level" => {
             if let Some(harness_caps) = caps
-                && !harness_caps.reasoning_effort
+                && !harness_caps.reasoning_effort()
             {
                 return Err(Fail::params("unknown config option"));
             }
@@ -2105,7 +2105,7 @@ fn session_config_options(shell: &Shell, session: &SessionState) -> Vec<Value> {
         }),
     ];
 
-    if caps.is_none_or(|harness_caps| harness_caps.reasoning_effort) {
+    if caps.is_none_or(|harness_caps| harness_caps.reasoning_effort()) {
         let current_thought = session
             .config
             .get("thought_level")

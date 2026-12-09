@@ -137,23 +137,24 @@ effort. Endpoints are not pinned. Declared failover order is kept.
 
 Fixture: `docs/parity/fixtures/v1/c0-effort.json`.
 
-`vyane_core::Effort` accepts only `low`, `medium`, `high`, and `xhigh`.
-`parse_effort` stays crate-private. Collapse of `max` and `none` is
-observed through public `route_task` with explicit tier `economy`,
-provider `relay`, and task `ping`. Empty preference effort inherits
-`effort_for_tier`: frontier `high`, mainline `medium`, economy `low`.
+`vyane_core::Effort` accepts only `low`, `medium`, `high`, `xhigh`, and
+`max`. `parse_effort` stays crate-private. Route handling of `max` and
+`none` is observed through public `route_task` with explicit tier
+`economy`, provider `relay`, and task `ping`. Empty preference effort
+inherits `effort_for_tier`: frontier `high`, mainline `medium`, economy
+`low`.
 
 | Case | Disposition | Input and expectation |
 | --- | --- | --- |
-| `effort.serde-closed` | aligned | The four closed tokens round-trip. |
-| `effort.serde-max` | pending | `max` fails deserialize. Python accepts it. |
+| `effort.serde-closed` | aligned | The four original closed tokens round-trip. |
+| `effort.serde-max` | aligned | `max` deserializes as `max`. |
 | `effort.serde-none` | pending | `none` fails deserialize. Python accepts it. |
-| `effort.route-max` | pending | Preference `max` becomes `medium` on tier `economy`. |
+| `effort.route-max` | aligned | Preference `max` stays `max` on tier `economy`. |
 | `effort.route-none` | pending | Preference `none` becomes `medium` on tier `economy`. |
 | `effort.route-high` | aligned | Preference `HIGH` stays `high` on tier `economy`. |
 | `effort.route-xhigh` | aligned | Preference `xhigh` stays `xhigh` on tier `frontier`. |
 | `effort.route-inherit` | aligned | Empty effort inherits low, medium, and high from the three tiers. |
-| `effort.toml-max` | pending | Profile `effort = "max"` fails config load as `config`. |
+| `effort.toml-max` | aligned | Profile `effort = "max"` loads and keeps effort `max`. |
 
 ## `usage` (8)
 

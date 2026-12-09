@@ -175,6 +175,8 @@ mod codebuddy;
 mod codex_app_server;
 mod codex_cli;
 mod cursor_cli;
+#[cfg(test)]
+mod effort_contract;
 mod generic;
 mod grok_build;
 mod kimi_code;

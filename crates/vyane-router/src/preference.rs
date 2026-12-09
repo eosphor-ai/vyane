@@ -18,7 +18,7 @@ pub struct RouteTargetPreference {
     pub provider: String,
     #[serde(default)]
     pub model: String,
-    /// `"low"`, `"medium"`, `"high"`, `"xhigh"`. Empty = inherit from tier.
+    /// `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`. Empty = inherit from tier.
     #[serde(default)]
     pub effort: String,
     #[serde(default)]
@@ -104,6 +104,7 @@ pub fn parse_effort(s: &str) -> RouteEffort {
         "low" => RouteEffort::Low,
         "high" => RouteEffort::High,
         "xhigh" => RouteEffort::Xhigh,
+        "max" => RouteEffort::Max,
         _ => RouteEffort::Medium,
     }
 }

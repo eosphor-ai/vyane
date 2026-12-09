@@ -52,7 +52,7 @@ use vyane_core::target::{Endpoint, HarnessKind, Protocol, Sandbox, Secret};
 use vyane_core::traits::{
     Harness, HarnessExecutionContext, HarnessJob, HarnessOutcome, HarnessStreamEvent,
 };
-use vyane_core::{HarnessSpawnAuthority, PinnedWorkdir};
+use vyane_core::{Effort, HarnessSpawnAuthority, PinnedWorkdir};
 
 use crate::agent_stream::{ToolNameIndex, tool_result_event_named};
 use crate::parse::{combine_codex, parse_codex_events};
@@ -193,6 +193,32 @@ pub(crate) fn build_argv(
     build_argv_scoped(job, last_message_path, protocol, None)
 }
 
+/// The `-c` override that carries a structured effort into Codex.
+///
+/// Codex reads reasoning effort from a TOML config override. `Effort` is a
+/// closed enum whose string forms contain no quoting characters, so this is
+/// both a valid TOML string and the exact two-token `-c <key=value>` shape.
+/// A level outside the effort set `kind` declares in its
+/// [`vyane_core::HarnessCapabilities`] is refused before spawn.
+pub(crate) fn effort_config_args(
+    kind: &HarnessKind,
+    effort: Option<Effort>,
+) -> Result<Vec<String>> {
+    let Some(effort) = effort else {
+        return Ok(Vec::new());
+    };
+    if !kind.capabilities().supports_effort(effort) {
+        return Err(VyaneError::new(
+            ErrorKind::Unsupported,
+            format!("{kind} refuses to spawn because it does not support `{effort}` effort"),
+        ));
+    }
+    Ok(vec![
+        "-c".into(),
+        format!("model_reasoning_effort=\"{}\"", effort.as_str()),
+    ])
+}
+
 fn build_argv_scoped(
     job: &HarnessJob,
     last_message_path: &str,
@@ -215,13 +241,10 @@ fn build_argv_scoped(
         args.push(job.model.as_str().to_string());
     }
 
-    // Codex reads reasoning effort from a TOML config override. `Effort` is a
-    // closed enum whose string forms contain no quoting characters, so this is
-    // both a valid TOML string and the exact two-token `-c <key=value>` shape.
-    if let Some(effort) = job.params.effort {
-        args.push("-c".into());
-        args.push(format!("model_reasoning_effort=\"{}\"", effort.as_str()));
-    }
+    args.extend(effort_config_args(
+        &HarnessKind::CodexCli,
+        job.params.effort,
+    )?);
 
     args.push("--sandbox".into());
     args.push(sandbox_value(job.sandbox).into());
