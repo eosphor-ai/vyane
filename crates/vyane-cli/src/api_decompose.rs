@@ -933,6 +933,12 @@ mod tests {
             entries.sort();
             entries
         };
+        // The service keeps its goal store resident. `oneshot` below consumes
+        // the last router clone, and dropping the last handle checkpoints the
+        // WAL into the main file. Hold another handle across both snapshots so
+        // they compare only what the dry run itself does.
+        let _resident_goal_store =
+            vyane_goal::SqliteGoalStore::open(data_dir.path().join("goals.sqlite3")).unwrap();
         let before = snapshot(data_dir.path());
         assert!(!data_dir.path().join("ledger.jsonl").exists());
         assert!(!data_dir.path().join("sessions").exists());
