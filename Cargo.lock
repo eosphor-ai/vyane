@@ -2714,6 +2714,7 @@ dependencies = [
  "tokio-util",
  "uuid",
  "vyane-core",
+ "vyane-store",
 ]
 
 [[package]]

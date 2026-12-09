@@ -1,20 +1,20 @@
-use std::collections::{HashMap, HashSet};
-use std::ops::{Deref, DerefMut};
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 #[cfg(any(unix, windows))]
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use rusqlite::types::{Type, Value};
 use rusqlite::{
-    Connection, ErrorCode, OpenFlags, OptionalExtension as _, Row, Transaction,
-    TransactionBehavior, params, params_from_iter,
+    Connection, ErrorCode, OptionalExtension as _, Row, Transaction, TransactionBehavior, params,
+    params_from_iter,
 };
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
+use vyane_store::{EngineConfig, SchemaSpec, SqliteEngine, StoreError};
 
 use crate::{
     AcceptanceCriterion, AcceptanceVerification, CriterionResult, CriterionStatus,
@@ -36,7 +36,6 @@ use crate::{
 
 pub const SCHEMA_VERSION: u32 = 8;
 const RECORD_SCHEMA: u32 = 1;
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const MIGRATION_0001: &str = include_str!("../migrations/0001_goals.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_claim_lease.sql");
 const MIGRATION_0003: &str = include_str!("../migrations/0003_verification_artifacts.sql");
@@ -55,49 +54,173 @@ const GOAL_COLUMNS: &str = "\
     completion_summary, failure_reason, pause_reason, cancel_reason, \
     claimed_by, claim_expires_at_ms, claim_generation, continuity_policy_json, \
     continuity_state_json";
+/// SQLite-backed [`GoalStore`].
+///
+/// Writable handles share a resident [`SqliteEngine`] per database file: one
+/// long-lived read-write connection (`PRAGMA synchronous = FULL`, WAL) used for
+/// writes on the caller thread, plus a bounded pool of read-only WAL
+/// connections for reads. Read-only handles from [`Self::open_readonly`] never
+/// create an engine: each read reuses a resident engine when one exists, or
+/// opens a short-lived `SQLITE_OPEN_READ_ONLY` connection under the engine's
+/// per-path lifecycle and open/close locks.
 #[derive(Clone)]
 pub struct SqliteGoalStore {
     path: PathBuf,
-    /// When true, every connection is `SQLITE_OPEN_READ_ONLY` and `query_only`.
-    /// Opening this way does not create the file or run migrations.
-    read_only: bool,
-    /// Serializes every same-process use of this database file.
-    ///
-    /// `SQLITE_OPEN_NO_MUTEX` plus a short-lived `Connection` per call can
-    /// deadlock SQLite's Unix VFS (`unixBigLock` vs `unixInodeInfo.pLockMutex`
-    /// when `sqlite3WalClose` overlaps `unixClose` or `findReusableFd`) past
-    /// the 5s busy timeout, wedging `unixBigLock` for the whole process.
-    op_lock: Arc<Mutex<()>>,
+    /// `None` for read-only handles, which never create or migrate the file.
+    engine: Option<Arc<SqliteEngine>>,
 }
 
-struct LockedConnection<'store> {
-    // `connection` must precede `_op` so Rust drops and closes the SQLite
-    // handle completely before releasing the per-file process mutex.
-    connection: Connection,
-    _op: MutexGuard<'store, ()>,
+const GOAL_SCHEMA_TAG: &str = "vyane-goal";
+const GOAL_SCHEMA_MISMATCH: &str = "database is not a goal database";
+
+fn goal_schema_spec() -> SchemaSpec {
+    SchemaSpec {
+        schema_tag: GOAL_SCHEMA_TAG,
+        schema_mismatch_message: GOAL_SCHEMA_MISMATCH,
+        pre_wal_check: |connection| {
+            let found = user_version(connection).map_err(to_store_error)?;
+            if found > SCHEMA_VERSION {
+                return Err(StoreError::UnsupportedSchema {
+                    found,
+                    supported: SCHEMA_VERSION,
+                });
+            }
+            Ok(())
+        },
+        configure_connection: |_| Ok(()),
+        migrate_and_validate: |connection, path| {
+            initialize_database(connection, path).map_err(to_store_error)
+        },
+        require_current_schema: current_schema_hook,
+    }
 }
 
-impl<'store> LockedConnection<'store> {
-    fn new(connection: Connection, op: MutexGuard<'store, ()>) -> Self {
-        Self {
-            connection,
-            _op: op,
+fn current_schema_hook(connection: &Connection) -> vyane_store::Result<()> {
+    require_current_schema(connection).map_err(to_store_error)
+}
+
+fn readonly_open_schema_hook(connection: &Connection) -> vyane_store::Result<()> {
+    require_readonly_open_schema(connection).map_err(to_store_error)
+}
+
+/// Carry a [`GoalStoreError`] through a [`StoreError`] hook boundary.
+///
+/// Variants with a direct `StoreError` counterpart map to it; every other
+/// variant is boxed inside `StoreError::Io` and recovered unchanged by
+/// `From<StoreError> for GoalStoreError`.
+fn to_store_error(error: GoalStoreError) -> StoreError {
+    match error {
+        GoalStoreError::UnsupportedSchema { found, supported } => {
+            StoreError::UnsupportedSchema { found, supported }
         }
+        GoalStoreError::Sqlite(error) => StoreError::Sqlite(error),
+        GoalStoreError::Io(error) => StoreError::Io(error),
+        other => StoreError::Io(std::io::Error::other(other)),
     }
 }
 
-impl Deref for LockedConnection<'_> {
-    type Target = Connection;
-
-    fn deref(&self) -> &Self::Target {
-        &self.connection
+/// Schema check every operation ran before it touched the database.
+fn require_current_schema(connection: &Connection) -> Result<()> {
+    let found = user_version(connection)?;
+    if found != SCHEMA_VERSION {
+        return Err(if found > SCHEMA_VERSION {
+            GoalStoreError::UnsupportedSchema {
+                found,
+                supported: SCHEMA_VERSION,
+            }
+        } else {
+            GoalStoreError::CorruptData(format!(
+                "expected schema {SCHEMA_VERSION}, found schema {found}"
+            ))
+        });
     }
+    Ok(())
 }
 
-impl DerefMut for LockedConnection<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.connection
+/// `open_readonly` reports every schema mismatch as unsupported.
+fn require_readonly_open_schema(connection: &Connection) -> Result<()> {
+    let found = user_version(connection)?;
+    if found != SCHEMA_VERSION {
+        return Err(GoalStoreError::UnsupportedSchema {
+            found,
+            supported: SCHEMA_VERSION,
+        });
     }
+    Ok(())
+}
+
+/// Create and migrate the database on the engine's resident writer,
+/// returning whether a migration ran.
+///
+/// Runs on cold engine initialization and again on every later
+/// [`SqliteGoalStore::open`] of a resident database, so each open keeps the
+/// schema validation it always had.
+fn initialize_database(connection: &mut Connection, path: &Path) -> Result<bool> {
+    #[cfg(windows)]
+    validate_database_files(path)?;
+    #[cfg(not(windows))]
+    let _ = path;
+
+    let found = user_version(connection)?;
+    if found > SCHEMA_VERSION {
+        return Err(GoalStoreError::UnsupportedSchema {
+            found,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut found = user_version(&transaction)?;
+    let migrated = found != SCHEMA_VERSION;
+    if found == 0 {
+        require_empty_schema(&transaction)?;
+        transaction.execute_batch(MIGRATION_0001)?;
+        found = 1;
+    }
+    if found == 1 {
+        transaction.execute_batch(MIGRATION_0002)?;
+        found = 2;
+    }
+    if found == 2 {
+        transaction.execute_batch(MIGRATION_0003)?;
+        found = 3;
+    }
+    if found == 3 {
+        transaction.execute_batch(MIGRATION_0004)?;
+        found = 4;
+    }
+    if found == 4 {
+        transaction.execute_batch(MIGRATION_0005)?;
+        found = 5;
+    }
+    if found == 5 {
+        transaction.execute_batch(MIGRATION_0006)?;
+        found = 6;
+    }
+    if found == 6 {
+        transaction.execute_batch(MIGRATION_0007)?;
+        found = 7;
+    }
+    if found == 7 {
+        transaction.execute_batch(MIGRATION_0008)?;
+        found = 8;
+    }
+    if found != user_version(&transaction)? {
+        transaction.pragma_update(None, "user_version", found)?;
+    }
+    validate_schema(&transaction)?;
+    #[cfg(windows)]
+    validate_database_files(path)?;
+    transaction.commit()?;
+    #[cfg(windows)]
+    validate_database_files(path)?;
+    Ok(migrated)
+}
+
+fn read_only_write_error() -> GoalStoreError {
+    GoalStoreError::Sqlite(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY),
+        Some("goal store was opened read-only".into()),
+    ))
 }
 
 impl std::fmt::Debug for SqliteGoalStore {
@@ -105,7 +228,7 @@ impl std::fmt::Debug for SqliteGoalStore {
         formatter
             .debug_struct("SqliteGoalStore")
             .field("path", &self.path)
-            .field("read_only", &self.read_only)
+            .field("read_only", &self.engine.is_none())
             .finish_non_exhaustive()
     }
 }
@@ -113,13 +236,31 @@ impl std::fmt::Debug for SqliteGoalStore {
 impl SqliteGoalStore {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
-        let store = Self {
-            op_lock: process_connection_lock(&path)?,
+        // Reject unusable spellings (dot- or space-only components on Windows)
+        // before touching the filesystem, exactly as the former lock key did.
+        canonical_lock_key(&path)?;
+        // An existing file goes through the engine first so a failed at-rest
+        // check also forces any resident engine for it to revalidate before
+        // its next operation. A missing file is created by the store's own
+        // private, atomically published candidate before the engine opens it.
+        // The goal database has no companion files, so the engine's own
+        // strict validation of the file and its sidecars covers what the
+        // store's preparation checks for an existing file.
+        if !vyane_store::regular_database_file_exists(&path)? {
+            prepare_database_path(&path)?;
+        }
+        let (engine, initialized) =
+            SqliteEngine::open_or_attach(&path, goal_schema_spec(), EngineConfig::default())?;
+        if !initialized {
+            // A resident engine skips its migration hook on attach. Repeat the
+            // same locked schema validation every open performed before the
+            // engine was shared.
+            engine.write_inline(|connection| initialize_database(connection, &path))?;
+        }
+        Ok(Self {
             path,
-            read_only: false,
-        };
-        store.initialize()?;
-        Ok(store)
+            engine: Some(engine),
+        })
     }
 
     /// Open an existing goal database without creating it or migrating it.
@@ -128,27 +269,12 @@ impl SqliteGoalStore {
     /// fails before any write. Callers that need a migration must use [`Self::open`].
     pub fn open_readonly(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
-        let op_lock = process_connection_lock(&path)?;
-        {
-            let op = acquire_op_lock(&op_lock);
-            require_existing_goal_database(&path)?;
-            let connection = LockedConnection::new(open_readonly_database(&path)?, op);
-            connection.busy_timeout(BUSY_TIMEOUT)?;
-            configure_readonly_connection(&connection)?;
-            let found = user_version(&connection)?;
-            if found != SCHEMA_VERSION {
-                return Err(GoalStoreError::UnsupportedSchema {
-                    found,
-                    supported: SCHEMA_VERSION,
-                });
-            }
-            validate_schema(&connection)?;
-        }
-        Ok(Self {
-            path,
-            read_only: true,
-            op_lock,
-        })
+        canonical_lock_key(&path)?;
+        require_existing_goal_database(&path)?;
+        Self::read_without_create(&path, readonly_open_schema_hook, |connection| {
+            validate_schema(connection)
+        })?;
+        Ok(Self { path, engine: None })
     }
 
     #[must_use]
@@ -174,54 +300,56 @@ impl SqliteGoalStore {
         if let Some(after) = after {
             after.validate()?;
         }
-        let connection = self.connection()?;
-        let mut sql = format!(
-            "SELECT {GOAL_COLUMNS} FROM goals INDEXED BY goals_owner_queue_idx \
+        self.read(|connection| {
+            let mut sql = format!(
+                "SELECT {GOAL_COLUMNS} FROM goals INDEXED BY goals_owner_queue_idx \
              WHERE owner = ? AND status = 'in_progress'"
-        );
-        let mut values = vec![Value::Text(owner.to_string())];
-        match filter {
-            GoalRecoveryFilter::ActiveWorker { worker_id, .. } => validate_worker(worker_id)?,
-            GoalRecoveryFilter::Available { .. } => {}
-        }
-        if let Some(after) = after {
-            sql.push_str(
-                " AND (priority > ? OR (priority = ? AND created_at_ms > ?) OR \
-                 (priority = ? AND created_at_ms = ? AND id > ?))",
             );
-            let priority = Value::Integer(i64::from(after.priority));
-            let created_at = Value::Integer(after.created_at.timestamp_millis());
-            values.extend([
-                priority.clone(),
-                priority.clone(),
-                created_at.clone(),
-                priority,
-                created_at,
-                Value::Text(after.id.clone()),
-            ]);
-        }
-        sql.push_str(" ORDER BY priority ASC, created_at_ms ASC, id ASC LIMIT ?");
-        values.push(Value::Integer(i64::try_from(limit).map_err(|_| {
-            GoalStoreError::InvalidInput("goal recovery page limit is outside range".into())
-        })?));
-        let mut statement = connection.prepare(&sql)?;
-        let rows = statement.query_map(params_from_iter(values), row_to_record)?;
-        let examined = rows
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(GoalStoreError::from)?;
-        let next = (examined.len() == limit)
-            .then(|| examined.last().map(GoalRecoveryCursor::from))
-            .flatten();
-        let candidates = examined
-            .into_iter()
-            .filter(|goal| match filter {
-                GoalRecoveryFilter::ActiveWorker { worker_id, at } => {
-                    goal.claimed_by.as_deref() == Some(worker_id.as_str()) && goal.lease_active(*at)
-                }
-                GoalRecoveryFilter::Available { at } => !goal.lease_active(*at),
-            })
-            .collect();
-        Ok(GoalRecoveryPage { candidates, next })
+            let mut values = vec![Value::Text(owner.to_string())];
+            match filter {
+                GoalRecoveryFilter::ActiveWorker { worker_id, .. } => validate_worker(worker_id)?,
+                GoalRecoveryFilter::Available { .. } => {}
+            }
+            if let Some(after) = after {
+                sql.push_str(
+                    " AND (priority > ? OR (priority = ? AND created_at_ms > ?) OR \
+                 (priority = ? AND created_at_ms = ? AND id > ?))",
+                );
+                let priority = Value::Integer(i64::from(after.priority));
+                let created_at = Value::Integer(after.created_at.timestamp_millis());
+                values.extend([
+                    priority.clone(),
+                    priority.clone(),
+                    created_at.clone(),
+                    priority,
+                    created_at,
+                    Value::Text(after.id.clone()),
+                ]);
+            }
+            sql.push_str(" ORDER BY priority ASC, created_at_ms ASC, id ASC LIMIT ?");
+            values.push(Value::Integer(i64::try_from(limit).map_err(|_| {
+                GoalStoreError::InvalidInput("goal recovery page limit is outside range".into())
+            })?));
+            let mut statement = connection.prepare(&sql)?;
+            let rows = statement.query_map(params_from_iter(values), row_to_record)?;
+            let examined = rows
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(GoalStoreError::from)?;
+            let next = (examined.len() == limit)
+                .then(|| examined.last().map(GoalRecoveryCursor::from))
+                .flatten();
+            let candidates = examined
+                .into_iter()
+                .filter(|goal| match filter {
+                    GoalRecoveryFilter::ActiveWorker { worker_id, at } => {
+                        goal.claimed_by.as_deref() == Some(worker_id.as_str())
+                            && goal.lease_active(*at)
+                    }
+                    GoalRecoveryFilter::Available { at } => !goal.lease_active(*at),
+                })
+                .collect();
+            Ok(GoalRecoveryPage { candidates, next })
+        })
     }
 
     /// Claim queued work only when the same write transaction observes no
@@ -247,134 +375,91 @@ impl SqliteGoalStore {
             validate_goal_id(id)?;
         }
         let occurred_at = normalize_timestamp(at)?;
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if recovery_candidate_exists(
-            &transaction,
-            owner,
-            worker_id,
-            occurred_at,
-            excluded_goal_ids,
-        )? {
-            return Ok(None);
-        }
-        let sql = format!(
-            "SELECT {GOAL_COLUMNS} FROM goals WHERE owner = ?1 AND status = 'queued' \
+        self.write(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if recovery_candidate_exists(
+                &transaction,
+                owner,
+                worker_id,
+                occurred_at,
+                excluded_goal_ids,
+            )? {
+                return Ok(None);
+            }
+            let sql = format!(
+                "SELECT {GOAL_COLUMNS} FROM goals WHERE owner = ?1 AND status = 'queued' \
              ORDER BY priority ASC, created_at_ms ASC, id ASC LIMIT 1"
-        );
-        let Some(before) = transaction
-            .query_row(&sql, [owner], row_to_record)
-            .optional()?
-        else {
-            return Ok(None);
-        };
-        let (after, _) = mutate_in_transaction(
-            &transaction,
-            &before,
-            GoalEventKind::Claimed,
-            "claim",
-            occurred_at,
-            apply_claim(worker_id, lease_seconds),
+            );
+            let Some(before) = transaction
+                .query_row(&sql, [owner], row_to_record)
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let (after, _) = mutate_in_transaction(
+                &transaction,
+                &before,
+                GoalEventKind::Claimed,
+                "claim",
+                occurred_at,
+                apply_claim(worker_id, lease_seconds),
+            )?;
+            transaction.commit()?;
+            Ok(Some(after))
+        })
+    }
+
+    /// Run a read after the per-operation schema check.
+    ///
+    /// Writable handles read on a pooled WAL connection of their resident
+    /// engine. Read-only handles reuse a resident engine when one exists and
+    /// otherwise open a short-lived read-only connection.
+    fn read<T>(&self, operation: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        match &self.engine {
+            Some(engine) => engine.read(|connection| operation(connection)),
+            None => Self::read_without_create(&self.path, current_schema_hook, operation),
+        }
+    }
+
+    fn read_without_create<T>(
+        path: &Path,
+        schema_check: fn(&Connection) -> vyane_store::Result<()>,
+        operation: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
+        #[cfg(windows)]
+        require_existing_goal_database(path)?;
+        let value = SqliteEngine::read_readonly_without_create(
+            path,
+            GOAL_SCHEMA_TAG,
+            GOAL_SCHEMA_MISMATCH,
+            |_| Ok(()),
+            schema_check,
+            operation,
         )?;
-        transaction.commit()?;
-        Ok(Some(after))
+        match value {
+            Some(value) => Ok(value),
+            None => {
+                require_existing_goal_database(path)?;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "goal database does not exist",
+                )
+                .into())
+            }
+        }
     }
 
-    fn initialize(&self) -> Result<()> {
-        let op = acquire_op_lock(&self.op_lock);
-        prepare_database_path(&self.path)?;
-        let mut connection = LockedConnection::new(open_database(&self.path)?, op);
-        connection.busy_timeout(BUSY_TIMEOUT)?;
-        configure_connection(&connection)?;
-        #[cfg(windows)]
-        validate_database_files(&self.path)?;
-
-        let found = user_version(&connection)?;
-        if found > SCHEMA_VERSION {
-            return Err(GoalStoreError::UnsupportedSchema {
-                found,
-                supported: SCHEMA_VERSION,
-            });
-        }
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut found = user_version(&transaction)?;
-        if found == 0 {
-            require_empty_schema(&transaction)?;
-            transaction.execute_batch(MIGRATION_0001)?;
-            found = 1;
-        }
-        if found == 1 {
-            transaction.execute_batch(MIGRATION_0002)?;
-            found = 2;
-        }
-        if found == 2 {
-            transaction.execute_batch(MIGRATION_0003)?;
-            found = 3;
-        }
-        if found == 3 {
-            transaction.execute_batch(MIGRATION_0004)?;
-            found = 4;
-        }
-        if found == 4 {
-            transaction.execute_batch(MIGRATION_0005)?;
-            found = 5;
-        }
-        if found == 5 {
-            transaction.execute_batch(MIGRATION_0006)?;
-            found = 6;
-        }
-        if found == 6 {
-            transaction.execute_batch(MIGRATION_0007)?;
-            found = 7;
-        }
-        if found == 7 {
-            transaction.execute_batch(MIGRATION_0008)?;
-            found = 8;
-        }
-        if found != user_version(&transaction)? {
-            transaction.pragma_update(None, "user_version", found)?;
-        }
-        validate_schema(&transaction)?;
-        #[cfg(windows)]
-        validate_database_files(&self.path)?;
-        transaction.commit()?;
-        #[cfg(windows)]
-        validate_database_files(&self.path)?;
-        Ok(())
-    }
-
-    fn connection(&self) -> Result<LockedConnection<'_>> {
-        let op = acquire_op_lock(&self.op_lock);
-        let connection = LockedConnection::new(
-            if self.read_only {
-                open_readonly_database(&self.path)?
-            } else {
-                open_database(&self.path)?
-            },
-            op,
-        );
-        connection.busy_timeout(BUSY_TIMEOUT)?;
-        if self.read_only {
-            configure_readonly_connection(&connection)?;
-        } else {
-            configure_connection(&connection)?;
-            #[cfg(windows)]
-            validate_database_files(&self.path)?;
-        }
-        let found = user_version(&connection)?;
-        if found != SCHEMA_VERSION {
-            return Err(if found > SCHEMA_VERSION {
-                GoalStoreError::UnsupportedSchema {
-                    found,
-                    supported: SCHEMA_VERSION,
-                }
-            } else {
-                GoalStoreError::CorruptData(format!(
-                    "expected schema {SCHEMA_VERSION}, found schema {found}"
-                ))
-            });
-        }
-        Ok(connection)
+    /// Run a write on the resident writer connection after the
+    /// per-operation schema check. The operation owns its transaction.
+    fn write<T>(&self, operation: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        let Some(engine) = &self.engine else {
+            return Err(read_only_write_error());
+        };
+        engine.write_inline(|connection| {
+            require_current_schema(connection)?;
+            operation(connection)
+        })
     }
 
     fn mutate<F>(
@@ -397,20 +482,22 @@ impl SqliteGoalStore {
         validate_owner(owner)?;
         validate_goal_id(id)?;
         let occurred_at = normalize_timestamp(occurred_at)?;
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let before = get_in_transaction(&transaction, owner, id)?
-            .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?;
-        let (after, event) = mutate_in_transaction(
-            &transaction,
-            &before,
-            kind,
-            operation,
-            occurred_at,
-            mutation,
-        )?;
-        transaction.commit()?;
-        Ok((after, event))
+        self.write(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let before = get_in_transaction(&transaction, owner, id)?
+                .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?;
+            let (after, event) = mutate_in_transaction(
+                &transaction,
+                &before,
+                kind,
+                operation,
+                occurred_at,
+                mutation,
+            )?;
+            transaction.commit()?;
+            Ok((after, event))
+        })
     }
 }
 
@@ -961,15 +1048,16 @@ impl GoalStore for SqliteGoalStore {
             claim_expires_at: None,
             claim_generation: 0,
         };
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let acceptance_json = serde_json::to_string(&record.acceptance_criteria)?;
-        let continuity_policy_json = record
-            .continuity_policy
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()?;
-        let inserted = transaction.execute(
+        self.write(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let acceptance_json = serde_json::to_string(&record.acceptance_criteria)?;
+            let continuity_policy_json = record
+                .continuity_policy
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            let inserted = transaction.execute(
             "INSERT INTO goals (owner, id, record_schema, title, description, status, priority, \
              parent_goal_id, acceptance_json, created_at_ms, started_at_ms, updated_at_ms, \
              finished_at_ms, revision, completion_summary, failure_reason, pause_reason, \
@@ -990,27 +1078,27 @@ impl GoalStore for SqliteGoalStore {
                 continuity_policy_json,
             ],
         );
-        if let Err(error) = inserted {
-            return Err(map_create_error(error, &record.id));
-        }
-        insert_event(
-            &transaction,
-            &record,
-            GoalEventKind::Created,
-            None,
-            record.created_at,
-            None,
-            None,
-        )?;
-        transaction.commit()?;
-        Ok(record)
+            if let Err(error) = inserted {
+                return Err(map_create_error(error, &record.id));
+            }
+            insert_event(
+                &transaction,
+                &record,
+                GoalEventKind::Created,
+                None,
+                record.created_at,
+                None,
+                None,
+            )?;
+            transaction.commit()?;
+            Ok(record)
+        })
     }
 
     fn get(&self, owner: &str, id: &str) -> Result<Option<GoalRecord>> {
         validate_owner(owner)?;
         validate_goal_id(id)?;
-        let connection = self.connection()?;
-        get_in_connection(&connection, owner, id)
+        self.read(|connection| get_in_connection(&connection, owner, id))
     }
 
     fn continuity_projection_snapshot(
@@ -1020,65 +1108,68 @@ impl GoalStore for SqliteGoalStore {
     ) -> Result<Option<crate::GoalContinuityProjectionSnapshot>> {
         validate_owner(owner)?;
         validate_goal_id(id)?;
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let Some(goal) = get_in_transaction(&transaction, owner, id)? else {
+        self.read(|connection| {
+            let transaction = connection.unchecked_transaction()?;
+            let Some(goal) = get_in_transaction(&transaction, owner, id)? else {
+                transaction.commit()?;
+                return Ok(None);
+            };
+            let approvals = list_takeover_approvals_in_connection(&transaction, owner, Some(id))?;
             transaction.commit()?;
-            return Ok(None);
-        };
-        let approvals = list_takeover_approvals_in_connection(&transaction, owner, Some(id))?;
-        transaction.commit()?;
-        Ok(Some(crate::GoalContinuityProjectionSnapshot {
-            goal,
-            approvals,
-        }))
+            Ok(Some(crate::GoalContinuityProjectionSnapshot {
+                goal,
+                approvals,
+            }))
+        })
     }
 
     fn list(&self, owner: &str, query: &GoalQuery) -> Result<Vec<GoalRecord>> {
         validate_owner(owner)?;
         query.validate()?;
-        let connection = self.connection()?;
-        let mut sql = format!("SELECT {GOAL_COLUMNS} FROM goals WHERE owner = ?");
-        let mut values = vec![Value::Text(owner.to_string())];
-        if !query.statuses.is_empty() {
-            sql.push_str(" AND status IN (");
-            sql.push_str(&vec!["?"; query.statuses.len()].join(","));
-            sql.push(')');
-            values.extend(
-                query
-                    .statuses
-                    .iter()
-                    .map(|status| Value::Text(status.as_str().to_string())),
-            );
-        }
-        if let Some(parent) = &query.parent_goal_id {
-            sql.push_str(" AND parent_goal_id = ?");
-            values.push(Value::Text(parent.clone()));
-        }
-        sql.push_str(" ORDER BY priority ASC, updated_at_ms DESC, id ASC");
-        if query.limit > 0 {
-            sql.push_str(" LIMIT ?");
-            values.push(Value::Integer(i64::try_from(query.limit).map_err(
-                |_| GoalStoreError::InvalidInput("limit is outside the supported range".into()),
-            )?));
-        }
-        let mut statement = connection.prepare(&sql)?;
-        let rows = statement.query_map(params_from_iter(values), row_to_record)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(GoalStoreError::from)
+        self.read(|connection| {
+            let mut sql = format!("SELECT {GOAL_COLUMNS} FROM goals WHERE owner = ?");
+            let mut values = vec![Value::Text(owner.to_string())];
+            if !query.statuses.is_empty() {
+                sql.push_str(" AND status IN (");
+                sql.push_str(&vec!["?"; query.statuses.len()].join(","));
+                sql.push(')');
+                values.extend(
+                    query
+                        .statuses
+                        .iter()
+                        .map(|status| Value::Text(status.as_str().to_string())),
+                );
+            }
+            if let Some(parent) = &query.parent_goal_id {
+                sql.push_str(" AND parent_goal_id = ?");
+                values.push(Value::Text(parent.clone()));
+            }
+            sql.push_str(" ORDER BY priority ASC, updated_at_ms DESC, id ASC");
+            if query.limit > 0 {
+                sql.push_str(" LIMIT ?");
+                values.push(Value::Integer(i64::try_from(query.limit).map_err(
+                    |_| GoalStoreError::InvalidInput("limit is outside the supported range".into()),
+                )?));
+            }
+            let mut statement = connection.prepare(&sql)?;
+            let rows = statement.query_map(params_from_iter(values), row_to_record)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(GoalStoreError::from)
+        })
     }
 
     fn next_queued(&self, owner: &str) -> Result<Option<GoalRecord>> {
         validate_owner(owner)?;
-        let connection = self.connection()?;
-        let sql = format!(
-            "SELECT {GOAL_COLUMNS} FROM goals WHERE owner = ?1 AND status = 'queued' \
+        self.read(|connection| {
+            let sql = format!(
+                "SELECT {GOAL_COLUMNS} FROM goals WHERE owner = ?1 AND status = 'queued' \
              ORDER BY priority ASC, created_at_ms ASC, id ASC LIMIT 1"
-        );
-        connection
-            .query_row(&sql, [owner], row_to_record)
-            .optional()
-            .map_err(GoalStoreError::from)
+            );
+            connection
+                .query_row(&sql, [owner], row_to_record)
+                .optional()
+                .map_err(GoalStoreError::from)
+        })
     }
 
     fn claim(
@@ -1113,28 +1204,30 @@ impl GoalStore for SqliteGoalStore {
         validate_worker(worker_id)?;
         validate_lease_seconds(lease_seconds)?;
         let occurred_at = normalize_timestamp(at)?;
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let sql = format!(
-            "SELECT {GOAL_COLUMNS} FROM goals WHERE owner = ?1 AND status = 'queued' \
+        self.write(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let sql = format!(
+                "SELECT {GOAL_COLUMNS} FROM goals WHERE owner = ?1 AND status = 'queued' \
              ORDER BY priority ASC, created_at_ms ASC, id ASC LIMIT 1"
-        );
-        let Some(before) = transaction
-            .query_row(&sql, [owner], row_to_record)
-            .optional()?
-        else {
-            return Ok(None);
-        };
-        let (after, _event) = mutate_in_transaction(
-            &transaction,
-            &before,
-            GoalEventKind::Claimed,
-            "claim",
-            occurred_at,
-            apply_claim(worker_id, lease_seconds),
-        )?;
-        transaction.commit()?;
-        Ok(Some(after))
+            );
+            let Some(before) = transaction
+                .query_row(&sql, [owner], row_to_record)
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let (after, _event) = mutate_in_transaction(
+                &transaction,
+                &before,
+                GoalEventKind::Claimed,
+                "claim",
+                occurred_at,
+                apply_claim(worker_id, lease_seconds),
+            )?;
+            transaction.commit()?;
+            Ok(Some(after))
+        })
     }
 
     fn renew_lease(
@@ -1286,11 +1379,9 @@ impl GoalStore for SqliteGoalStore {
         validate_goal_id(id)?;
         validate_optional_worker(worker_id)?;
         let at = normalize_timestamp(at)?;
-        let prepared = {
-            let connection = self.connection()?;
-            get_in_connection(&connection, owner, id)?
-                .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?
-        };
+        let prepared = self
+            .read(|connection| get_in_connection(connection, owner, id))?
+            .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?;
         ensure_verification_writable(
             &prepared,
             id,
@@ -1301,59 +1392,63 @@ impl GoalStore for SqliteGoalStore {
         )?;
         validate_verification_against_goal(&prepared, verification, pinned_workdir)?;
         rerun_satisfied_commands(&prepared, verification, pinned_workdir)?;
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let goal = get_in_transaction(&transaction, owner, id)?
-            .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?;
-        let recorded_at = at;
-        ensure_verification_writable(
-            &goal,
-            id,
-            worker_id,
-            recorded_at,
-            "record verification for",
-            false,
-        )?;
-        // The criterion binding is checked again under the write lock. A change
-        // since the re-run fails the write; nothing is spawned while it is held.
-        validate_verification_against_goal(&goal, verification, pinned_workdir)?;
-        let payload_json = serde_json::to_string(verification)?;
-        if payload_json.len() > MAX_VERIFICATION_PAYLOAD_BYTES {
-            return Err(GoalStoreError::InvalidInput(format!(
-                "verification artifact exceeds {MAX_VERIFICATION_PAYLOAD_BYTES} bytes"
-            )));
-        }
-        let payload_sha256 = hex_digest(payload_json.as_bytes());
-        let artifact = GoalVerificationArtifact {
-            sequence: 0,
-            verification_id: format!("verification-{}", Uuid::now_v7()),
-            owner: owner.to_string(),
-            goal_id: id.to_string(),
-            recorded_at,
-            worker_id: worker_id.map(ToOwned::to_owned),
-            verification: verification.clone(),
-            payload_sha256,
-        };
-        transaction.execute(
-            "INSERT INTO goal_verifications (verification_id, owner, goal_id, recorded_at_ms, \
+        self.write(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let goal = get_in_transaction(&transaction, owner, id)?
+                .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?;
+            let recorded_at = at;
+            ensure_verification_writable(
+                &goal,
+                id,
+                worker_id,
+                recorded_at,
+                "record verification for",
+                false,
+            )?;
+            // The criterion binding is checked again under the write lock. A change
+            // since the re-run fails the write; nothing is spawned while it is held.
+            validate_verification_against_goal(&goal, verification, pinned_workdir)?;
+            let payload_json = serde_json::to_string(verification)?;
+            if payload_json.len() > MAX_VERIFICATION_PAYLOAD_BYTES {
+                return Err(GoalStoreError::InvalidInput(format!(
+                    "verification artifact exceeds {MAX_VERIFICATION_PAYLOAD_BYTES} bytes"
+                )));
+            }
+            let payload_sha256 = hex_digest(payload_json.as_bytes());
+            let artifact = GoalVerificationArtifact {
+                sequence: 0,
+                verification_id: format!("verification-{}", Uuid::now_v7()),
+                owner: owner.to_string(),
+                goal_id: id.to_string(),
+                recorded_at,
+                worker_id: worker_id.map(ToOwned::to_owned),
+                verification: verification.clone(),
+                payload_sha256,
+            };
+            transaction.execute(
+                "INSERT INTO goal_verifications (verification_id, owner, goal_id, recorded_at_ms, \
              worker_id, payload_json, payload_sha256) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                artifact.verification_id,
-                artifact.owner,
-                artifact.goal_id,
-                artifact.recorded_at.timestamp_millis(),
-                artifact.worker_id,
-                payload_json,
-                artifact.payload_sha256,
-            ],
-        )?;
-        let sequence = u64::try_from(transaction.last_insert_rowid()).map_err(|_| {
-            GoalStoreError::CorruptData("verification sequence is outside supported range".into())
-        })?;
-        transaction.commit()?;
-        Ok(GoalVerificationArtifact {
-            sequence,
-            ..artifact
+                params![
+                    artifact.verification_id,
+                    artifact.owner,
+                    artifact.goal_id,
+                    artifact.recorded_at.timestamp_millis(),
+                    artifact.worker_id,
+                    payload_json,
+                    artifact.payload_sha256,
+                ],
+            )?;
+            let sequence = u64::try_from(transaction.last_insert_rowid()).map_err(|_| {
+                GoalStoreError::CorruptData(
+                    "verification sequence is outside supported range".into(),
+                )
+            })?;
+            transaction.commit()?;
+            Ok(GoalVerificationArtifact {
+                sequence,
+                ..artifact
+            })
         })
     }
 
@@ -1382,11 +1477,9 @@ impl GoalStore for SqliteGoalStore {
             ));
         }
         let occurred_at = normalize_timestamp(at)?;
-        let prepared = {
-            let connection = self.connection()?;
-            get_in_connection(&connection, owner, id)?
-                .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?
-        };
+        let prepared = self
+            .read(|connection| get_in_connection(connection, owner, id))?
+            .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?;
         ensure_verification_writable(
             &prepared,
             id,
@@ -1402,172 +1495,179 @@ impl GoalStore for SqliteGoalStore {
         }
         validate_verification_against_goal(&prepared, verification, pinned_workdir)?;
         rerun_satisfied_commands(&prepared, verification, pinned_workdir)?;
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let before = get_in_transaction(&transaction, owner, id)?
-            .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?;
-        ensure_verification_writable(
-            &before,
-            id,
-            Some(worker_id),
-            occurred_at,
-            "record pursuit verification for",
-            true,
-        )?;
-        if checkpoint.goal_revision != before.revision
-            || checkpoint.claim_generation != before.claim_generation
-        {
-            return Err(GoalStoreError::CheckpointConflict { id: id.to_string() });
-        }
-        validate_verification_against_goal(&before, verification, pinned_workdir)?;
-        let payload_json = serde_json::to_string(verification)?;
-        if payload_json.len() > MAX_VERIFICATION_PAYLOAD_BYTES {
-            return Err(GoalStoreError::InvalidInput(format!(
-                "verification artifact exceeds {MAX_VERIFICATION_PAYLOAD_BYTES} bytes"
-            )));
-        }
-        let payload_sha256 = hex_digest(payload_json.as_bytes());
-        let mut artifact = GoalVerificationArtifact {
-            sequence: 0,
-            verification_id: format!("verification-{}", Uuid::now_v7()),
-            owner: owner.to_string(),
-            goal_id: id.to_string(),
-            recorded_at: occurred_at,
-            worker_id: Some(worker_id.to_string()),
-            verification: verification.clone(),
-            payload_sha256,
-        };
-        transaction.execute(
-            "INSERT INTO goal_verifications (verification_id, owner, goal_id, recorded_at_ms, \
-             worker_id, payload_json, payload_sha256) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                artifact.verification_id,
-                artifact.owner,
-                artifact.goal_id,
-                artifact.recorded_at.timestamp_millis(),
-                artifact.worker_id,
-                payload_json,
-                artifact.payload_sha256,
-            ],
-        )?;
-        artifact.sequence = u64::try_from(transaction.last_insert_rowid()).map_err(|_| {
-            GoalStoreError::CorruptData("verification sequence is outside supported range".into())
-        })?;
-        let mut current = before;
-        for result in &verification.results {
-            if result.status == crate::CriterionStatus::Satisfied
-                && current
-                    .acceptance_criteria
-                    .get(result.criterion_index)
-                    .is_some_and(|criterion| criterion.satisfied_at.is_none())
+        self.write(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let before = get_in_transaction(&transaction, owner, id)?
+                .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?;
+            ensure_verification_writable(
+                &before,
+                id,
+                Some(worker_id),
+                occurred_at,
+                "record pursuit verification for",
+                true,
+            )?;
+            if checkpoint.goal_revision != before.revision
+                || checkpoint.claim_generation != before.claim_generation
             {
-                let index = result.criterion_index;
-                let total = current.acceptance_criteria.len();
-                let (next, _) = mutate_in_transaction(
-                    &transaction,
-                    &current,
-                    GoalEventKind::CriterionSatisfied,
-                    "satisfy a criterion on",
-                    occurred_at,
-                    |_before, after, effective_at, _lease_at| {
-                        let Some(criterion) = after.acceptance_criteria.get_mut(index) else {
-                            return Err(GoalStoreError::InvalidInput(format!(
-                                "criterion index {index} is out of range for {total} criteria"
-                            )));
-                        };
-                        criterion.satisfied_at = Some(effective_at);
-                        Ok((Some(criterion.kind.clone()), Some(criterion.target.clone())))
-                    },
-                )?;
-                current = next;
+                return Err(GoalStoreError::CheckpointConflict { id: id.to_string() });
             }
-        }
-        let mut checkpoint = checkpoint.clone();
-        checkpoint.last_verification_id = Some(artifact.verification_id.clone());
-        checkpoint.goal_revision = current.revision;
-        let (checkpoint, event) = record_pursuit_checkpoint_in_transaction(
-            &transaction,
-            &current,
-            &checkpoint,
-            "acceptance.verify",
-            detail,
-            occurred_at,
-        )?;
-        transaction.commit()?;
-        Ok((artifact, checkpoint, event))
+            validate_verification_against_goal(&before, verification, pinned_workdir)?;
+            let payload_json = serde_json::to_string(verification)?;
+            if payload_json.len() > MAX_VERIFICATION_PAYLOAD_BYTES {
+                return Err(GoalStoreError::InvalidInput(format!(
+                    "verification artifact exceeds {MAX_VERIFICATION_PAYLOAD_BYTES} bytes"
+                )));
+            }
+            let payload_sha256 = hex_digest(payload_json.as_bytes());
+            let mut artifact = GoalVerificationArtifact {
+                sequence: 0,
+                verification_id: format!("verification-{}", Uuid::now_v7()),
+                owner: owner.to_string(),
+                goal_id: id.to_string(),
+                recorded_at: occurred_at,
+                worker_id: Some(worker_id.to_string()),
+                verification: verification.clone(),
+                payload_sha256,
+            };
+            transaction.execute(
+                "INSERT INTO goal_verifications (verification_id, owner, goal_id, recorded_at_ms, \
+             worker_id, payload_json, payload_sha256) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    artifact.verification_id,
+                    artifact.owner,
+                    artifact.goal_id,
+                    artifact.recorded_at.timestamp_millis(),
+                    artifact.worker_id,
+                    payload_json,
+                    artifact.payload_sha256,
+                ],
+            )?;
+            artifact.sequence = u64::try_from(transaction.last_insert_rowid()).map_err(|_| {
+                GoalStoreError::CorruptData(
+                    "verification sequence is outside supported range".into(),
+                )
+            })?;
+            let mut current = before;
+            for result in &verification.results {
+                if result.status == crate::CriterionStatus::Satisfied
+                    && current
+                        .acceptance_criteria
+                        .get(result.criterion_index)
+                        .is_some_and(|criterion| criterion.satisfied_at.is_none())
+                {
+                    let index = result.criterion_index;
+                    let total = current.acceptance_criteria.len();
+                    let (next, _) = mutate_in_transaction(
+                        &transaction,
+                        &current,
+                        GoalEventKind::CriterionSatisfied,
+                        "satisfy a criterion on",
+                        occurred_at,
+                        |_before, after, effective_at, _lease_at| {
+                            let Some(criterion) = after.acceptance_criteria.get_mut(index) else {
+                                return Err(GoalStoreError::InvalidInput(format!(
+                                    "criterion index {index} is out of range for {total} criteria"
+                                )));
+                            };
+                            criterion.satisfied_at = Some(effective_at);
+                            Ok((Some(criterion.kind.clone()), Some(criterion.target.clone())))
+                        },
+                    )?;
+                    current = next;
+                }
+            }
+            let mut checkpoint = checkpoint.clone();
+            checkpoint.last_verification_id = Some(artifact.verification_id.clone());
+            checkpoint.goal_revision = current.revision;
+            let (checkpoint, event) = record_pursuit_checkpoint_in_transaction(
+                &transaction,
+                &current,
+                &checkpoint,
+                "acceptance.verify",
+                detail,
+                occurred_at,
+            )?;
+            transaction.commit()?;
+            Ok((artifact, checkpoint, event))
+        })
     }
 
     fn verifications(&self, owner: &str, id: &str) -> Result<Vec<GoalVerificationArtifact>> {
         validate_owner(owner)?;
         validate_goal_id(id)?;
-        let connection = self.connection()?;
-        let exists: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM goals WHERE owner = ?1 AND id = ?2)",
-            params![owner, id],
-            |row| row.get(0),
-        )?;
-        if !exists {
-            return Err(GoalStoreError::NotFound { id: id.to_string() });
-        }
-        let mut statement = connection.prepare(
-            "SELECT sequence, verification_id, owner, goal_id, recorded_at_ms, worker_id, \
+        self.read(|connection| {
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM goals WHERE owner = ?1 AND id = ?2)",
+                params![owner, id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(GoalStoreError::NotFound { id: id.to_string() });
+            }
+            let mut statement = connection.prepare(
+                "SELECT sequence, verification_id, owner, goal_id, recorded_at_ms, worker_id, \
              payload_json, payload_sha256 FROM (SELECT sequence, verification_id, owner, goal_id, \
              recorded_at_ms, worker_id, payload_json, payload_sha256 FROM goal_verifications \
              WHERE owner = ?1 AND goal_id = ?2 ORDER BY sequence DESC LIMIT ?3) \
              ORDER BY sequence ASC",
-        )?;
-        let rows = statement.query_map(
-            params![owner, id, VERIFICATION_ARTIFACT_PAGE],
-            row_to_verification,
-        )?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(GoalStoreError::from)
+            )?;
+            let rows = statement.query_map(
+                params![owner, id, VERIFICATION_ARTIFACT_PAGE],
+                row_to_verification,
+            )?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(GoalStoreError::from)
+        })
     }
 
     fn events(&self, owner: &str, id: &str) -> Result<Vec<GoalEvent>> {
         validate_owner(owner)?;
         validate_goal_id(id)?;
-        let connection = self.connection()?;
-        let exists: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM goals WHERE owner = ?1 AND id = ?2)",
-            params![owner, id],
-            |row| row.get(0),
-        )?;
-        if !exists {
-            return Err(GoalStoreError::NotFound { id: id.to_string() });
-        }
-        let mut statement = connection.prepare(
-            "SELECT sequence, event_id, owner, goal_id, revision, occurred_at_ms, kind, \
+        self.read(|connection| {
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM goals WHERE owner = ?1 AND id = ?2)",
+                params![owner, id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(GoalStoreError::NotFound { id: id.to_string() });
+            }
+            let mut statement = connection.prepare(
+                "SELECT sequence, event_id, owner, goal_id, revision, occurred_at_ms, kind, \
              from_status, to_status, stage, detail FROM goal_events \
              WHERE owner = ?1 AND goal_id = ?2 ORDER BY revision ASC",
-        )?;
-        let rows = statement.query_map(params![owner, id], row_to_event)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(GoalStoreError::from)
+            )?;
+            let rows = statement.query_map(params![owner, id], row_to_event)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(GoalStoreError::from)
+        })
     }
 
     fn pursuit_checkpoint(&self, owner: &str, id: &str) -> Result<Option<GoalPursuitCheckpoint>> {
         validate_owner(owner)?;
         validate_goal_id(id)?;
-        let connection = self.connection()?;
-        let exists: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM goals WHERE owner = ?1 AND id = ?2)",
-            params![owner, id],
-            |row| row.get(0),
-        )?;
-        if !exists {
-            return Err(GoalStoreError::NotFound { id: id.to_string() });
-        }
-        connection
-            .query_row(
-                "SELECT owner, goal_id, checkpoint_revision, claim_generation, updated_at_ms, \
+        self.read(|connection| {
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM goals WHERE owner = ?1 AND id = ?2)",
+                params![owner, id],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(GoalStoreError::NotFound { id: id.to_string() });
+            }
+            connection
+                .query_row(
+                    "SELECT owner, goal_id, checkpoint_revision, claim_generation, updated_at_ms, \
                  payload_json, payload_sha256 FROM goal_pursuit_checkpoints \
                  WHERE owner = ?1 AND goal_id = ?2",
-                params![owner, id],
-                row_to_pursuit_checkpoint,
-            )
-            .optional()
-            .map_err(GoalStoreError::from)
+                    params![owner, id],
+                    row_to_pursuit_checkpoint,
+                )
+                .optional()
+                .map_err(GoalStoreError::from)
+        })
     }
 
     fn record_quota_handoff(
@@ -1581,30 +1681,32 @@ impl GoalStore for SqliteGoalStore {
         validate_goal_id(id)?;
         event.validate()?;
         let at = normalize_timestamp(at)?;
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let before = get_in_transaction(&transaction, owner, id)?
-            .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?;
-        let Some(state) = state_for_event(&before, event)? else {
-            return Ok(None);
-        };
-        let persisted = state.clone();
-        let (after, _) = mutate_in_transaction(
-            &transaction,
-            &before,
-            GoalEventKind::Progress,
-            "record quota handoff",
-            at,
-            move |_before, after, _effective_at, _lease_at| {
-                after.continuity_state = Some(persisted);
-                Ok((
-                    Some("quota_handoff".into()),
-                    Some(format!("quota event {}", event.event_id)),
-                ))
-            },
-        )?;
-        transaction.commit()?;
-        Ok(after.continuity_state)
+        self.write(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let before = get_in_transaction(&transaction, owner, id)?
+                .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?;
+            let Some(state) = state_for_event(&before, event)? else {
+                return Ok(None);
+            };
+            let persisted = state.clone();
+            let (after, _) = mutate_in_transaction(
+                &transaction,
+                &before,
+                GoalEventKind::Progress,
+                "record quota handoff",
+                at,
+                move |_before, after, _effective_at, _lease_at| {
+                    after.continuity_state = Some(persisted);
+                    Ok((
+                        Some("quota_handoff".into()),
+                        Some(format!("quota event {}", event.event_id)),
+                    ))
+                },
+            )?;
+            transaction.commit()?;
+            Ok(after.continuity_state)
+        })
     }
 
     fn record_continuity_signal(
@@ -1618,67 +1720,69 @@ impl GoalStore for SqliteGoalStore {
         validate_goal_id(id)?;
         signal.validate()?;
         let at = normalize_timestamp(at)?;
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let before = get_in_transaction(&transaction, owner, id)?
-            .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?;
-        if before.status != GoalStatus::InProgress {
-            return Err(GoalStoreError::InvalidStatus {
-                id: id.to_string(),
-                operation: "record continuity signal for",
-                status: before.status,
-            });
-        }
-        let state = before.continuity_state.as_ref().ok_or_else(|| {
-            GoalStoreError::InvalidInput("goal has no visible continuity state".into())
-        })?;
-        let (next, persisted_signal, changed) = with_ready_signal(state, signal)?;
-        if !changed {
-            return Ok(GoalContinuitySignalResult {
-                goal_id: id.to_string(),
-                changed: false,
-                signal: persisted_signal,
-                state: next,
-            });
-        }
-        let persisted = next.clone();
-        let signal_detail = match &persisted_signal.review_check {
-            Some(review) => format!(
-                "{} recorded for {}#{} observation {}",
-                match persisted_signal.kind {
-                    crate::GoalContinuitySignalKind::ReviewChecksPassed => {
-                        "review checks passed"
-                    }
-                    crate::GoalContinuitySignalKind::ReviewChecksFailed => {
-                        "review checks failed"
-                    }
-                    crate::GoalContinuitySignalKind::QuotaReset => unreachable!(),
+        self.write(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let before = get_in_transaction(&transaction, owner, id)?
+                .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?;
+            if before.status != GoalStatus::InProgress {
+                return Err(GoalStoreError::InvalidStatus {
+                    id: id.to_string(),
+                    operation: "record continuity signal for",
+                    status: before.status,
+                });
+            }
+            let state = before.continuity_state.as_ref().ok_or_else(|| {
+                GoalStoreError::InvalidInput("goal has no visible continuity state".into())
+            })?;
+            let (next, persisted_signal, changed) = with_ready_signal(state, signal)?;
+            if !changed {
+                return Ok(GoalContinuitySignalResult {
+                    goal_id: id.to_string(),
+                    changed: false,
+                    signal: persisted_signal,
+                    state: next,
+                });
+            }
+            let persisted = next.clone();
+            let signal_detail = match &persisted_signal.review_check {
+                Some(review) => format!(
+                    "{} recorded for {}#{} observation {}",
+                    match persisted_signal.kind {
+                        crate::GoalContinuitySignalKind::ReviewChecksPassed => {
+                            "review checks passed"
+                        }
+                        crate::GoalContinuitySignalKind::ReviewChecksFailed => {
+                            "review checks failed"
+                        }
+                        crate::GoalContinuitySignalKind::QuotaReset => unreachable!(),
+                    },
+                    review.repository,
+                    review.pull_request,
+                    review.observation_id
+                ),
+                None => "quota reset signal recorded".into(),
+            };
+            let (after, _) = mutate_in_transaction(
+                &transaction,
+                &before,
+                GoalEventKind::Progress,
+                "record continuity signal for",
+                at,
+                move |_before, after, _effective_at, _lease_at| {
+                    after.continuity_state = Some(persisted);
+                    Ok((Some("continuity_signal".into()), Some(signal_detail)))
                 },
-                review.repository,
-                review.pull_request,
-                review.observation_id
-            ),
-            None => "quota reset signal recorded".into(),
-        };
-        let (after, _) = mutate_in_transaction(
-            &transaction,
-            &before,
-            GoalEventKind::Progress,
-            "record continuity signal for",
-            at,
-            move |_before, after, _effective_at, _lease_at| {
-                after.continuity_state = Some(persisted);
-                Ok((Some("continuity_signal".into()), Some(signal_detail)))
-            },
-        )?;
-        transaction.commit()?;
-        Ok(GoalContinuitySignalResult {
-            goal_id: id.to_string(),
-            changed: true,
-            signal: persisted_signal,
-            state: after.continuity_state.ok_or_else(|| {
-                GoalStoreError::CorruptData("continuity signal state disappeared".into())
-            })?,
+            )?;
+            transaction.commit()?;
+            Ok(GoalContinuitySignalResult {
+                goal_id: id.to_string(),
+                changed: true,
+                signal: persisted_signal,
+                state: after.continuity_state.ok_or_else(|| {
+                    GoalStoreError::CorruptData("continuity signal state disappeared".into())
+                })?,
+            })
         })
     }
 
@@ -1708,20 +1812,22 @@ impl GoalStore for SqliteGoalStore {
             ));
         }
         let occurred_at = normalize_timestamp(at)?;
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let before = get_in_transaction(&transaction, owner, id)?
-            .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?;
-        let result = record_pursuit_checkpoint_in_transaction(
-            &transaction,
-            &before,
-            checkpoint,
-            stage,
-            detail,
-            occurred_at,
-        )?;
-        transaction.commit()?;
-        Ok(result)
+        self.write(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let before = get_in_transaction(&transaction, owner, id)?
+                .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?;
+            let result = record_pursuit_checkpoint_in_transaction(
+                &transaction,
+                &before,
+                checkpoint,
+                stage,
+                detail,
+                occurred_at,
+            )?;
+            transaction.commit()?;
+            Ok(result)
+        })
     }
 
     fn start(&self, owner: &str, id: &str, at: DateTime<Utc>) -> Result<GoalRecord> {
@@ -1849,67 +1955,69 @@ impl GoalStore for SqliteGoalStore {
         validate_optional_reason("completion summary", summary)?;
         validate_optional_reason("waive reason", waive_reason)?;
         let occurred_at = normalize_timestamp(at)?;
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let before = get_in_transaction(&transaction, owner, id)?
-            .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?;
-        ensure_substantive_acceptance_criteria(&before.acceptance_criteria)?;
-        ensure_transition(&before, GoalStatus::Completed, "complete")?;
-        // Lease evaluation uses the caller's unclamped time so a prior future-dated
-        // mutation cannot false-expire an active lease via the monotonic clamp.
-        ensure_lease_holder(&before, worker_id, occurred_at)?;
-        let verified = verifier_satisfied_indices(&transaction, owner, id)?;
-        // Completion requires durable independent verifier evidence per criterion,
-        // not bare self-asserted satisfy_criterion alone. Waiver covers the rest
-        // without forging satisfied_at.
-        let unresolved: Vec<String> = before
-            .acceptance_criteria
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| !verified.contains(index))
-            .map(|(index, criterion)| format!("{index}:{}", criterion.kind))
-            .collect();
-        let mut base = before;
-        if !unresolved.is_empty() {
-            let Some(reason) = waive_reason else {
-                return Err(GoalStoreError::CriteriaUnsatisfied {
-                    id: id.to_string(),
-                    remaining: unresolved.len(),
-                });
-            };
-            let detail = format!("waived [{}]: {reason}", unresolved.join(", "));
-            let (waived, _event) = mutate_in_transaction(
+        self.write(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let before = get_in_transaction(&transaction, owner, id)?
+                .ok_or_else(|| GoalStoreError::NotFound { id: id.to_string() })?;
+            ensure_substantive_acceptance_criteria(&before.acceptance_criteria)?;
+            ensure_transition(&before, GoalStatus::Completed, "complete")?;
+            // Lease evaluation uses the caller's unclamped time so a prior future-dated
+            // mutation cannot false-expire an active lease via the monotonic clamp.
+            ensure_lease_holder(&before, worker_id, occurred_at)?;
+            let verified = verifier_satisfied_indices(&transaction, owner, id)?;
+            // Completion requires durable independent verifier evidence per criterion,
+            // not bare self-asserted satisfy_criterion alone. Waiver covers the rest
+            // without forging satisfied_at.
+            let unresolved: Vec<String> = before
+                .acceptance_criteria
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !verified.contains(index))
+                .map(|(index, criterion)| format!("{index}:{}", criterion.kind))
+                .collect();
+            let mut base = before;
+            if !unresolved.is_empty() {
+                let Some(reason) = waive_reason else {
+                    return Err(GoalStoreError::CriteriaUnsatisfied {
+                        id: id.to_string(),
+                        remaining: unresolved.len(),
+                    });
+                };
+                let detail = format!("waived [{}]: {reason}", unresolved.join(", "));
+                let (waived, _event) = mutate_in_transaction(
+                    &transaction,
+                    &base,
+                    GoalEventKind::CriteriaWaived,
+                    "waive acceptance criteria on",
+                    occurred_at,
+                    |_before, _after, _effective_at, _lease_at| {
+                        Ok((Some("waive".into()), Some(detail)))
+                    },
+                )?;
+                base = waived;
+            }
+            let (after, _event) = mutate_in_transaction(
                 &transaction,
                 &base,
-                GoalEventKind::CriteriaWaived,
-                "waive acceptance criteria on",
+                GoalEventKind::Completed,
+                "complete",
                 occurred_at,
-                |_before, _after, _effective_at, _lease_at| {
-                    Ok((Some("waive".into()), Some(detail)))
+                |before, after, effective_at, _lease_at| {
+                    ensure_transition(before, GoalStatus::Completed, "complete")?;
+                    after.status = GoalStatus::Completed;
+                    after.finished_at = Some(effective_at);
+                    // Terminal states release the lease.
+                    clear_lease(after);
+                    if let Some(summary) = summary {
+                        after.completion_summary = Some(summary.to_string());
+                    }
+                    Ok((None, summary.map(str::to_string)))
                 },
             )?;
-            base = waived;
-        }
-        let (after, _event) = mutate_in_transaction(
-            &transaction,
-            &base,
-            GoalEventKind::Completed,
-            "complete",
-            occurred_at,
-            |before, after, effective_at, _lease_at| {
-                ensure_transition(before, GoalStatus::Completed, "complete")?;
-                after.status = GoalStatus::Completed;
-                after.finished_at = Some(effective_at);
-                // Terminal states release the lease.
-                clear_lease(after);
-                if let Some(summary) = summary {
-                    after.completion_summary = Some(summary.to_string());
-                }
-                Ok((None, summary.map(str::to_string)))
-            },
-        )?;
-        transaction.commit()?;
-        Ok(after)
+            transaction.commit()?;
+            Ok(after)
+        })
     }
 
     fn fail(
@@ -1999,17 +2107,19 @@ impl GoalStore for SqliteGoalStore {
         let timeout_secs = i64::try_from(request.timeout.as_secs())
             .map_err(|_| GoalStoreError::InvalidInput("takeover timeout is out of range".into()))?;
         let approval_id = format!("continuity-{}", Uuid::now_v7());
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let goal = get_in_transaction(&transaction, owner, &request.goal_id)?.ok_or_else(|| {
-            GoalStoreError::NotFound {
-                id: request.goal_id.clone(),
-            }
-        })?;
-        validate_takeover_request(request, &goal)?;
-        validate_upstream_continuity_evidence(&transaction, owner, request)?;
-        transaction.execute(
-            "INSERT INTO goal_takeover_approvals (approval_id, owner, goal_id, step_id, \
+        self.write(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let goal =
+                get_in_transaction(&transaction, owner, &request.goal_id)?.ok_or_else(|| {
+                    GoalStoreError::NotFound {
+                        id: request.goal_id.clone(),
+                    }
+                })?;
+            validate_takeover_request(request, &goal)?;
+            validate_upstream_continuity_evidence(&transaction, owner, request)?;
+            transaction.execute(
+                "INSERT INTO goal_takeover_approvals (approval_id, owner, goal_id, step_id, \
              step_kind, quota_event_id, snapshot_digest, target_profile, target_provider, \
              target_protocol, target_harness, target_model, workdir, sandbox, timeout_seconds, \
              goal_revision, plan_snapshot_json, upstream_approval_id, upstream_run_id, \
@@ -2017,35 +2127,36 @@ impl GoalStore for SqliteGoalStore {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
              ?17, ?18, ?19, ?20, 'pending', ?21, ?21) \
              ON CONFLICT(owner, snapshot_digest) DO NOTHING",
-            params![
-                approval_id,
-                owner,
-                request.goal_id,
-                request.step_id,
-                request.step_kind,
-                request.quota_event_id,
-                snapshot_digest,
-                request.target.profile,
-                request.target.provider,
-                request.target.protocol,
-                request.target.harness,
-                request.target.model,
-                request.workdir.to_str().ok_or_else(|| {
-                    GoalStoreError::InvalidInput("takeover workdir must be valid UTF-8".into())
-                })?,
-                request.sandbox.as_str(),
-                timeout_secs,
-                counter_to_i64(request.goal_revision, "takeover goal revision")?,
-                plan_snapshot_json,
-                request.upstream_approval_id,
-                request.upstream_run_id,
-                request.upstream_run_status.map(TakeoverRunStatus::as_str),
-                at.timestamp_millis(),
-            ],
-        )?;
-        let approval = select_takeover_approval(&transaction, owner, &snapshot_digest)?;
-        transaction.commit()?;
-        Ok(approval)
+                params![
+                    approval_id,
+                    owner,
+                    request.goal_id,
+                    request.step_id,
+                    request.step_kind,
+                    request.quota_event_id,
+                    snapshot_digest,
+                    request.target.profile,
+                    request.target.provider,
+                    request.target.protocol,
+                    request.target.harness,
+                    request.target.model,
+                    request.workdir.to_str().ok_or_else(|| {
+                        GoalStoreError::InvalidInput("takeover workdir must be valid UTF-8".into())
+                    })?,
+                    request.sandbox.as_str(),
+                    timeout_secs,
+                    counter_to_i64(request.goal_revision, "takeover goal revision")?,
+                    plan_snapshot_json,
+                    request.upstream_approval_id,
+                    request.upstream_run_id,
+                    request.upstream_run_status.map(TakeoverRunStatus::as_str),
+                    at.timestamp_millis(),
+                ],
+            )?;
+            let approval = select_takeover_approval(&transaction, owner, &snapshot_digest)?;
+            transaction.commit()?;
+            Ok(approval)
+        })
     }
 
     fn decide_takeover_approval(
@@ -2062,49 +2173,47 @@ impl GoalStore for SqliteGoalStore {
         validate_worker(decided_by)?;
         validate_optional_reason("takeover decision reason", reason)?;
         let at = normalize_timestamp(at)?;
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let before =
-            select_takeover_approval_by_id(&transaction, owner, approval_id)?.ok_or_else(|| {
-                GoalStoreError::TakeoverApprovalNotFound {
+        self.write(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let before = select_takeover_approval_by_id(&transaction, owner, approval_id)?
+                .ok_or_else(|| GoalStoreError::TakeoverApprovalNotFound {
                     id: approval_id.to_string(),
-                }
-            })?;
-        if before.status != TakeoverApprovalStatus::Pending {
-            return Err(GoalStoreError::TakeoverApprovalAlreadyDecided {
-                id: approval_id.to_string(),
-            });
-        }
-        let next_status = match decision {
-            TakeoverDecision::Approve => TakeoverApprovalStatus::Approved,
-            TakeoverDecision::Reject => TakeoverApprovalStatus::Rejected,
-        };
-        let changed = transaction.execute(
-            "UPDATE goal_takeover_approvals SET status = ?1, decided_by = ?2, \
+                })?;
+            if before.status != TakeoverApprovalStatus::Pending {
+                return Err(GoalStoreError::TakeoverApprovalAlreadyDecided {
+                    id: approval_id.to_string(),
+                });
+            }
+            let next_status = match decision {
+                TakeoverDecision::Approve => TakeoverApprovalStatus::Approved,
+                TakeoverDecision::Reject => TakeoverApprovalStatus::Rejected,
+            };
+            let changed = transaction.execute(
+                "UPDATE goal_takeover_approvals SET status = ?1, decided_by = ?2, \
              decision_reason = ?3, decided_at_ms = ?4, updated_at_ms = ?4 \
              WHERE owner = ?5 AND approval_id = ?6 AND status = 'pending'",
-            params![
-                next_status.as_str(),
-                decided_by,
-                reason,
-                at.timestamp_millis(),
-                owner,
-                approval_id,
-            ],
-        )?;
-        if changed != 1 {
-            return Err(GoalStoreError::TakeoverApprovalAlreadyDecided {
-                id: approval_id.to_string(),
-            });
-        }
-        let after =
-            select_takeover_approval_by_id(&transaction, owner, approval_id)?.ok_or_else(|| {
-                GoalStoreError::TakeoverApprovalNotFound {
+                params![
+                    next_status.as_str(),
+                    decided_by,
+                    reason,
+                    at.timestamp_millis(),
+                    owner,
+                    approval_id,
+                ],
+            )?;
+            if changed != 1 {
+                return Err(GoalStoreError::TakeoverApprovalAlreadyDecided {
                     id: approval_id.to_string(),
-                }
-            })?;
-        transaction.commit()?;
-        Ok(after)
+                });
+            }
+            let after = select_takeover_approval_by_id(&transaction, owner, approval_id)?
+                .ok_or_else(|| GoalStoreError::TakeoverApprovalNotFound {
+                    id: approval_id.to_string(),
+                })?;
+            transaction.commit()?;
+            Ok(after)
+        })
     }
 
     fn consume_takeover_approval(
@@ -2116,79 +2225,83 @@ impl GoalStore for SqliteGoalStore {
         validate_owner(owner)?;
         validate_goal_id(approval_id)?;
         let occurred_at = normalize_timestamp(at)?;
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let approval = select_takeover_approval_by_id(&transaction, owner, approval_id)?
-            .ok_or_else(|| GoalStoreError::TakeoverApprovalNotFound {
-                id: approval_id.to_string(),
-            })?;
-        if approval.status != TakeoverApprovalStatus::Approved {
-            return Err(GoalStoreError::TakeoverApprovalNotExecutable {
-                id: approval_id.to_string(),
-                status: approval.status,
-            });
-        }
-        let goal =
-            get_in_transaction(&transaction, owner, &approval.goal_id)?.ok_or_else(|| {
-                GoalStoreError::NotFound {
-                    id: approval.goal_id.clone(),
-                }
-            })?;
-        validate_takeover_boundary(&approval, &goal)?;
-        validate_upstream_approval_record(&transaction, owner, &approval)?;
-        let (after, _event) = mutate_in_transaction(
-            &transaction,
-            &goal,
-            GoalEventKind::Progress,
-            "consume takeover approval for",
-            occurred_at,
-            |before, after, _effective_at, _lease_at| {
-                if before.status != GoalStatus::InProgress {
-                    return Err(GoalStoreError::InvalidStatus {
-                        id: before.id.clone(),
-                        operation: "consume takeover approval for",
-                        status: before.status,
-                    });
-                }
-                let Some(state) = before.continuity_state.as_ref() else {
-                    return Err(GoalStoreError::TakeoverBoundaryChanged {
-                        id: approval_id.to_string(),
-                    });
-                };
-                if ready_approval_target(state, &approval.step_id, &approval.step_kind).is_none() {
-                    return Err(GoalStoreError::TakeoverBoundaryChanged {
-                        id: approval_id.to_string(),
-                    });
-                }
-                after.continuity_state = Some(with_step_status(
-                    state,
-                    &approval.step_id,
-                    GoalContinuityStepStatus::InFlight,
-                )?);
-                Ok((
-                    Some("takeover.consume".into()),
-                    Some(format!("approval {approval_id} consumed")),
-                ))
-            },
-        )?;
-        let _ = after;
-        let changed = transaction.execute(
-            "UPDATE goal_takeover_approvals SET status = 'in_flight', updated_at_ms = ?1 \
+        self.write(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let approval = select_takeover_approval_by_id(&transaction, owner, approval_id)?
+                .ok_or_else(|| GoalStoreError::TakeoverApprovalNotFound {
+                    id: approval_id.to_string(),
+                })?;
+            if approval.status != TakeoverApprovalStatus::Approved {
+                return Err(GoalStoreError::TakeoverApprovalNotExecutable {
+                    id: approval_id.to_string(),
+                    status: approval.status,
+                });
+            }
+            let goal =
+                get_in_transaction(&transaction, owner, &approval.goal_id)?.ok_or_else(|| {
+                    GoalStoreError::NotFound {
+                        id: approval.goal_id.clone(),
+                    }
+                })?;
+            validate_takeover_boundary(&approval, &goal)?;
+            validate_upstream_approval_record(&transaction, owner, &approval)?;
+            let (after, _event) = mutate_in_transaction(
+                &transaction,
+                &goal,
+                GoalEventKind::Progress,
+                "consume takeover approval for",
+                occurred_at,
+                |before, after, _effective_at, _lease_at| {
+                    if before.status != GoalStatus::InProgress {
+                        return Err(GoalStoreError::InvalidStatus {
+                            id: before.id.clone(),
+                            operation: "consume takeover approval for",
+                            status: before.status,
+                        });
+                    }
+                    let Some(state) = before.continuity_state.as_ref() else {
+                        return Err(GoalStoreError::TakeoverBoundaryChanged {
+                            id: approval_id.to_string(),
+                        });
+                    };
+                    if ready_approval_target(state, &approval.step_id, &approval.step_kind)
+                        .is_none()
+                    {
+                        return Err(GoalStoreError::TakeoverBoundaryChanged {
+                            id: approval_id.to_string(),
+                        });
+                    }
+                    after.continuity_state = Some(with_step_status(
+                        state,
+                        &approval.step_id,
+                        GoalContinuityStepStatus::InFlight,
+                    )?);
+                    Ok((
+                        Some("takeover.consume".into()),
+                        Some(format!("approval {approval_id} consumed")),
+                    ))
+                },
+            )?;
+            let _ = after;
+            let changed = transaction.execute(
+                "UPDATE goal_takeover_approvals SET status = 'in_flight', updated_at_ms = ?1 \
              WHERE owner = ?2 AND approval_id = ?3 AND status = 'approved'",
-            params![occurred_at.timestamp_millis(), owner, approval_id],
-        )?;
-        if changed != 1 {
-            return Err(GoalStoreError::TakeoverApprovalNotExecutable {
-                id: approval_id.to_string(),
-                status: approval.status,
-            });
-        }
-        let consumed = select_takeover_approval_by_id(&transaction, owner, approval_id)?
-            .ok_or_else(|| GoalStoreError::TakeoverApprovalNotFound {
-                id: approval_id.to_string(),
-            })?;
-        transaction.commit()?;
-        Ok(consumed)
+                params![occurred_at.timestamp_millis(), owner, approval_id],
+            )?;
+            if changed != 1 {
+                return Err(GoalStoreError::TakeoverApprovalNotExecutable {
+                    id: approval_id.to_string(),
+                    status: approval.status,
+                });
+            }
+            let consumed = select_takeover_approval_by_id(&transaction, owner, approval_id)?
+                .ok_or_else(|| GoalStoreError::TakeoverApprovalNotFound {
+                    id: approval_id.to_string(),
+                })?;
+            transaction.commit()?;
+            Ok(consumed)
+        })
     }
 
     fn finish_takeover_approval(
@@ -2204,98 +2317,100 @@ impl GoalStore for SqliteGoalStore {
         let occurred_at = normalize_timestamp(at)?;
         let next_status = finish.terminal_approval_status();
         let next_step_status = finish.terminal_step_status();
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let approval = select_takeover_approval_by_id(&transaction, owner, approval_id)?
-            .ok_or_else(|| GoalStoreError::TakeoverApprovalNotFound {
-                id: approval_id.to_string(),
-            })?;
-        if approval.status != TakeoverApprovalStatus::InFlight {
-            return Err(GoalStoreError::TakeoverApprovalNotExecutable {
-                id: approval_id.to_string(),
-                status: approval.status,
-            });
-        }
-        let goal =
-            get_in_transaction(&transaction, owner, &approval.goal_id)?.ok_or_else(|| {
-                GoalStoreError::NotFound {
-                    id: approval.goal_id.clone(),
-                }
-            })?;
-        let (_, _event) = mutate_in_transaction(
-            &transaction,
-            &goal,
-            GoalEventKind::Progress,
-            "finish takeover approval for",
-            occurred_at,
-            |before, after, _effective_at, _lease_at| {
-                let Some(state) = before.continuity_state.as_ref() else {
-                    return Err(GoalStoreError::TakeoverBoundaryChanged {
-                        id: approval_id.to_string(),
-                    });
-                };
-                if !state.handoff_plan.steps.iter().any(|step| {
-                    step.id == approval.step_id && step.status == GoalContinuityStepStatus::InFlight
-                }) {
-                    return Err(GoalStoreError::TakeoverBoundaryChanged {
-                        id: approval_id.to_string(),
-                    });
-                }
-                let stale_repair = approval.step_id == "repair_failed_review"
-                    && next_step_status == GoalContinuityStepStatus::Done
-                    && state.ready_signals.iter().rev().find(|signal| {
-                        signal.kind == crate::GoalContinuitySignalKind::ReviewChecksFailed
-                    }) != approval
-                        .plan_snapshot
-                        .ready_signals
-                        .iter()
-                        .rev()
-                        .find(|signal| {
-                            signal.kind == crate::GoalContinuitySignalKind::ReviewChecksFailed
+        self.write(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let approval = select_takeover_approval_by_id(&transaction, owner, approval_id)?
+                .ok_or_else(|| GoalStoreError::TakeoverApprovalNotFound {
+                    id: approval_id.to_string(),
+                })?;
+            if approval.status != TakeoverApprovalStatus::InFlight {
+                return Err(GoalStoreError::TakeoverApprovalNotExecutable {
+                    id: approval_id.to_string(),
+                    status: approval.status,
+                });
+            }
+            let goal =
+                get_in_transaction(&transaction, owner, &approval.goal_id)?.ok_or_else(|| {
+                    GoalStoreError::NotFound {
+                        id: approval.goal_id.clone(),
+                    }
+                })?;
+            let (_, _event) = mutate_in_transaction(
+                &transaction,
+                &goal,
+                GoalEventKind::Progress,
+                "finish takeover approval for",
+                occurred_at,
+                |before, after, _effective_at, _lease_at| {
+                    let Some(state) = before.continuity_state.as_ref() else {
+                        return Err(GoalStoreError::TakeoverBoundaryChanged {
+                            id: approval_id.to_string(),
                         });
-                after.continuity_state = Some(with_step_status(
-                    state,
-                    &approval.step_id,
-                    if stale_repair {
-                        GoalContinuityStepStatus::Ready
-                    } else {
-                        next_step_status
-                    },
-                )?);
-                Ok((Some("takeover.finish".into()), Some(finish.detail.clone())))
-            },
-        )?;
-        let blocker = if !finish.run_status.is_success() {
-            Some(&finish.detail)
-        } else {
-            None
-        };
-        let changed = transaction.execute(
-            "UPDATE goal_takeover_approvals SET status = ?1, run_id = ?2, run_status = ?3, \
+                    };
+                    if !state.handoff_plan.steps.iter().any(|step| {
+                        step.id == approval.step_id
+                            && step.status == GoalContinuityStepStatus::InFlight
+                    }) {
+                        return Err(GoalStoreError::TakeoverBoundaryChanged {
+                            id: approval_id.to_string(),
+                        });
+                    }
+                    let stale_repair =
+                        approval.step_id == "repair_failed_review"
+                            && next_step_status == GoalContinuityStepStatus::Done
+                            && state.ready_signals.iter().rev().find(|signal| {
+                                signal.kind == crate::GoalContinuitySignalKind::ReviewChecksFailed
+                            }) != approval.plan_snapshot.ready_signals.iter().rev().find(
+                                |signal| {
+                                    signal.kind
+                                        == crate::GoalContinuitySignalKind::ReviewChecksFailed
+                                },
+                            );
+                    after.continuity_state = Some(with_step_status(
+                        state,
+                        &approval.step_id,
+                        if stale_repair {
+                            GoalContinuityStepStatus::Ready
+                        } else {
+                            next_step_status
+                        },
+                    )?);
+                    Ok((Some("takeover.finish".into()), Some(finish.detail.clone())))
+                },
+            )?;
+            let blocker = if !finish.run_status.is_success() {
+                Some(&finish.detail)
+            } else {
+                None
+            };
+            let changed = transaction.execute(
+                "UPDATE goal_takeover_approvals SET status = ?1, run_id = ?2, run_status = ?3, \
              blocker_reason = ?4, updated_at_ms = ?5 \
              WHERE owner = ?6 AND approval_id = ?7 AND status = 'in_flight'",
-            params![
-                next_status.as_str(),
-                finish.run_id,
-                finish.run_status.as_str(),
-                blocker,
-                occurred_at.timestamp_millis(),
-                owner,
-                approval_id,
-            ],
-        )?;
-        if changed != 1 {
-            return Err(GoalStoreError::TakeoverApprovalNotExecutable {
-                id: approval_id.to_string(),
-                status: approval.status,
-            });
-        }
-        let settled = select_takeover_approval_by_id(&transaction, owner, approval_id)?
-            .ok_or_else(|| GoalStoreError::TakeoverApprovalNotFound {
-                id: approval_id.to_string(),
-            })?;
-        transaction.commit()?;
-        Ok(settled)
+                params![
+                    next_status.as_str(),
+                    finish.run_id,
+                    finish.run_status.as_str(),
+                    blocker,
+                    occurred_at.timestamp_millis(),
+                    owner,
+                    approval_id,
+                ],
+            )?;
+            if changed != 1 {
+                return Err(GoalStoreError::TakeoverApprovalNotExecutable {
+                    id: approval_id.to_string(),
+                    status: approval.status,
+                });
+            }
+            let settled = select_takeover_approval_by_id(&transaction, owner, approval_id)?
+                .ok_or_else(|| GoalStoreError::TakeoverApprovalNotFound {
+                    id: approval_id.to_string(),
+                })?;
+            transaction.commit()?;
+            Ok(settled)
+        })
     }
 
     fn get_takeover_approval(
@@ -2305,8 +2420,7 @@ impl GoalStore for SqliteGoalStore {
     ) -> Result<Option<TakeoverApproval>> {
         validate_owner(owner)?;
         validate_goal_id(approval_id)?;
-        let connection = self.connection()?;
-        select_takeover_approval_by_id(&connection, owner, approval_id)
+        self.read(|connection| select_takeover_approval_by_id(&connection, owner, approval_id))
     }
 
     fn list_takeover_approvals(
@@ -2318,8 +2432,7 @@ impl GoalStore for SqliteGoalStore {
         if let Some(goal_id) = goal_id {
             validate_goal_id(goal_id)?;
         }
-        let connection = self.connection()?;
-        list_takeover_approvals_in_connection(&connection, owner, goal_id)
+        self.read(|connection| list_takeover_approvals_in_connection(&connection, owner, goal_id))
     }
 }
 
@@ -3192,70 +3305,139 @@ fn map_create_error(error: rusqlite::Error, id: &str) -> GoalStoreError {
     }
 }
 
-fn configure_connection(connection: &Connection) -> Result<()> {
-    connection.pragma_update(None, "foreign_keys", "ON")?;
-    enable_wal(connection)?;
-    connection.pragma_update(None, "synchronous", "FULL")?;
-    Ok(())
-}
-
-fn enable_wal(connection: &Connection) -> Result<()> {
-    let deadline = std::time::Instant::now() + BUSY_TIMEOUT;
-    loop {
-        match connection.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0)) {
-            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
-            Ok(_) => {}
-            Err(rusqlite::Error::SqliteFailure(error, _))
-                if matches!(
-                    error.code,
-                    ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
-                ) && std::time::Instant::now() < deadline =>
-            {
-                std::thread::sleep(Duration::from_millis(10));
-                continue;
-            }
-            Err(error) => return Err(error.into()),
-        }
-        match connection
-            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0))
-        {
-            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
-            Ok(mode) => {
-                return Err(GoalStoreError::Io(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    format!(
-                        "failed to enable SQLite WAL journal mode: active journal_mode is `{mode}`"
-                    ),
-                )));
-            }
-            Err(rusqlite::Error::SqliteFailure(error, _))
-                if matches!(
-                    error.code,
-                    ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
-                ) && std::time::Instant::now() < deadline =>
-            {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => return Err(error.into()),
-        }
+fn ends_with_path_separator(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    #[cfg(windows)]
+    {
+        bytes.ends_with(b"\\") || bytes.ends_with(b"/")
+    }
+    #[cfg(not(windows))]
+    {
+        bytes.ends_with(b"/")
     }
 }
 
-/// Read-only connections must not change journal mode or synchronous flags.
-/// Both of those pragmas can rewrite the database file.
-fn configure_readonly_connection(connection: &Connection) -> Result<()> {
-    connection.pragma_update(None, "foreign_keys", "ON")?;
-    connection.pragma_update(None, "query_only", "ON")?;
-    Ok(())
+/// Normalize a goal database path into a stable per-file lock key without
+/// creating directories or files on disk.
+///
+/// Canonicalizes the deepest existing ancestor and replays any not-yet-created
+/// trailing components so `open` (before file/parent creation) and subsequent
+/// `open` / `open_readonly` calls (after creation) map to the same shard key.
+/// On Windows, non-verbatim DOS trailing dots and spaces are normalized across
+/// replayed path components to match Win32 and SQLite path resolution while
+/// preserving verbatim (`\\?\` and `\\?\UNC\`) path boundaries. On Windows and
+/// macOS, the key is case-folded so case-varied spellings of the same file
+/// share one mutex; Linux preserves exact case.
+fn canonical_lock_key(path: &Path) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() || path.file_name().is_none() || ends_with_path_separator(path) {
+        return Err(GoalStoreError::InvalidInput(
+            "goal database path must include a file name".into(),
+        ));
+    }
+    #[cfg(windows)]
+    let verbatim = is_windows_verbatim(path);
+    #[cfg(windows)]
+    if !verbatim {
+        for component in path.components() {
+            if let Component::Normal(name) = component {
+                let _ = trim_windows_component(name)?;
+            }
+        }
+    }
+    let absolute = std::path::absolute(path)?;
+    if absolute.file_name().is_none() || ends_with_path_separator(&absolute) {
+        return Err(GoalStoreError::InvalidInput(
+            "goal database path must include a file name".into(),
+        ));
+    }
+    let mut cursor = absolute.as_path();
+    let mut tail = Vec::new();
+    let canonical_base = loop {
+        match std::fs::canonicalize(cursor) {
+            Ok(canonical) => break canonical,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                let Some(parent) = cursor.parent() else {
+                    return Err(error.into());
+                };
+                let component = cursor
+                    .components()
+                    .next_back()
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+                if matches!(component, Component::RootDir | Component::Prefix(_)) {
+                    return Err(error.into());
+                }
+                tail.push(component);
+                cursor = parent;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let mut resolved = canonical_base;
+    for component in tail.into_iter().rev() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) => {
+                #[cfg(windows)]
+                if !verbatim {
+                    resolved.push(trim_windows_component(name)?);
+                    continue;
+                }
+                resolved.push(name);
+            }
+            Component::RootDir | Component::Prefix(_) => {}
+        }
+    }
+    if resolved.file_name().is_none() {
+        return Err(GoalStoreError::InvalidInput(
+            "goal database path must include a file name".into(),
+        ));
+    }
+    Ok(fold_lock_key_case(resolved))
 }
 
-fn open_readonly_database(path: &Path) -> Result<Connection> {
-    #[cfg(windows)]
-    require_existing_goal_database(path)?;
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    Ok(Connection::open_with_flags(path, flags)?)
+#[cfg(windows)]
+fn fold_lock_key_case(path: PathBuf) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+
+    if let Some(utf8) = path.to_str() {
+        return PathBuf::from(utf8.to_lowercase());
+    }
+    let mut folded = Vec::new();
+    for unit in path.as_os_str().encode_wide() {
+        if let Some(ch) = char::from_u32(u32::from(unit)) {
+            let mut buf = [0_u16; 2];
+            for lower in ch.to_lowercase() {
+                folded.extend_from_slice(lower.encode_utf16(&mut buf));
+            }
+        } else {
+            folded.push(unit);
+        }
+    }
+    PathBuf::from(std::ffi::OsString::from_wide(&folded))
+}
+
+#[cfg(target_os = "macos")]
+fn fold_lock_key_case(path: PathBuf) -> PathBuf {
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+
+    if let Some(utf8) = path.to_str() {
+        return PathBuf::from(utf8.to_lowercase());
+    }
+    let bytes = path.as_os_str().as_bytes().to_ascii_lowercase();
+    PathBuf::from(std::ffi::OsString::from_vec(bytes))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn fold_lock_key_case(path: PathBuf) -> PathBuf {
+    path
 }
 
 fn require_existing_goal_database(path: &Path) -> Result<()> {
@@ -3394,146 +3576,11 @@ fn validate_schema(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn open_database(path: &Path) -> Result<Connection> {
-    #[cfg(windows)]
-    {
-        reject_symlink_components(path)?;
-        reject_existing_sidecar_symlinks(path)?;
-        validate_database_files_strict(path)?;
-    }
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    Ok(Connection::open_with_flags(path, flags)?)
-}
-
-fn process_connection_lock(path: &Path) -> Result<Arc<Mutex<()>>> {
-    let key = canonical_lock_key(path)?;
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
-    let mut locks = LOCKS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // The store holds the strong Arc; the registry only keeps Weak so the
-    // mutex dies with the last store handle. Sweep dead entries on lookup so
-    // transient database paths cannot accumulate.
-    locks.retain(|_, weak| weak.upgrade().is_some());
-    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
-        return Ok(lock);
-    }
-    let lock = Arc::new(Mutex::new(()));
-    locks.insert(key, Arc::downgrade(&lock));
-    Ok(lock)
-}
-
-fn acquire_op_lock(lock: &Mutex<()>) -> MutexGuard<'_, ()> {
-    lock.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn ends_with_path_separator(path: &Path) -> bool {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    #[cfg(windows)]
-    {
-        bytes.ends_with(b"\\") || bytes.ends_with(b"/")
-    }
-    #[cfg(not(windows))]
-    {
-        bytes.ends_with(b"/")
-    }
-}
-
-/// Normalize a goal database path into a stable per-file lock key without
-/// creating directories or files on disk.
-///
-/// Canonicalizes the deepest existing ancestor and replays any not-yet-created
-/// trailing components so `open` (before file/parent creation) and subsequent
-/// `open` / `open_readonly` calls (after creation) map to the same shard key.
-/// On Windows, non-verbatim DOS trailing dots and spaces are normalized across
-/// replayed path components to match Win32 and SQLite path resolution while
-/// preserving verbatim (`\\?\` and `\\?\UNC\`) path boundaries. On Windows and
-/// macOS, the key is case-folded so case-varied spellings of the same file
-/// share one mutex; Linux preserves exact case.
-fn canonical_lock_key(path: &Path) -> Result<PathBuf> {
-    if path.as_os_str().is_empty() || path.file_name().is_none() || ends_with_path_separator(path) {
-        return Err(GoalStoreError::InvalidInput(
-            "goal database path must include a file name".into(),
-        ));
-    }
-    #[cfg(windows)]
-    let verbatim = is_windows_verbatim(path);
-    #[cfg(windows)]
-    if !verbatim {
-        for component in path.components() {
-            if let Component::Normal(name) = component {
-                let _ = trim_windows_component(name)?;
-            }
-        }
-    }
-    let absolute = std::path::absolute(path)?;
-    if absolute.file_name().is_none() || ends_with_path_separator(&absolute) {
-        return Err(GoalStoreError::InvalidInput(
-            "goal database path must include a file name".into(),
-        ));
-    }
-    let mut cursor = absolute.as_path();
-    let mut tail = Vec::new();
-    let canonical_base = loop {
-        match std::fs::canonicalize(cursor) {
-            Ok(canonical) => break canonical,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                let Some(parent) = cursor.parent() else {
-                    return Err(error.into());
-                };
-                let component = cursor
-                    .components()
-                    .next_back()
-                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
-                if matches!(component, Component::RootDir | Component::Prefix(_)) {
-                    return Err(error.into());
-                }
-                tail.push(component);
-                cursor = parent;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    };
-    let mut resolved = canonical_base;
-    for component in tail.into_iter().rev() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            Component::Normal(name) => {
-                #[cfg(windows)]
-                if !verbatim {
-                    resolved.push(trim_windows_component(name)?);
-                    continue;
-                }
-                resolved.push(name);
-            }
-            Component::RootDir | Component::Prefix(_) => {}
-        }
-    }
-    if resolved.file_name().is_none() {
-        return Err(GoalStoreError::InvalidInput(
-            "goal database path must include a file name".into(),
-        ));
-    }
-    Ok(fold_lock_key_case(resolved))
-}
-
 #[cfg(windows)]
 fn is_windows_verbatim(path: &Path) -> bool {
     matches!(
         path.components().next(),
-        Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim()
+        Some(std::path::Component::Prefix(prefix)) if prefix.kind().is_verbatim()
     )
 }
 
@@ -3551,43 +3598,6 @@ fn trim_windows_component(name: &std::ffi::OsStr) -> Result<std::ffi::OsString> 
         ));
     }
     Ok(std::ffi::OsString::from_wide(&units))
-}
-
-#[cfg(windows)]
-fn fold_lock_key_case(path: PathBuf) -> PathBuf {
-    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
-
-    if let Some(utf8) = path.to_str() {
-        return PathBuf::from(utf8.to_lowercase());
-    }
-    let mut folded = Vec::new();
-    for unit in path.as_os_str().encode_wide() {
-        if let Some(ch) = char::from_u32(u32::from(unit)) {
-            let mut buf = [0_u16; 2];
-            for lower in ch.to_lowercase() {
-                folded.extend_from_slice(lower.encode_utf16(&mut buf));
-            }
-        } else {
-            folded.push(unit);
-        }
-    }
-    PathBuf::from(std::ffi::OsString::from_wide(&folded))
-}
-
-#[cfg(target_os = "macos")]
-fn fold_lock_key_case(path: PathBuf) -> PathBuf {
-    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-
-    if let Some(utf8) = path.to_str() {
-        return PathBuf::from(utf8.to_lowercase());
-    }
-    let bytes = path.as_os_str().as_bytes().to_ascii_lowercase();
-    PathBuf::from(std::ffi::OsString::from_vec(bytes))
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn fold_lock_key_case(path: PathBuf) -> PathBuf {
-    path
 }
 
 #[cfg(any(unix, windows))]
@@ -4116,7 +4126,29 @@ fn prepare_database_path(path: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
+fn enable_wal(connection: &Connection) -> Result<()> {
+    vyane_store::enable_wal(connection).map_err(GoalStoreError::from)
+}
+
+#[cfg(test)]
+fn process_connection_lock(path: &Path) -> Result<Arc<std::sync::RwLock<()>>> {
+    vyane_store::process_lifecycle_lock(path).map_err(GoalStoreError::from)
+}
+
+#[cfg(test)]
+impl SqliteGoalStore {
+    /// Per-path lifecycle lock shared by every handle aliasing this file.
+    fn lifecycle_lock(&self) -> Arc<std::sync::RwLock<()>> {
+        process_connection_lock(&self.path).expect("resolve goal lifecycle lock")
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use std::path::Component;
+
+    use rusqlite::OpenFlags;
+
     use super::*;
 
     #[test]
@@ -4331,7 +4363,7 @@ mod tests {
             let lower_store = SqliteGoalStore::open(&direct).expect("open lowercase linux store");
             let upper_store = SqliteGoalStore::open(&upper).expect("open uppercase linux store");
             assert!(
-                !Arc::ptr_eq(&lower_store.op_lock, &upper_store.op_lock),
+                !Arc::ptr_eq(&lower_store.lifecycle_lock(), &upper_store.lifecycle_lock()),
                 "distinct-case files on Linux must not share one process mutex"
             );
         }
@@ -4455,15 +4487,21 @@ mod tests {
         let store_readonly = SqliteGoalStore::open_readonly(&trailing_mixed)
             .expect("open readonly mixed trailing alias store");
         assert!(Arc::ptr_eq(
-            &store_direct.op_lock,
-            &store_trailing_dot.op_lock
+            &store_direct.lifecycle_lock(),
+            &store_trailing_dot.lifecycle_lock()
         ));
         assert!(Arc::ptr_eq(
-            &store_direct.op_lock,
-            &store_trailing_space.op_lock
+            &store_direct.lifecycle_lock(),
+            &store_trailing_space.lifecycle_lock()
         ));
-        assert!(Arc::ptr_eq(&store_direct.op_lock, &store_mixed.op_lock));
-        assert!(Arc::ptr_eq(&store_direct.op_lock, &store_readonly.op_lock));
+        assert!(Arc::ptr_eq(
+            &store_direct.lifecycle_lock(),
+            &store_mixed.lifecycle_lock()
+        ));
+        assert!(Arc::ptr_eq(
+            &store_direct.lifecycle_lock(),
+            &store_readonly.lifecycle_lock()
+        ));
 
         for (label, alias) in [
             ("trailing-dot post-create", &trailing_dot),
@@ -4600,19 +4638,22 @@ mod tests {
         let ro = SqliteGoalStore::open_readonly(&via_parent).expect("open readonly goal store");
         let d = SqliteGoalStore::open(&other).expect("open distinct goal store");
 
-        assert!(Arc::ptr_eq(&a.op_lock, &b.op_lock));
-        assert!(Arc::ptr_eq(&a.op_lock, &c.op_lock));
-        assert!(Arc::ptr_eq(&a.op_lock, &ro.op_lock));
-        assert!(!Arc::ptr_eq(&a.op_lock, &d.op_lock));
+        assert!(Arc::ptr_eq(&a.lifecycle_lock(), &b.lifecycle_lock()));
+        assert!(Arc::ptr_eq(&a.lifecycle_lock(), &c.lifecycle_lock()));
+        assert!(Arc::ptr_eq(&a.lifecycle_lock(), &ro.lifecycle_lock()));
+        assert!(!Arc::ptr_eq(&a.lifecycle_lock(), &d.lifecycle_lock()));
 
         #[cfg(any(windows, target_os = "macos"))]
         {
             let case_alias = SqliteGoalStore::open_readonly(directory.path().join("GOALS.SQLITE3"))
                 .expect("open case-aliased readonly store");
-            assert!(Arc::ptr_eq(&a.op_lock, &case_alias.op_lock));
+            assert!(Arc::ptr_eq(
+                &a.lifecycle_lock(),
+                &case_alias.lifecycle_lock()
+            ));
         }
 
-        let stale = Arc::downgrade(&a.op_lock);
+        let stale = Arc::downgrade(&a.lifecycle_lock());
         drop((a, b, c, ro));
         assert!(
             stale.upgrade().is_none(),
@@ -4634,21 +4675,21 @@ mod tests {
         seeded.id = Some("before-poison".into());
         store.create("local", seeded).expect("seed goal");
 
-        let poisoned_lock = Arc::clone(&store.op_lock);
+        let poisoned_lock = Arc::clone(&store.lifecycle_lock());
         let join_result = std::thread::spawn(move || {
-            let _guard = poisoned_lock.lock().expect("lock before simulated panic");
-            panic!("simulated thread panic while holding op_lock");
+            let _guard = poisoned_lock.write().expect("lock before simulated panic");
+            panic!("simulated thread panic while holding lifecycle lock");
         })
         .join();
         assert!(join_result.is_err());
         assert!(
-            store.op_lock.is_poisoned(),
-            "test fixture must actually poison op_lock"
+            store.lifecycle_lock().is_poisoned(),
+            "test fixture must actually poison lifecycle lock"
         );
 
         let loaded = store
             .get("local", "before-poison")
-            .expect("read must recover from poisoned op_lock")
+            .expect("read must recover from poisoned lifecycle lock")
             .expect("seeded goal exists");
         assert_eq!(loaded.id, "before-poison");
 
@@ -4656,7 +4697,7 @@ mod tests {
         after.id = Some("after-poison".into());
         store
             .create("local", after)
-            .expect("write must recover from poisoned op_lock");
+            .expect("write must recover from poisoned lifecycle lock");
 
         let reopened = SqliteGoalStore::open(&path).expect("reopen after poison");
         let readonly = SqliteGoalStore::open_readonly(&path).expect("open_readonly after poison");
@@ -4675,34 +4716,39 @@ mod tests {
     }
 
     #[test]
-    fn locked_connection_closes_sqlite_handle_before_releasing_process_lock() {
+    fn exclusive_connection_closes_sqlite_handle_before_releasing_lifecycle_lock() {
         let directory = crate::test_support::private_tempdir();
         let path = directory.path().join("drop-order.sqlite3");
         let store = SqliteGoalStore::open(&path).expect("open goal store");
+        let engine = store.engine.as_ref().expect("writable store has an engine");
 
-        let held = store.connection().expect("acquire locked connection");
+        let held = engine
+            .exclusive_connection()
+            .expect("acquire exclusive connection");
         held.execute_batch("BEGIN EXCLUSIVE")
-            .expect("hold exclusive SQLite lock inside LockedConnection");
+            .expect("hold exclusive SQLite lock inside the exclusive connection");
 
-        let waiter_lock = Arc::clone(&store.op_lock);
+        let waiter_lock = Arc::clone(engine.lifecycle_lock());
         let waiter_path = path.clone();
         let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
             waiting_tx.send(()).expect("signal waiter ready");
-            let _guard = acquire_op_lock(&waiter_lock);
-            // If `LockedConnection` released `_op` before closing `Connection`,
-            // a zero-timeout `BEGIN EXCLUSIVE` could race the still-closing
-            // handle and fail with `SQLITE_BUSY`.
+            let _guard = waiter_lock
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // If the guard released the lifecycle lock before closing its
+            // connection, a zero-timeout `BEGIN EXCLUSIVE` could race the
+            // still-closing handle and fail with `SQLITE_BUSY`.
             let raw = Connection::open_with_flags(
                 &waiter_path,
                 OpenFlags::SQLITE_OPEN_READ_WRITE
                     | OpenFlags::SQLITE_OPEN_NO_MUTEX
                     | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )
-            .expect("open raw connection immediately after op_lock release");
+            .expect("open raw connection immediately after lifecycle lock release");
             raw.busy_timeout(Duration::ZERO).expect("zero busy timeout");
             raw.execute_batch("BEGIN EXCLUSIVE")
-                .expect("exclusive lock must be free before op_lock is released");
+                .expect("exclusive lock must be free before the lifecycle lock is released");
             raw.execute_batch("ROLLBACK").expect("rollback probe");
         });
 
@@ -4713,7 +4759,7 @@ mod tests {
         drop(held);
         waiter
             .join()
-            .expect("Connection must finish closing before op_lock is released");
+            .expect("Connection must finish closing before the lifecycle lock is released");
     }
 }
 

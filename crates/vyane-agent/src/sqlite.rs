@@ -302,8 +302,7 @@ fn agent_schema_spec() -> SchemaSpec {
         },
         configure_connection: |connection| configure_connection(connection).map_err(to_store_error),
         migrate_and_validate: |connection, path| {
-            initialize_database(connection, path).map_err(to_store_error)?;
-            Ok(true)
+            initialize_database(connection, path).map_err(to_store_error)
         },
         require_current_schema: |connection| {
             require_current_schema_version(connection).map_err(to_store_error)
@@ -343,15 +342,17 @@ fn schema_cookie(connection: &Connection) -> Result<i64> {
     Ok(statement.query_row([], |row| row.get(0))?)
 }
 
-/// Create, migrate and audit the database on the engine's resident writer.
+/// Create, migrate and audit the database on the engine's resident writer,
+/// returning whether a migration ran.
 ///
 /// Runs on cold engine initialization and again on every later
 /// [`SqliteAgentStore::open`] of a resident database, so each open keeps the
 /// full schema and integrity audit it always had.
-fn initialize_database(connection: &mut Connection, path: &Path) -> Result<()> {
+fn initialize_database(connection: &mut Connection, path: &Path) -> Result<bool> {
     validate_database_files(path)?;
     let transaction = begin_locked_transaction(path, connection)?;
     let found = user_version(transaction.transaction())?;
+    let migrated = found != SCHEMA_VERSION;
     if found > SCHEMA_VERSION {
         return Err(AgentStoreError::UnsupportedSchema {
             found,
@@ -394,7 +395,8 @@ fn initialize_database(connection: &mut Connection, path: &Path) -> Result<()> {
     validate_schema_definition(transaction.transaction())?;
     audit_database_integrity(transaction.transaction())?;
     validate_database_files(path)?;
-    transaction.commit()
+    transaction.commit()?;
+    Ok(migrated)
 }
 
 fn begin_locked_transaction<'connection>(
