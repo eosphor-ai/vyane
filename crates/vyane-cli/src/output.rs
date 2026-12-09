@@ -2802,7 +2802,7 @@ fn looks_like_absolute_path(word: &str) -> bool {
         && bytes[1] == b':'
         && matches!(bytes[2], b'\\' | b'/');
     let unc = word.starts_with("\\\\");
-    // A path that follows a `key=` prefix, as in `path=/home/x`.
+    // A path that follows a `key=` prefix, as in `path=/srv/data`.
     let assigned = word
         .split_once('=')
         .is_some_and(|(_, value)| !value.is_empty() && looks_like_absolute_path(value));

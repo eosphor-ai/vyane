@@ -809,6 +809,7 @@ do not manufacture a record. Fields mirror `crates/vyane-core/src/run.rs`.
 | `session_id` | `Option<String>` | session this run belonged to / created |
 | `output_chars` | `Option<u64>` | length of the produced answer |
 | `error` | `Option<String>` | terminal error message on failure |
+| `effective_model` | `Option<String>` | model a CLI harness reported it used, when it names exactly one; `target.model` stays the requested model (empty = harness default) — never guessed |
 | `labels` | `BTreeMap<String,String>` | free-form labels copied from the task spec |
 
 Each `Attempt` records its own `target`, `transport`, `started_at`,
