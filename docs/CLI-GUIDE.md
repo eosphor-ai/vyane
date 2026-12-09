@@ -423,6 +423,44 @@ configuration and environment produces the same report; no retry causes an
 execution. This adds a CLI consumer of existing Rust diagnostics and does not
 claim full configuration-lifecycle or cross-implementation parity.
 
+A provider with an empty `base_url` (no endpoint override) or a profile with an
+empty `model` is accepted when the target is a CLI harness: the CLI then uses
+its own sign-in, endpoint and default model. A direct-HTTP target on such a
+provider is reported as `profile_unresolvable` for that profile.
+
+## Local coding-agent CLI detection
+
+`vyane check --probe-harnesses` adds a probe of each named CLI harness
+(`claude-code`, `codex-cli`, `cursor-cli`, `grok-build`, `agy`, `opencode`,
+`kimi-code`, `codebuddy`). It looks each adapter's default program up on `PATH`
+with the same rules the adapters use to launch it, and never runs it. With
+`--json` the static report gains one top-level object:
+
+```json
+"harnesses": { "claude-code": { "available": true, "reason": "found" } }
+```
+
+`reason` is one of `found`, `forwarding_shim` (a Windows `.cmd`/`.bat` shim
+that unwraps to a direct executable), `batch_wrapper_refused` (a Windows batch
+file that would hand task text to `cmd.exe`), `script_wrapper_only` (Windows:
+only a `.ps1`, `.js` or similar wrapper exists, which Vyane never launches),
+`not_executable` (POSIX: no execute bit), `not_found`, `unsupported_platform`
+or `sandbox_unavailable`. Only `found` and `forwarding_shim` are available.
+Output carries no filesystem path unless `--show-paths` is also given. Without
+`--probe-harnesses` the output is unchanged.
+
+`vyane init --detect-harnesses` uses the same probe and writes one provider and
+one profile per available `claude-code`, `codex-cli`, `cursor-cli`,
+`grok-build` or `agy` CLI instead of the HTTP presets. Providers have an empty
+`base_url` and no `api_key_env`, so no credential reference is written and the
+CLI keeps its own sign-in; models are empty so each CLI uses its own default,
+except `agy`, which requires an explicit model and gets a placeholder. The
+default profile binds `claude-code` or `codex-cli`; `cursor-cli`, `grok-build`
+and `agy` get named profiles only and stay out of automatic routing, failover
+and broadcast pools. `--dry-run`, `--json`, `--force` backups and atomic writes
+behave as for the presets, and the JSON report adds the path-free `harnesses`
+probe. When no supported CLI is usable the command exits 2 without writing.
+
 ## Static workflow plans over MCP
 
 `vyane_workflow_plan` accepts a required nonempty `workflow_toml` string and
@@ -574,8 +612,38 @@ vyane presence leave --session s1
 ```
 
 A card id is stored as an opaque string. The table keeps session metadata
-only: session id, label, repo, card, a one-line status, harness name, and
-timestamps. It does not accept prompts or tool outputs.
+only: session id, label, repo, card, a one-line status, harness name, an
+optional process id, a `busy`/`idle` activity marker, and timestamps. It does
+not accept prompts or tool outputs. Top-level keys and session fields that
+Vyane does not know are written back unchanged.
+
+Session hooks can report more on `checkin`, and `checkout` is an alias of
+`leave`:
+
+```sh
+vyane presence checkin --session s1 --session-start --pid 4242
+vyane presence checkin --session s1 --activity busy --activity-ts 1765000000
+vyane presence checkout --session s1
+```
+
+`--activity ""` keeps the stored activity. An activity whose `--activity-ts`
+is older than the stored one is ignored, so hooks that finish out of order do
+not rewind it; a stamp later than the check-in clock is clamped to it.
+`list --json` reports `activity`, `activity_ts`, and `pid`. A check-in or
+heartbeat whose clock is older than the stored `last_checkin` does not
+overwrite the row's metadata or move `last_checkin` backwards.
+
+Only `--session-start` opens a new session generation; it clears the previous
+pid and activity unless new ones are given. After a checkout, the session id
+stays blocked for the online window: heartbeats and plain check-ins are
+ignored even when they arrive late, and only a `--session-start` check-in
+later than the checkout brings the session back. A session-start hook that
+runs late can therefore still revive an ended session; hooks that capture the
+event time can pass it with `--now` to avoid that.
+
+Locking between Vyane and any other program that writes the same file has not
+been verified. Do not point two different presence implementations at one
+table.
 
 `list` prints `no online peers` only after a successful read of an empty
 online window. A corrupt or unreadable table exits non-zero and does not print

@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
+use vyane_core::text::{lower_hex, sha256_hex};
 
 const EVENT_SCHEMA: u32 = 1;
 const MAX_STREAM_ID_BYTES: usize = 128;
@@ -1576,12 +1577,7 @@ fn max_valid_sequence(path: &Path, owner: &str, stream_id: &str) -> EventResult<
 }
 
 fn owner_directory(root: &Path, owner: &str) -> PathBuf {
-    let digest = Sha256::digest(owner.as_bytes());
-    let key = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    root.join(key)
+    root.join(sha256_hex(owner.as_bytes()))
 }
 
 fn stream_digest(owner: &str, stream_id: &str) -> String {
@@ -1590,11 +1586,7 @@ fn stream_digest(owner: &str, stream_id: &str) -> String {
     digest.update(owner.as_bytes());
     digest.update([0]);
     digest.update(stream_id.as_bytes());
-    digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    lower_hex(&digest.finalize())
 }
 
 fn allocator_checksum(sequence: u64, file_len: u64) -> String {
@@ -1604,11 +1596,7 @@ fn allocator_checksum(sequence: u64, file_len: u64) -> String {
     digest.update(EVENT_SCHEMA.to_le_bytes());
     digest.update(sequence.to_le_bytes());
     digest.update(file_len.to_le_bytes());
-    digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    lower_hex(&digest.finalize())
 }
 
 fn event_path(root: &Path, owner: &str, stream_id: &str) -> PathBuf {

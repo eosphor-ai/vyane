@@ -1,11 +1,12 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::fs::File;
-use std::ops::{Deref, DerefMut};
-use std::path::{Component, Path, PathBuf};
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 #[cfg(any(unix, windows))]
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -13,12 +14,13 @@ use fs4::fs_std::FileExt as _;
 use rusqlite::limits::Limit;
 use rusqlite::types::{Type, Value};
 use rusqlite::{
-    Connection, ErrorCode, OpenFlags, OptionalExtension as _, Row, Transaction,
-    TransactionBehavior, params, params_from_iter,
+    Connection, OptionalExtension as _, Row, Transaction, TransactionBehavior, params,
+    params_from_iter,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
+use vyane_store::{EngineConfig, SchemaSpec, SqliteEngine, StoreError};
 
 use crate::model::{
     hex_lower, normalize_timestamp, validate_limit, validate_optional_stored_text, validate_owner,
@@ -92,49 +94,28 @@ impl MessageClock for SystemMessageClock {
     }
 }
 
+/// SQLite-backed [`MessageStore`].
+///
+/// Every same-process handle aliasing one database file shares a resident
+/// [`SqliteEngine`]: one long-lived read-write connection
+/// (`PRAGMA synchronous = FULL`, WAL) used for writes on the caller thread,
+/// plus a bounded pool of read-only WAL connections for reads. The engine's
+/// per-path open/close lock replaces the former per-call connection mutex,
+/// and every write still takes the companion `.write-lock` file lock before
+/// `BEGIN IMMEDIATE`, exactly as before.
 #[derive(Clone)]
 pub struct SqliteMessageStore {
     path: PathBuf,
     clock: Arc<dyn MessageClock>,
-    /// Serializes every same-process use of this database file.
-    ///
-    /// `SQLITE_OPEN_NO_MUTEX` plus a new rusqlite `Connection` per call can
-    /// deadlock two overlapping POSIX-lock states past the 5s busy timeout.
-    /// The companion `.write-lock` flock does not close that window: it is
-    /// taken only after `connection()` already opened a SQLite handle, and
-    /// readers never take it. This mutex is held for the connection's life.
-    op_lock: Arc<Mutex<()>>,
+    engine: Arc<SqliteEngine>,
+    /// `PRAGMA schema_version` at which reads last validated the full schema
+    /// manifest. SQLite bumps the cookie on every committed schema change, so
+    /// a read revalidates the manifest whenever the schema may have changed.
+    validated_schema_cookie: Arc<AtomicI64>,
 }
 
-struct LockedConnection<'store> {
-    // `connection` must precede `_op` so Rust drops and closes the SQLite
-    // handle completely before releasing the per-file process mutex.
-    connection: Connection,
-    _op: MutexGuard<'store, ()>,
-}
-
-impl<'store> LockedConnection<'store> {
-    fn new(connection: Connection, op: MutexGuard<'store, ()>) -> Self {
-        Self {
-            connection,
-            _op: op,
-        }
-    }
-}
-
-impl Deref for LockedConnection<'_> {
-    type Target = Connection;
-
-    fn deref(&self) -> &Self::Target {
-        &self.connection
-    }
-}
-
-impl DerefMut for LockedConnection<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.connection
-    }
-}
+/// No schema cookie has been validated yet; SQLite cookies are never negative.
+const UNVALIDATED_SCHEMA_COOKIE: i64 = -1;
 
 struct WriteTransaction<'connection> {
     transaction: Transaction<'connection>,
@@ -167,6 +148,105 @@ impl std::fmt::Debug for SqliteMessageStore {
     }
 }
 
+const MESSAGE_SCHEMA_TAG: &str = "vyane-message";
+
+fn message_schema_spec() -> SchemaSpec {
+    SchemaSpec {
+        schema_tag: MESSAGE_SCHEMA_TAG,
+        schema_mismatch_message: "database is not a message database",
+        pre_wal_check: |connection| {
+            let found = user_version(connection).map_err(to_store_error)?;
+            if found > SCHEMA_VERSION {
+                return Err(StoreError::UnsupportedSchema {
+                    found,
+                    supported: SCHEMA_VERSION,
+                });
+            }
+            Ok(())
+        },
+        configure_connection: |connection| configure_connection(connection).map_err(to_store_error),
+        migrate_and_validate: |connection, path| {
+            initialize_database(connection, path).map_err(to_store_error)
+        },
+        require_current_schema: |connection| {
+            require_current_schema_version(connection).map_err(to_store_error)
+        },
+    }
+}
+
+/// Carry a [`MessageStoreError`] through a [`StoreError`] hook boundary.
+///
+/// Variants with a direct `StoreError` counterpart map to it; every other
+/// variant is boxed inside `StoreError::Io` and recovered unchanged by
+/// `From<StoreError> for MessageStoreError`.
+fn to_store_error(error: MessageStoreError) -> StoreError {
+    match error {
+        MessageStoreError::UnsupportedSchema { found, supported } => {
+            StoreError::UnsupportedSchema { found, supported }
+        }
+        MessageStoreError::Sqlite(error) => StoreError::Sqlite(error),
+        MessageStoreError::Io(error) => StoreError::Io(error),
+        other => StoreError::Io(std::io::Error::other(other)),
+    }
+}
+
+fn require_current_schema_version(connection: &Connection) -> Result<()> {
+    let found = user_version(connection)?;
+    if found != SCHEMA_VERSION {
+        return Err(MessageStoreError::UnsupportedSchema {
+            found,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    Ok(())
+}
+
+fn schema_cookie(connection: &Connection) -> Result<i64> {
+    let mut statement = connection.prepare_cached("PRAGMA schema_version")?;
+    Ok(statement.query_row([], |row| row.get(0))?)
+}
+
+/// Create, migrate and audit the database on the engine's resident writer,
+/// returning whether a migration ran.
+///
+/// Runs on cold engine initialization and again on every later
+/// [`SqliteMessageStore::open`] of a resident database, so each open keeps
+/// the full schema and integrity audit it always had.
+fn initialize_database(connection: &mut Connection, path: &Path) -> Result<bool> {
+    validate_database_files(path)?;
+    let transaction = begin_locked_transaction(path, connection)?;
+    let found = user_version(&transaction)?;
+    let migrated = found != SCHEMA_VERSION;
+    if found > SCHEMA_VERSION {
+        return Err(MessageStoreError::UnsupportedSchema {
+            found,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    if found == 0 {
+        transaction.execute_batch(MIGRATION_0001)?;
+        transaction.execute_batch(MIGRATION_0002)?;
+        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    } else if found == 1 {
+        transaction.execute_batch(MIGRATION_0002)?;
+        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    validate_schema_definition(&transaction)?;
+    audit_database_integrity(&transaction)?;
+    transaction.commit()?;
+    validate_database_files(path)?;
+    Ok(migrated)
+}
+
+fn begin_locked_transaction<'connection>(
+    path: &Path,
+    connection: &'connection mut Connection,
+) -> Result<WriteTransaction<'connection>> {
+    let lock = acquire_write_lock(path)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    Ok(WriteTransaction { transaction, lock })
+}
+
 impl SqliteMessageStore {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         Self::open_with_clock(path, Arc::new(SystemMessageClock))
@@ -174,13 +254,32 @@ impl SqliteMessageStore {
 
     pub fn open_with_clock(path: impl Into<PathBuf>, clock: Arc<dyn MessageClock>) -> Result<Self> {
         let path = path.into();
-        let store = Self {
-            op_lock: process_connection_lock(&path)?,
+        // An existing file goes through the engine first so a failed at-rest
+        // check also forces any resident engine for it to revalidate before
+        // its next operation; the message-specific path checks then run as
+        // before. A missing file is created by the store's own private,
+        // atomically published candidate before the engine opens it.
+        let existed = vyane_store::regular_database_file_exists(&path)?;
+        if !existed {
+            prepare_database_path(&path)?;
+        }
+        let (engine, initialized) =
+            SqliteEngine::open_or_attach(&path, message_schema_spec(), EngineConfig::default())?;
+        if existed {
+            prepare_database_path(&path)?;
+        }
+        if !initialized {
+            // A resident engine skips its migration hook on attach. Repeat the
+            // same locked schema validation and integrity audit every open
+            // performed before the engine was shared.
+            engine.write_inline(|connection| initialize_database(connection, &path))?;
+        }
+        Ok(Self {
             path,
             clock,
-        };
-        store.initialize()?;
-        Ok(store)
+            engine,
+            validated_schema_cookie: Arc::new(AtomicI64::new(UNVALIDATED_SCHEMA_COOKIE)),
+        })
     }
 
     #[must_use]
@@ -192,83 +291,57 @@ impl SqliteMessageStore {
         normalize_timestamp(self.clock.now())
     }
 
-    fn initialize(&self) -> Result<()> {
-        let op = acquire_op_lock(&self.op_lock);
-        prepare_database_path(&self.path)?;
-        let mut connection = LockedConnection::new(open_database(&self.path)?, op);
-        connection.busy_timeout(BUSY_TIMEOUT)?;
-        let found = user_version(&connection)?;
-        if found > SCHEMA_VERSION {
-            return Err(MessageStoreError::UnsupportedSchema {
-                found,
-                supported: SCHEMA_VERSION,
-            });
-        }
-        enable_wal(&connection)?;
-        configure_connection(&connection)?;
-        validate_database_files(&self.path)?;
-        let transaction = self.begin_locked_transaction(&mut connection)?;
-        let found = user_version(&transaction)?;
-        if found > SCHEMA_VERSION {
-            return Err(MessageStoreError::UnsupportedSchema {
-                found,
-                supported: SCHEMA_VERSION,
-            });
-        }
-        if found == 0 {
-            transaction.execute_batch(MIGRATION_0001)?;
-            transaction.execute_batch(MIGRATION_0002)?;
-            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        } else if found == 1 {
-            transaction.execute_batch(MIGRATION_0002)?;
-            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        }
-        validate_schema_definition(&transaction)?;
-        audit_database_integrity(&transaction)?;
-        transaction.commit()?;
-        validate_database_files(&self.path)
+    /// Run a read in one read transaction on a pooled WAL connection after the
+    /// current schema check: the engine verifies `user_version`, then the full
+    /// schema manifest is revalidated whenever the database schema cookie
+    /// differs from the one last validated.
+    fn read<T>(&self, operation: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.engine.read(|connection| {
+            // One read transaction per call: every statement of a multi-query
+            // read sees the same committed snapshot, even when a same-process
+            // write commits between two of its statements.
+            let snapshot = connection.transaction()?;
+            self.require_validated_schema(&snapshot)?;
+            let value = operation(&snapshot)?;
+            snapshot.commit()?;
+            Ok(value)
+        })
     }
 
-    fn connection(&self) -> Result<LockedConnection<'_>> {
-        let op = acquire_op_lock(&self.op_lock);
-        let connection = LockedConnection::new(open_database(&self.path)?, op);
-        connection.busy_timeout(BUSY_TIMEOUT)?;
-        configure_connection(&connection)?;
-        let found = user_version(&connection)?;
-        if found != SCHEMA_VERSION {
-            return Err(MessageStoreError::UnsupportedSchema {
-                found,
-                supported: SCHEMA_VERSION,
-            });
+    fn require_validated_schema(&self, connection: &Connection) -> Result<()> {
+        let cookie = schema_cookie(connection)?;
+        if self.validated_schema_cookie.load(Ordering::Acquire) == cookie {
+            return Ok(());
         }
-        validate_schema_definition(&connection)?;
-        validate_database_files(&self.path)?;
-        Ok(connection)
+        validate_schema_definition(connection)?;
+        self.validated_schema_cookie
+            .store(cookie, Ordering::Release);
+        Ok(())
     }
 
-    fn begin_locked_transaction<'connection>(
+    /// Run `operation` inside the locked `BEGIN IMMEDIATE` transaction every
+    /// write used before, on the resident writer connection.
+    ///
+    /// The `.write-lock` companion file is taken first, then the transaction
+    /// begins and the schema version and manifest are revalidated before the
+    /// operation runs. The operation commits explicitly; returning early drops
+    /// the transaction and rolls it back.
+    fn with_write_transaction<T>(
         &self,
-        connection: &'connection mut Connection,
-    ) -> Result<WriteTransaction<'connection>> {
-        let lock = acquire_write_lock(&self.path)?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Ok(WriteTransaction { transaction, lock })
-    }
-
-    fn write_transaction<'connection>(
-        &self,
-        connection: &'connection mut LockedConnection<'_>,
-    ) -> Result<WriteTransaction<'connection>> {
-        let transaction = self.begin_locked_transaction(&mut connection.connection)?;
-        let found = user_version(&transaction)?;
-        if found != SCHEMA_VERSION {
-            return Err(MessageStoreError::UnsupportedSchema {
-                found,
-                supported: SCHEMA_VERSION,
-            });
-        }
-        validate_schema_definition(&transaction)?;
-        Ok(transaction)
+        operation: impl FnOnce(WriteTransaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.engine.write_inline(|connection| {
+            let transaction = begin_locked_transaction(&self.path, connection)?;
+            let found = user_version(&transaction)?;
+            if found != SCHEMA_VERSION {
+                return Err(MessageStoreError::UnsupportedSchema {
+                    found,
+                    supported: SCHEMA_VERSION,
+                });
+            }
+            validate_schema_definition(&transaction)?;
+            operation(transaction)
+        })
     }
 
     fn transition_staged(
@@ -289,18 +362,18 @@ impl SqliteMessageStore {
             ));
         }
         let now = self.now()?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let outcome = transition_staged_in_transaction(
-            &transaction,
-            owner,
-            idempotency,
-            expected_digest,
-            target,
-            now,
-        )?;
-        transaction.commit()?;
-        Ok(outcome)
+        self.with_write_transaction(|transaction| {
+            let outcome = transition_staged_in_transaction(
+                &transaction,
+                owner,
+                idempotency,
+                expected_digest,
+                target,
+                now,
+            )?;
+            transaction.commit()?;
+            Ok(outcome)
+        })
     }
 
     /// Enqueue `message` with one caller-owned delivery id per delivery, in order.
@@ -319,26 +392,26 @@ impl SqliteMessageStore {
         message.validate_structure()?;
         validate_assigned_delivery_ids(delivery_ids, message.deliveries.len())?;
         let digest = message.canonical_digest()?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let outcome = enqueue_assigned_in_transaction(
-            &transaction,
-            owner,
-            message,
-            digest.as_str(),
-            delivery_ids,
-            now,
-        )?;
-        transaction.commit()?;
-        Ok(outcome)
+        self.with_write_transaction(|transaction| {
+            let outcome = enqueue_assigned_in_transaction(
+                &transaction,
+                owner,
+                message,
+                digest.as_str(),
+                delivery_ids,
+                now,
+            )?;
+            transaction.commit()?;
+            Ok(outcome)
+        })
     }
 
     /// Runs the expensive whole-database consistency audit on demand.
     pub fn audit_integrity(&self) -> Result<()> {
-        let mut connection = self.connection()?;
-        let transaction = self.begin_locked_transaction(&mut connection.connection)?;
-        audit_database_integrity(&transaction)?;
-        transaction.commit()
+        self.with_write_transaction(|transaction| {
+            audit_database_integrity(&transaction)?;
+            transaction.commit()
+        })
     }
 }
 
@@ -348,11 +421,12 @@ impl MessageStore for SqliteMessageStore {
         validate_owner(owner)?;
         message.validate_structure()?;
         let digest = message.canonical_digest()?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let outcome = enqueue_in_transaction(&transaction, owner, message, digest.as_str(), now)?;
-        transaction.commit()?;
-        Ok(outcome)
+        self.with_write_transaction(|transaction| {
+            let outcome =
+                enqueue_in_transaction(&transaction, owner, message, digest.as_str(), now)?;
+            transaction.commit()?;
+            Ok(outcome)
+        })
     }
 
     fn stage(&self, owner: &str, message: &NewMessage) -> Result<MessagePublicationOutcome> {
@@ -360,11 +434,11 @@ impl MessageStore for SqliteMessageStore {
         validate_owner(owner)?;
         message.validate_structure()?;
         let digest = message.canonical_digest()?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let outcome = stage_in_transaction(&transaction, owner, message, &digest, now)?;
-        transaction.commit()?;
-        Ok(outcome)
+        self.with_write_transaction(|transaction| {
+            let outcome = stage_in_transaction(&transaction, owner, message, &digest, now)?;
+            transaction.commit()?;
+            Ok(outcome)
+        })
     }
 
     fn publish_staged(
@@ -398,13 +472,14 @@ impl MessageStore for SqliteMessageStore {
     fn get(&self, owner: &str, message_id: &str) -> Result<Option<MessageBundle>> {
         validate_owner(owner)?;
         validate_text("message id", message_id, 64)?;
-        let connection = self.connection()?;
-        if publication_status(&connection, owner, message_id)?
-            != Some(MessagePublicationStatus::Published)
-        {
-            return Ok(None);
-        }
-        get_bundle(&connection, owner, message_id)
+        self.read(|connection| {
+            if publication_status(connection, owner, message_id)?
+                != Some(MessagePublicationStatus::Published)
+            {
+                return Ok(None);
+            }
+            get_bundle(connection, owner, message_id)
+        })
     }
 
     fn resolve_idempotency(
@@ -415,42 +490,43 @@ impl MessageStore for SqliteMessageStore {
     ) -> Result<Option<MessageIdempotencyResolution>> {
         validate_owner(owner)?;
         idempotency.validate()?;
-        let connection = self.connection()?;
-        let resolved: Option<(String, String, DateTime<Utc>, String)> = connection
-            .query_row(
-                "SELECT m.id, m.request_digest, m.created_at_ms, p.status FROM messages m \
+        self.read(|connection| {
+            let resolved: Option<(String, String, DateTime<Utc>, String)> = connection
+                .query_row(
+                    "SELECT m.id, m.request_digest, m.created_at_ms, p.status FROM messages m \
                  JOIN message_publications p ON p.owner = m.owner AND p.message_id = m.id \
                  WHERE m.owner = ?1 AND m.producer = ?2 \
                  AND m.idempotency_key = ?3 AND p.status = 'published'",
-                params![owner, idempotency.producer, idempotency.key],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        stored_timestamp(row, 2, "message created_at")?,
-                        row.get(3)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((message_id, request_digest, created_at, status)) = resolved else {
-            return Ok(None);
-        };
-        validate_uuid_v7("message id", &message_id)
-            .map_err(|_| MessageStoreError::CorruptData("message id is invalid".into()))?;
-        let request_digest = MessageRequestDigest::parse(request_digest).map_err(|_| {
-            MessageStoreError::CorruptData("message request digest is invalid".into())
-        })?;
-        if request_digest != *expected_digest {
-            return Err(MessageStoreError::IdempotencyConflict);
-        }
-        Ok(Some(MessageIdempotencyResolution {
-            owner: owner.to_string(),
-            message_id,
-            request_digest,
-            status: MessagePublicationStatus::from_str(&status)?,
-            created_at,
-        }))
+                    params![owner, idempotency.producer, idempotency.key],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            stored_timestamp(row, 2, "message created_at")?,
+                            row.get(3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((message_id, request_digest, created_at, status)) = resolved else {
+                return Ok(None);
+            };
+            validate_uuid_v7("message id", &message_id)
+                .map_err(|_| MessageStoreError::CorruptData("message id is invalid".into()))?;
+            let request_digest = MessageRequestDigest::parse(request_digest).map_err(|_| {
+                MessageStoreError::CorruptData("message request digest is invalid".into())
+            })?;
+            if request_digest != *expected_digest {
+                return Err(MessageStoreError::IdempotencyConflict);
+            }
+            Ok(Some(MessageIdempotencyResolution {
+                owner: owner.to_string(),
+                message_id,
+                request_digest,
+                status: MessagePublicationStatus::from_str(&status)?,
+                created_at,
+            }))
+        })
     }
 
     fn resolve_publication(
@@ -461,14 +537,15 @@ impl MessageStore for SqliteMessageStore {
     ) -> Result<Option<MessageIdempotencyResolution>> {
         validate_owner(owner)?;
         idempotency.validate()?;
-        let connection = self.connection()?;
-        let Some(stored) = publication_by_key(&connection, owner, idempotency)? else {
-            return Ok(None);
-        };
-        if stored.request_digest != *expected_digest {
-            return Err(MessageStoreError::IdempotencyConflict);
-        }
-        Ok(Some(stored.into_resolution(owner)))
+        self.read(|connection| {
+            let Some(stored) = publication_by_key(connection, owner, idempotency)? else {
+                return Ok(None);
+            };
+            if stored.request_digest != *expected_digest {
+                return Err(MessageStoreError::IdempotencyConflict);
+            }
+            Ok(Some(stored.into_resolution(owner)))
+        })
     }
 
     fn list_conversation(
@@ -484,64 +561,65 @@ impl MessageStore for SqliteMessageStore {
         if let Some(cursor) = cursor {
             cursor.validate_for(conversation_id)?;
         }
-        let connection = self.connection()?;
-        let fetch = limit.saturating_add(1);
-        let mut messages = if let Some(cursor) = cursor {
-            let sql = format!(
-                "SELECT {PUBLIC_MESSAGE_COLUMNS} FROM messages m \
+        self.read(|connection| {
+            let fetch = limit.saturating_add(1);
+            let mut messages = if let Some(cursor) = cursor {
+                let sql = format!(
+                    "SELECT {PUBLIC_MESSAGE_COLUMNS} FROM messages m \
                  JOIN message_publications p ON p.owner = m.owner AND p.message_id = m.id \
                  WHERE m.owner = ?1 AND m.conversation_id = ?2 AND p.status = 'published' \
                    AND (p.conversation_sequence > ?3 OR \
                         (p.conversation_sequence = ?3 AND m.id > ?4)) \
                  ORDER BY p.conversation_sequence ASC, m.id ASC LIMIT ?5"
-            );
-            query_messages(
-                &connection,
-                &sql,
-                params![
-                    owner,
-                    conversation_id,
-                    u64_to_i64(cursor.sequence, "cursor sequence")?,
-                    cursor.id,
-                    usize_to_i64(fetch, "message page limit")?
-                ],
-            )?
-        } else {
-            let sql = format!(
-                "SELECT {PUBLIC_MESSAGE_COLUMNS} FROM messages m \
+                );
+                query_messages(
+                    connection,
+                    &sql,
+                    params![
+                        owner,
+                        conversation_id,
+                        u64_to_i64(cursor.sequence, "cursor sequence")?,
+                        cursor.id,
+                        usize_to_i64(fetch, "message page limit")?
+                    ],
+                )?
+            } else {
+                let sql = format!(
+                    "SELECT {PUBLIC_MESSAGE_COLUMNS} FROM messages m \
                  JOIN message_publications p ON p.owner = m.owner AND p.message_id = m.id \
                  WHERE m.owner = ?1 AND m.conversation_id = ?2 AND p.status = 'published' \
                  ORDER BY p.conversation_sequence ASC, m.id ASC LIMIT ?3"
-            );
-            query_messages(
-                &connection,
-                &sql,
-                params![
-                    owner,
-                    conversation_id,
-                    usize_to_i64(fetch, "message page limit")?
-                ],
-            )?
-        };
-        let has_more = messages.len() > limit;
-        messages.truncate(limit);
-        let mut items = Vec::with_capacity(messages.len());
-        for message in &messages {
-            items.push(MessageBundle {
-                message: message.clone(),
-                deliveries: deliveries_for_message(&connection, owner, &message.id)?,
-            });
-        }
-        let next_cursor = has_more
-            .then(|| {
-                messages.last().map(|message| MessageCursor {
-                    conversation_id: message.conversation_id.clone(),
-                    sequence: message.conversation_sequence,
-                    id: message.id.clone(),
+                );
+                query_messages(
+                    connection,
+                    &sql,
+                    params![
+                        owner,
+                        conversation_id,
+                        usize_to_i64(fetch, "message page limit")?
+                    ],
+                )?
+            };
+            let has_more = messages.len() > limit;
+            messages.truncate(limit);
+            let mut items = Vec::with_capacity(messages.len());
+            for message in &messages {
+                items.push(MessageBundle {
+                    message: message.clone(),
+                    deliveries: deliveries_for_message(connection, owner, &message.id)?,
+                });
+            }
+            let next_cursor = has_more
+                .then(|| {
+                    messages.last().map(|message| MessageCursor {
+                        conversation_id: message.conversation_id.clone(),
+                        sequence: message.conversation_sequence,
+                        id: message.id.clone(),
+                    })
                 })
-            })
-            .flatten();
-        Ok(MessagePage { items, next_cursor })
+                .flatten();
+            Ok(MessagePage { items, next_cursor })
+        })
     }
 
     fn list_mailbox(
@@ -554,19 +632,19 @@ impl MessageStore for SqliteMessageStore {
         mailbox.validate()?;
         query.validate()?;
         let now = self.now()?;
-        let connection = self.connection()?;
-        let status_predicate = if query.include_acknowledged {
-            "d.status IN ('pending', 'leased', 'delivered', 'acknowledged')"
-        } else {
-            "d.status IN ('pending', 'leased', 'delivered')"
-        };
-        let availability_predicate = if query.include_future {
-            "1 = 1"
-        } else {
-            "d.available_at_ms <= ?5"
-        };
-        let sql = format!(
-            "SELECT d.id FROM deliveries d \
+        self.read(|connection| {
+            let status_predicate = if query.include_acknowledged {
+                "d.status IN ('pending', 'leased', 'delivered', 'acknowledged')"
+            } else {
+                "d.status IN ('pending', 'leased', 'delivered')"
+            };
+            let availability_predicate = if query.include_future {
+                "1 = 1"
+            } else {
+                "d.available_at_ms <= ?5"
+            };
+            let sql = format!(
+                "SELECT d.id FROM deliveries d \
              WHERE d.owner = ?1 AND d.route = ?2 AND d.target_kind = ?3 \
                AND d.target_id = ?4 AND {status_predicate} \
                AND {availability_predicate} \
@@ -579,47 +657,49 @@ impl MessageStore for SqliteMessageStore {
                  WHERE e.owner = d.owner AND e.delivery_id = d.id \
                    AND e.delivery_revision = 0 \
              ) ASC, d.id ASC LIMIT ?6"
-        );
-        let fetch = query.limit.saturating_add(1);
-        let mut statement = connection.prepare(&sql)?;
-        let ids = statement
-            .query_map(
-                params![
-                    owner,
-                    mailbox.route,
-                    mailbox.target.kind.as_str(),
-                    mailbox.target.id,
-                    now.timestamp_millis(),
-                    usize_to_i64(fetch, "mailbox page limit")?
-                ],
-                |row| row.get::<_, String>(0),
-            )?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        drop(statement);
+            );
+            let fetch = query.limit.saturating_add(1);
+            let mut statement = connection.prepare_cached(&sql)?;
+            let ids = statement
+                .query_map(
+                    params![
+                        owner,
+                        mailbox.route,
+                        mailbox.target.kind.as_str(),
+                        mailbox.target.id,
+                        now.timestamp_millis(),
+                        usize_to_i64(fetch, "mailbox page limit")?
+                    ],
+                    |row| row.get::<_, String>(0),
+                )?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(statement);
 
-        let has_more = ids.len() > query.limit;
-        let mut items = Vec::with_capacity(query.limit.min(ids.len()));
-        for delivery_id in ids.into_iter().take(query.limit) {
-            let delivery = get_delivery(&connection, owner, &delivery_id)?
-                .ok_or(MessageStoreError::NotFound)?;
-            let message = get_message(&connection, owner, &delivery.message_id)?
-                .ok_or(MessageStoreError::NotFound)?;
-            items.push(MailboxMessage { message, delivery });
-        }
-        Ok(MailboxPage { items, has_more })
+            let has_more = ids.len() > query.limit;
+            let mut items = Vec::with_capacity(query.limit.min(ids.len()));
+            for delivery_id in ids.into_iter().take(query.limit) {
+                let delivery = get_delivery(connection, owner, &delivery_id)?
+                    .ok_or(MessageStoreError::NotFound)?;
+                let message = get_message(connection, owner, &delivery.message_id)?
+                    .ok_or(MessageStoreError::NotFound)?;
+                items.push(MailboxMessage { message, delivery });
+            }
+            Ok(MailboxPage { items, has_more })
+        })
     }
 
     fn events(&self, owner: &str, message_id: &str) -> Result<Vec<MessageEvent>> {
         validate_owner(owner)?;
         validate_text("message id", message_id, 64)?;
-        let connection = self.connection()?;
-        let sql = format!(
-            "SELECT {EVENT_COLUMNS} FROM message_events \
+        self.read(|connection| {
+            let sql = format!(
+                "SELECT {EVENT_COLUMNS} FROM message_events \
              WHERE owner = ?1 AND message_id = ?2 ORDER BY sequence ASC"
-        );
-        let mut statement = connection.prepare(&sql)?;
-        let rows = statement.query_map(params![owner, message_id], row_to_event)?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+            );
+            let mut statement = connection.prepare_cached(&sql)?;
+            let rows = statement.query_map(params![owner, message_id], row_to_event)?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
     }
 
     fn claim(
@@ -632,19 +712,18 @@ impl MessageStore for SqliteMessageStore {
         query.validate()?;
         lease.validate()?;
         let now = self.now()?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        expire_due_in_transaction(&transaction, owner, now, 1_000)?;
-        reclaim_expired_in_transaction(&transaction, owner, now, 1_000)?;
+        self.with_write_transaction(|transaction| {
+            expire_due_in_transaction(&transaction, owner, now, 1_000)?;
+            reclaim_expired_in_transaction(&transaction, owner, now, 1_000)?;
 
-        let mailbox_predicates = std::iter::repeat_n(
-            "(route = ? AND target_kind = ? AND target_id = ?)",
-            query.mailboxes.len(),
-        )
-        .collect::<Vec<_>>()
-        .join(" OR ");
-        let sql = format!(
-            "SELECT id FROM deliveries \
+            let mailbox_predicates = std::iter::repeat_n(
+                "(route = ? AND target_kind = ? AND target_id = ?)",
+                query.mailboxes.len(),
+            )
+            .collect::<Vec<_>>()
+            .join(" OR ");
+            let sql = format!(
+                "SELECT id FROM deliveries \
              WHERE owner = ? AND ({mailbox_predicates}) \
                AND status = 'pending' AND available_at_ms <= ? \
                AND (expires_at_ms IS NULL OR expires_at_ms > ?) \
@@ -659,37 +738,38 @@ impl MessageStore for SqliteMessageStore {
                  WHERE owner = deliveries.owner AND delivery_id = deliveries.id \
                    AND delivery_revision = 0 \
              ) ASC, id ASC LIMIT ?"
-        );
-        let mut values = Vec::with_capacity(2 + (query.mailboxes.len() * 3) + 2);
-        values.push(Value::Text(owner.to_string()));
-        for mailbox in &query.mailboxes {
-            values.push(Value::Text(mailbox.route.clone()));
-            values.push(Value::Text(mailbox.target.kind.as_str().to_string()));
-            values.push(Value::Text(mailbox.target.id.clone()));
-        }
-        values.push(Value::Integer(now.timestamp_millis()));
-        values.push(Value::Integer(now.timestamp_millis()));
-        values.push(Value::Integer(usize_to_i64(query.limit, "claim limit")?));
-        let mut statement = transaction.prepare(&sql)?;
-        let ids = statement
-            .query_map(params_from_iter(values.iter()), |row| {
-                row.get::<_, String>(0)
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        drop(statement);
+            );
+            let mut values = Vec::with_capacity(2 + (query.mailboxes.len() * 3) + 2);
+            values.push(Value::Text(owner.to_string()));
+            for mailbox in &query.mailboxes {
+                values.push(Value::Text(mailbox.route.clone()));
+                values.push(Value::Text(mailbox.target.kind.as_str().to_string()));
+                values.push(Value::Text(mailbox.target.id.clone()));
+            }
+            values.push(Value::Integer(now.timestamp_millis()));
+            values.push(Value::Integer(now.timestamp_millis()));
+            values.push(Value::Integer(usize_to_i64(query.limit, "claim limit")?));
+            let mut statement = transaction.prepare_cached(&sql)?;
+            let ids = statement
+                .query_map(params_from_iter(values.iter()), |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(statement);
 
-        let mut claimed = Vec::with_capacity(ids.len());
-        for delivery_id in ids {
-            claimed.push(lease_delivery_in_transaction(
-                &transaction,
-                owner,
-                &delivery_id,
-                lease,
-                now,
-            )?);
-        }
-        transaction.commit()?;
-        Ok(claimed)
+            let mut claimed = Vec::with_capacity(ids.len());
+            for delivery_id in ids {
+                claimed.push(lease_delivery_in_transaction(
+                    &transaction,
+                    owner,
+                    &delivery_id,
+                    lease,
+                    now,
+                )?);
+            }
+            transaction.commit()?;
+            Ok(claimed)
+        })
     }
 
     fn claim_message(
@@ -704,13 +784,12 @@ impl MessageStore for SqliteMessageStore {
         validate_text("message id", message_id, 64)?;
         lease.validate()?;
         let now = self.now()?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        expire_due_in_transaction(&transaction, owner, now, 1_000)?;
-        reclaim_expired_in_transaction(&transaction, owner, now, 1_000)?;
-        let delivery_id = transaction
-            .query_row(
-                "SELECT id FROM deliveries \
+        self.with_write_transaction(|transaction| {
+            expire_due_in_transaction(&transaction, owner, now, 1_000)?;
+            reclaim_expired_in_transaction(&transaction, owner, now, 1_000)?;
+            let delivery_id = transaction
+                .query_row(
+                    "SELECT id FROM deliveries \
                  WHERE owner = ?1 AND route = ?2 AND target_kind = ?3 AND target_id = ?4 \
                    AND message_id = ?5 AND status = 'pending' AND available_at_ms <= ?6 \
                    AND (expires_at_ms IS NULL OR expires_at_ms > ?6) \
@@ -721,24 +800,26 @@ impl MessageStore for SqliteMessageStore {
                    AND NOT EXISTS (SELECT 1 FROM delivery_transport_receipts \
                        WHERE owner = deliveries.owner AND delivery_id = deliveries.id) \
                  LIMIT 1",
-                params![
-                    owner,
-                    mailbox.route,
-                    mailbox.target.kind.as_str(),
-                    mailbox.target.id,
-                    message_id,
-                    now.timestamp_millis()
-                ],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        let Some(delivery_id) = delivery_id else {
+                    params![
+                        owner,
+                        mailbox.route,
+                        mailbox.target.kind.as_str(),
+                        mailbox.target.id,
+                        message_id,
+                        now.timestamp_millis()
+                    ],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            let Some(delivery_id) = delivery_id else {
+                transaction.commit()?;
+                return Ok(None);
+            };
+            let claimed =
+                lease_delivery_in_transaction(&transaction, owner, &delivery_id, lease, now)?;
             transaction.commit()?;
-            return Ok(None);
-        };
-        let claimed = lease_delivery_in_transaction(&transaction, owner, &delivery_id, lease, now)?;
-        transaction.commit()?;
-        Ok(Some(claimed))
+            Ok(Some(claimed))
+        })
     }
 
     fn renew(
@@ -801,67 +882,69 @@ impl MessageStore for SqliteMessageStore {
         }
         let receipt_digest = transport_receipt.canonical_digest()?;
         let mut now = self.now()?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let before = authenticate_receipt(&transaction, owner, mailbox, receipt)?;
-        if let Some((stored, stored_digest)) =
-            get_transport_receipts(&transaction, owner, &receipt.delivery_id)?
-        {
-            if stored
-                .first()
-                .is_none_or(|stored| stored.generation != receipt.generation)
-                || stored_digest != receipt_digest
+        self.with_write_transaction(|transaction| {
+            let before = authenticate_receipt(&transaction, owner, mailbox, receipt)?;
+            if let Some((stored, stored_digest)) =
+                get_transport_receipts(&transaction, owner, &receipt.delivery_id)?
             {
+                if stored
+                    .first()
+                    .is_none_or(|stored| stored.generation != receipt.generation)
+                    || stored_digest != receipt_digest
+                {
+                    return Err(MessageStoreError::TransportReceiptConflict {
+                        delivery_id: receipt.delivery_id.clone(),
+                    });
+                }
+                let delivery = get_delivery(&transaction, owner, &receipt.delivery_id)?
+                    .ok_or(MessageStoreError::NotFound)?;
+                transaction.commit()?;
+                return Ok(MarkTransportDeliveredOutcome {
+                    delivery,
+                    receipts: stored,
+                    existing: true,
+                });
+            }
+            require_current_receipt(&before, receipt)?;
+            now = now.max(before.updated_at);
+            if transport_identity_exists(&transaction, owner, transport_receipt)? {
                 return Err(MessageStoreError::TransportReceiptConflict {
                     delivery_id: receipt.delivery_id.clone(),
                 });
             }
-            let delivery = get_delivery(&transaction, owner, &receipt.delivery_id)?
-                .ok_or(MessageStoreError::NotFound)?;
-            transaction.commit()?;
-            return Ok(MarkTransportDeliveredOutcome {
-                delivery,
-                receipts: stored,
-                existing: true,
-            });
-        }
-        require_current_receipt(&before, receipt)?;
-        now = now.max(before.updated_at);
-        if transport_identity_exists(&transaction, owner, transport_receipt)? {
-            return Err(MessageStoreError::TransportReceiptConflict {
-                delivery_id: receipt.delivery_id.clone(),
-            });
-        }
-        let delivered =
-            mark_transport_delivered_in_transaction(&transaction, &before, receipt, now)?;
-        for (ordinal, external_id) in transport_receipt.external_ids.iter().enumerate() {
-            transaction.execute(
-                "INSERT INTO delivery_transport_receipts (record_schema, owner, delivery_id, \
+            let delivered =
+                mark_transport_delivered_in_transaction(&transaction, &before, receipt, now)?;
+            for (ordinal, external_id) in transport_receipt.external_ids.iter().enumerate() {
+                transaction.execute(
+                    "INSERT INTO delivery_transport_receipts (record_schema, owner, delivery_id, \
                     generation, ordinal, transport, account_scope, destination_scope, external_id, \
                     receipt_digest, recorded_at_ms) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![
-                    i64::from(RECORD_SCHEMA),
-                    owner,
-                    receipt.delivery_id,
-                    u64_to_i64(receipt.generation, "lease generation")?,
-                    usize_to_i64(ordinal, "transport receipt ordinal")?,
-                    transport_receipt.transport,
-                    transport_receipt.account_scope,
-                    transport_receipt.destination_scope,
-                    external_id,
-                    receipt_digest,
-                    now.timestamp_millis()
-                ],
-            )?;
-        }
-        let (stored, _) = get_transport_receipts(&transaction, owner, &receipt.delivery_id)?
-            .ok_or_else(|| MessageStoreError::CorruptData("transport receipt is absent".into()))?;
-        transaction.commit()?;
-        Ok(MarkTransportDeliveredOutcome {
-            delivery: delivered,
-            receipts: stored,
-            existing: false,
+                    params![
+                        i64::from(RECORD_SCHEMA),
+                        owner,
+                        receipt.delivery_id,
+                        u64_to_i64(receipt.generation, "lease generation")?,
+                        usize_to_i64(ordinal, "transport receipt ordinal")?,
+                        transport_receipt.transport,
+                        transport_receipt.account_scope,
+                        transport_receipt.destination_scope,
+                        external_id,
+                        receipt_digest,
+                        now.timestamp_millis()
+                    ],
+                )?;
+            }
+            let (stored, _) = get_transport_receipts(&transaction, owner, &receipt.delivery_id)?
+                .ok_or_else(|| {
+                    MessageStoreError::CorruptData("transport receipt is absent".into())
+                })?;
+            transaction.commit()?;
+            Ok(MarkTransportDeliveredOutcome {
+                delivery: delivered,
+                receipts: stored,
+                existing: false,
+            })
         })
     }
 
@@ -872,9 +955,10 @@ impl MessageStore for SqliteMessageStore {
     ) -> Result<Vec<TransportReceiptRecord>> {
         validate_owner(owner)?;
         validate_text("delivery id", delivery_id, 64)?;
-        let connection = self.connection()?;
-        Ok(get_transport_receipts(&connection, owner, delivery_id)?
-            .map_or_else(Vec::new, |(receipts, _)| receipts))
+        self.read(|connection| {
+            Ok(get_transport_receipts(connection, owner, delivery_id)?
+                .map_or_else(Vec::new, |(receipts, _)| receipts))
+        })
     }
 
     fn resolve_transport_receipt(
@@ -893,44 +977,45 @@ impl MessageStore for SqliteMessageStore {
             external_ids: vec![external_id.to_string()],
         };
         locator.validate()?;
-        let connection = self.connection()?;
-        let delivery_id: Option<String> = connection
-            .query_row(
-                "SELECT delivery_id FROM delivery_transport_receipts \
+        self.read(|connection| {
+            let delivery_id: Option<String> = connection
+                .query_row(
+                    "SELECT delivery_id FROM delivery_transport_receipts \
                  WHERE owner = ?1 AND transport = ?2 AND account_scope = ?3 \
                    AND destination_scope = ?4 AND external_id = ?5",
-                params![
-                    owner,
-                    transport,
-                    account_scope,
-                    destination_scope,
-                    external_id
-                ],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(delivery_id) = delivery_id else {
-            return Ok(None);
-        };
-        let (receipts, _) =
-            get_transport_receipts(&connection, owner, &delivery_id)?.ok_or_else(|| {
-                MessageStoreError::CorruptData("transport receipt batch is absent".into())
-            })?;
-        let receipt = receipts
-            .into_iter()
-            .find(|receipt| receipt.external_id == external_id)
-            .ok_or_else(|| {
-                MessageStoreError::CorruptData("transport receipt locator is absent".into())
-            })?;
-        let delivery =
-            get_delivery(&connection, owner, &delivery_id)?.ok_or(MessageStoreError::NotFound)?;
-        let message = get_message(&connection, owner, &delivery.message_id)?
-            .ok_or(MessageStoreError::NotFound)?;
-        Ok(Some(TransportReceiptResolution {
-            receipt,
-            delivery,
-            message,
-        }))
+                    params![
+                        owner,
+                        transport,
+                        account_scope,
+                        destination_scope,
+                        external_id
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(delivery_id) = delivery_id else {
+                return Ok(None);
+            };
+            let (receipts, _) = get_transport_receipts(connection, owner, &delivery_id)?
+                .ok_or_else(|| {
+                    MessageStoreError::CorruptData("transport receipt batch is absent".into())
+                })?;
+            let receipt = receipts
+                .into_iter()
+                .find(|receipt| receipt.external_id == external_id)
+                .ok_or_else(|| {
+                    MessageStoreError::CorruptData("transport receipt locator is absent".into())
+                })?;
+            let delivery = get_delivery(connection, owner, &delivery_id)?
+                .ok_or(MessageStoreError::NotFound)?;
+            let message = get_message(connection, owner, &delivery.message_id)?
+                .ok_or(MessageStoreError::NotFound)?;
+            Ok(Some(TransportReceiptResolution {
+                receipt,
+                delivery,
+                message,
+            }))
+        })
     }
 
     fn acknowledge(
@@ -976,78 +1061,78 @@ impl MessageStore for SqliteMessageStore {
         validate_owner(owner)?;
         validate_limit(limit, "reclaim limit")?;
         let now = self.now()?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let changed = reclaim_expired_in_transaction(&transaction, owner, now, limit)?;
-        transaction.commit()?;
-        Ok(changed)
+        self.with_write_transaction(|transaction| {
+            let changed = reclaim_expired_in_transaction(&transaction, owner, now, limit)?;
+            transaction.commit()?;
+            Ok(changed)
+        })
     }
 
     fn expire_due(&self, owner: &str, limit: usize) -> Result<usize> {
         validate_owner(owner)?;
         validate_limit(limit, "expiry limit")?;
         let now = self.now()?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let changed = expire_due_in_transaction(&transaction, owner, now, limit)?;
-        transaction.commit()?;
-        Ok(changed)
+        self.with_write_transaction(|transaction| {
+            let changed = expire_due_in_transaction(&transaction, owner, now, limit)?;
+            transaction.commit()?;
+            Ok(changed)
+        })
     }
 
     fn cancel(&self, owner: &str, delivery_id: &str) -> Result<DeliveryRecord> {
         validate_owner(owner)?;
         validate_text("delivery id", delivery_id, 64)?;
         let mut now = self.now()?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let before =
-            get_delivery(&transaction, owner, delivery_id)?.ok_or(MessageStoreError::NotFound)?;
-        if publication_status(&transaction, owner, &before.message_id)?
-            != Some(MessagePublicationStatus::Published)
-        {
-            return Err(MessageStoreError::NotFound);
-        }
-        now = now.max(before.updated_at);
-        if before.status == DeliveryStatus::Cancelled {
+        self.with_write_transaction(|transaction| {
+            let before = get_delivery(&transaction, owner, delivery_id)?
+                .ok_or(MessageStoreError::NotFound)?;
+            if publication_status(&transaction, owner, &before.message_id)?
+                != Some(MessagePublicationStatus::Published)
+            {
+                return Err(MessageStoreError::NotFound);
+            }
+            now = now.max(before.updated_at);
+            if before.status == DeliveryStatus::Cancelled {
+                transaction.commit()?;
+                return Ok(before);
+            }
+            if before.status.is_terminal() {
+                return Err(MessageStoreError::InvalidState {
+                    delivery_id: delivery_id.to_string(),
+                    operation: "cancel",
+                    state: before.status,
+                });
+            }
+            if has_transport_receipt(&transaction, owner, delivery_id)? {
+                return Err(MessageStoreError::InvalidState {
+                    delivery_id: delivery_id.to_string(),
+                    operation: "cancel an externally delivered delivery",
+                    state: before.status,
+                });
+            }
+            update_delivery_state(
+                &transaction,
+                &before,
+                DeliveryStatus::Cancelled,
+                now,
+                now,
+                None,
+            )?;
+            let after = get_delivery(&transaction, owner, delivery_id)?
+                .ok_or(MessageStoreError::NotFound)?;
+            let message = get_message(&transaction, owner, &before.message_id)?
+                .ok_or(MessageStoreError::NotFound)?;
+            insert_event(
+                &transaction,
+                &message,
+                &after,
+                MessageEventKind::Cancelled,
+                Some(before.status),
+                now,
+            )?;
             transaction.commit()?;
-            return Ok(before);
-        }
-        if before.status.is_terminal() {
-            return Err(MessageStoreError::InvalidState {
-                delivery_id: delivery_id.to_string(),
-                operation: "cancel",
-                state: before.status,
-            });
-        }
-        if has_transport_receipt(&transaction, owner, delivery_id)? {
-            return Err(MessageStoreError::InvalidState {
-                delivery_id: delivery_id.to_string(),
-                operation: "cancel an externally delivered delivery",
-                state: before.status,
-            });
-        }
-        update_delivery_state(
-            &transaction,
-            &before,
-            DeliveryStatus::Cancelled,
-            now,
-            now,
-            None,
-        )?;
-        let after =
-            get_delivery(&transaction, owner, delivery_id)?.ok_or(MessageStoreError::NotFound)?;
-        let message = get_message(&transaction, owner, &before.message_id)?
-            .ok_or(MessageStoreError::NotFound)?;
-        insert_event(
-            &transaction,
-            &message,
-            &after,
-            MessageEventKind::Cancelled,
-            Some(before.status),
-            now,
-        )?;
-        transaction.commit()?;
-        Ok(after)
+            Ok(after)
+        })
     }
 
     fn reply_and_ack(
@@ -1063,56 +1148,59 @@ impl MessageStore for SqliteMessageStore {
         let mut now = self.now()?;
         reply.validate_structure()?;
         let reply_digest = reply.canonical_digest()?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let before = authenticate_receipt(&transaction, owner, mailbox, receipt)?;
-        let operation_key = format!("reply_and_ack:{reply_digest}");
-        if let Some(stored) = stored_reply_operation(&transaction, owner, receipt, &operation_key)?
-        {
-            let reply_bundle = get_bundle(&transaction, owner, &stored.reply_message_id)?
-                .ok_or_else(|| MessageStoreError::CorruptData("stored reply is absent".into()))?;
+        self.with_write_transaction(|transaction| {
+            let before = authenticate_receipt(&transaction, owner, mailbox, receipt)?;
+            let operation_key = format!("reply_and_ack:{reply_digest}");
+            if let Some(stored) =
+                stored_reply_operation(&transaction, owner, receipt, &operation_key)?
+            {
+                let reply_bundle = get_bundle(&transaction, owner, &stored.reply_message_id)?
+                    .ok_or_else(|| {
+                        MessageStoreError::CorruptData("stored reply is absent".into())
+                    })?;
+                transaction.commit()?;
+                return Ok(ReplyAndAckOutcome {
+                    reply: EnqueueOutcome {
+                        bundle: reply_bundle,
+                        existing: true,
+                    },
+                    acknowledged: stored.delivery,
+                });
+            }
+            require_current_receipt(&before, receipt)?;
+            now = now.max(before.updated_at);
+            let original = get_message(&transaction, owner, &before.message_id)?
+                .ok_or(MessageStoreError::NotFound)?;
+            let expected_reply_to = Some(before.message_id.as_str());
+            if reply.reply_to.as_deref() != expected_reply_to {
+                return Err(MessageStoreError::InvalidInput(
+                    "reply_and_ack requires reply_to to match the leased message".into(),
+                ));
+            }
+            if reply.conversation_id != original.conversation_id {
+                return Err(MessageStoreError::InvalidInput(
+                    "reply_and_ack requires the same logical conversation".into(),
+                ));
+            }
+            reject_conflicting_terminal_operation(&transaction, owner, receipt, "ack")?;
+            require_live_state(&before, receipt, now, "reply and acknowledge", true)?;
+            let reply_outcome =
+                enqueue_in_transaction(&transaction, owner, reply, reply_digest.as_str(), now)?;
+            let acknowledged = acknowledge_in_transaction(&transaction, &before, now)?;
+            store_reply_operation(
+                &transaction,
+                owner,
+                receipt,
+                &operation_key,
+                &acknowledged,
+                &reply_outcome.bundle.message.id,
+                now,
+            )?;
             transaction.commit()?;
-            return Ok(ReplyAndAckOutcome {
-                reply: EnqueueOutcome {
-                    bundle: reply_bundle,
-                    existing: true,
-                },
-                acknowledged: stored.delivery,
-            });
-        }
-        require_current_receipt(&before, receipt)?;
-        now = now.max(before.updated_at);
-        let original = get_message(&transaction, owner, &before.message_id)?
-            .ok_or(MessageStoreError::NotFound)?;
-        let expected_reply_to = Some(before.message_id.as_str());
-        if reply.reply_to.as_deref() != expected_reply_to {
-            return Err(MessageStoreError::InvalidInput(
-                "reply_and_ack requires reply_to to match the leased message".into(),
-            ));
-        }
-        if reply.conversation_id != original.conversation_id {
-            return Err(MessageStoreError::InvalidInput(
-                "reply_and_ack requires the same logical conversation".into(),
-            ));
-        }
-        reject_conflicting_terminal_operation(&transaction, owner, receipt, "ack")?;
-        require_live_state(&before, receipt, now, "reply and acknowledge", true)?;
-        let reply_outcome =
-            enqueue_in_transaction(&transaction, owner, reply, reply_digest.as_str(), now)?;
-        let acknowledged = acknowledge_in_transaction(&transaction, &before, now)?;
-        store_reply_operation(
-            &transaction,
-            owner,
-            receipt,
-            &operation_key,
-            &acknowledged,
-            &reply_outcome.bundle.message.id,
-            now,
-        )?;
-        transaction.commit()?;
-        Ok(ReplyAndAckOutcome {
-            reply: reply_outcome,
-            acknowledged,
+            Ok(ReplyAndAckOutcome {
+                reply: reply_outcome,
+                acknowledged,
+            })
         })
     }
 
@@ -1120,28 +1208,29 @@ impl MessageStore for SqliteMessageStore {
         validate_owner(owner)?;
         validate_text("outbox projector", projector, 128)?;
         validate_limit(limit, "outbox limit")?;
-        let connection = self.connection()?;
-        let sql = format!(
-            "SELECT {EVENT_COLUMNS} FROM message_events \
+        self.read(|connection| {
+            let sql = format!(
+                "SELECT {EVENT_COLUMNS} FROM message_events \
              WHERE owner = ?1 AND NOT EXISTS ( \
                  SELECT 1 FROM message_event_projections \
                  WHERE owner = message_events.owner AND projector = ?2 \
                    AND event_sequence = message_events.sequence \
              ) ORDER BY sequence ASC LIMIT ?3"
-        );
-        let mut statement = connection.prepare(&sql)?;
-        let rows = statement.query_map(
-            params![
-                owner,
-                projector,
-                usize_to_i64(limit.saturating_add(1), "outbox limit")?
-            ],
-            row_to_event,
-        )?;
-        let mut items = rows.collect::<std::result::Result<Vec<_>, _>>()?;
-        let has_more = items.len() > limit;
-        items.truncate(limit);
-        Ok(OutboxPage { items, has_more })
+            );
+            let mut statement = connection.prepare_cached(&sql)?;
+            let rows = statement.query_map(
+                params![
+                    owner,
+                    projector,
+                    usize_to_i64(limit.saturating_add(1), "outbox limit")?
+                ],
+                row_to_event,
+            )?;
+            let mut items = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+            let has_more = items.len() > limit;
+            items.truncate(limit);
+            Ok(OutboxPage { items, has_more })
+        })
     }
 
     fn mark_projected(&self, owner: &str, projector: &str, event_id: &str) -> Result<()> {
@@ -1149,8 +1238,7 @@ impl MessageStore for SqliteMessageStore {
         validate_text("outbox projector", projector, 128)?;
         validate_text("event id", event_id, 64)?;
         let now = self.now()?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
+        self.with_write_transaction(|transaction| {
         let changed = transaction.execute(
             "INSERT INTO message_event_projections (owner, projector, event_sequence, projected_at_ms) \
              SELECT owner, ?1, sequence, MAX(?2, occurred_at_ms) FROM message_events \
@@ -1176,6 +1264,7 @@ impl MessageStore for SqliteMessageStore {
         } else {
             Err(MessageStoreError::ProjectionConflict)
         }
+        })
     }
 }
 
@@ -1197,68 +1286,77 @@ impl SqliteMessageStore {
             });
         }
         let mut now = self.now()?;
-        let mut connection = self.connection()?;
-        let transaction = self.write_transaction(&mut connection)?;
-        let before = authenticate_receipt(&transaction, owner, mailbox, receipt)?;
-        if let Some(result) =
-            stored_delivery_operation(&transaction, owner, receipt, operation_key)?
-        {
-            transaction.commit()?;
-            return Ok(result);
-        }
-        if let ReceiptAction::Renew {
-            operation_digest, ..
-        } = &action
-        {
-            reject_renew_operation_drift(
-                &transaction,
-                owner,
-                receipt,
-                operation_digest,
-                operation_key,
-            )?;
-        }
-        if matches!(&action, ReceiptAction::Acknowledge)
-            && before.status == DeliveryStatus::Acknowledged
-            && has_transport_receipt(&transaction, owner, &receipt.delivery_id)?
-        {
-            now = now.max(before.updated_at);
-            store_delivery_operation(&transaction, owner, receipt, operation_key, &before, now)?;
-            transaction.commit()?;
-            return Ok(before);
-        }
-        require_current_receipt(&before, receipt)?;
-        now = now.max(before.updated_at);
-        match action {
-            ReceiptAction::Acknowledge | ReceiptAction::Nack(_) => {
-                reject_conflicting_terminal_operation(
+        self.with_write_transaction(|transaction| {
+            let before = authenticate_receipt(&transaction, owner, mailbox, receipt)?;
+            if let Some(result) =
+                stored_delivery_operation(&transaction, owner, receipt, operation_key)?
+            {
+                transaction.commit()?;
+                return Ok(result);
+            }
+            if let ReceiptAction::Renew {
+                operation_digest, ..
+            } = &action
+            {
+                reject_renew_operation_drift(
                     &transaction,
                     owner,
                     receipt,
-                    if matches!(action, ReceiptAction::Acknowledge) {
-                        "ack"
-                    } else {
-                        "nack"
-                    },
+                    operation_digest,
+                    operation_key,
                 )?;
             }
-            _ => {}
-        }
-        let result = match action {
-            ReceiptAction::Renew { lease_seconds, .. } => {
-                renew_in_transaction(&transaction, &before, receipt, now, lease_seconds)?
+            if matches!(&action, ReceiptAction::Acknowledge)
+                && before.status == DeliveryStatus::Acknowledged
+                && has_transport_receipt(&transaction, owner, &receipt.delivery_id)?
+            {
+                now = now.max(before.updated_at);
+                store_delivery_operation(
+                    &transaction,
+                    owner,
+                    receipt,
+                    operation_key,
+                    &before,
+                    now,
+                )?;
+                transaction.commit()?;
+                return Ok(before);
             }
-            ReceiptAction::MarkDelivered => {
-                mark_delivered_in_transaction(&transaction, &before, receipt, now)?
+            require_current_receipt(&before, receipt)?;
+            now = now.max(before.updated_at);
+            match action {
+                ReceiptAction::Acknowledge | ReceiptAction::Nack(_) => {
+                    reject_conflicting_terminal_operation(
+                        &transaction,
+                        owner,
+                        receipt,
+                        if matches!(action, ReceiptAction::Acknowledge) {
+                            "ack"
+                        } else {
+                            "nack"
+                        },
+                    )?;
+                }
+                _ => {}
             }
-            ReceiptAction::Acknowledge => acknowledge_in_transaction(&transaction, &before, now)?,
-            ReceiptAction::Nack(disposition) => {
-                nack_in_transaction(&transaction, &before, receipt, now, &disposition)?
-            }
-        };
-        store_delivery_operation(&transaction, owner, receipt, operation_key, &result, now)?;
-        transaction.commit()?;
-        Ok(result)
+            let result = match action {
+                ReceiptAction::Renew { lease_seconds, .. } => {
+                    renew_in_transaction(&transaction, &before, receipt, now, lease_seconds)?
+                }
+                ReceiptAction::MarkDelivered => {
+                    mark_delivered_in_transaction(&transaction, &before, receipt, now)?
+                }
+                ReceiptAction::Acknowledge => {
+                    acknowledge_in_transaction(&transaction, &before, now)?
+                }
+                ReceiptAction::Nack(disposition) => {
+                    nack_in_transaction(&transaction, &before, receipt, now, &disposition)?
+                }
+            };
+            store_delivery_operation(&transaction, owner, receipt, operation_key, &result, now)?;
+            transaction.commit()?;
+            Ok(result)
+        })
     }
 }
 
@@ -1945,7 +2043,7 @@ fn get_transport_receipts(
         "SELECT {TRANSPORT_RECEIPT_COLUMNS} FROM delivery_transport_receipts \
          WHERE owner = ?1 AND delivery_id = ?2 ORDER BY ordinal ASC"
     );
-    let mut statement = connection.prepare(&sql)?;
+    let mut statement = connection.prepare_cached(&sql)?;
     let rows = statement.query_map(params![owner, delivery_id], row_to_transport_receipt)?;
     let stored = rows.collect::<std::result::Result<Vec<_>, _>>()?;
     if stored.is_empty() {
@@ -2035,7 +2133,7 @@ fn deliveries_for_message(
         "SELECT {DELIVERY_COLUMNS} FROM deliveries \
          WHERE owner = ?1 AND message_id = ?2 ORDER BY created_at_ms ASC, id ASC"
     );
-    let mut statement = connection.prepare(&sql)?;
+    let mut statement = connection.prepare_cached(&sql)?;
     let rows = statement.query_map(params![owner, message_id], row_to_delivery)?;
     Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }
@@ -2045,7 +2143,7 @@ fn query_messages<P: rusqlite::Params>(
     sql: &str,
     parameters: P,
 ) -> Result<Vec<MessageRecord>> {
-    let mut statement = connection.prepare(sql)?;
+    let mut statement = connection.prepare_cached(sql)?;
     let rows = statement.query_map(parameters, row_to_message)?;
     Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }
@@ -2566,7 +2664,7 @@ fn reclaim_expired_in_transaction(
     now: DateTime<Utc>,
     limit: usize,
 ) -> Result<usize> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT id FROM deliveries WHERE owner = ?1 AND status IN ('leased', 'delivered') \
          AND lease_expires_at_ms <= ?2 AND EXISTS (SELECT 1 FROM message_publications p \
              WHERE p.owner = deliveries.owner AND p.message_id = deliveries.message_id \
@@ -2639,7 +2737,7 @@ fn expire_due_in_transaction(
     now: DateTime<Utc>,
     limit: usize,
 ) -> Result<usize> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT id FROM deliveries WHERE owner = ?1 \
          AND status IN ('pending', 'leased', 'delivered') \
          AND expires_at_ms IS NOT NULL AND expires_at_ms <= ?2 \
@@ -3358,45 +3456,6 @@ fn configure_connection(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn enable_wal(connection: &Connection) -> Result<()> {
-    let deadline = Instant::now() + BUSY_TIMEOUT;
-    loop {
-        match connection.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0)) {
-            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
-            Ok(_) => {}
-            Err(rusqlite::Error::SqliteFailure(error, _))
-                if matches!(
-                    error.code,
-                    ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
-                ) && Instant::now() < deadline =>
-            {
-                std::thread::sleep(Duration::from_millis(10));
-                continue;
-            }
-            Err(error) => return Err(error.into()),
-        }
-        match connection
-            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0))
-        {
-            Ok(mode) if mode.eq_ignore_ascii_case("wal") => return Ok(()),
-            Ok(mode) => {
-                return Err(MessageStoreError::CorruptData(format!(
-                    "SQLite did not enable WAL journal mode (reported `{mode}`)"
-                )));
-            }
-            Err(rusqlite::Error::SqliteFailure(error, _))
-                if matches!(
-                    error.code,
-                    ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
-                ) && Instant::now() < deadline =>
-            {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-}
-
 fn user_version(connection: &Connection) -> Result<u32> {
     let value: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     u32::try_from(value)
@@ -3438,13 +3497,13 @@ fn audit_database_integrity(connection: &Connection) -> Result<()> {
 
 fn audit_row_contracts(connection: &Connection) -> Result<()> {
     let sql = format!("SELECT {MESSAGE_COLUMNS} FROM messages ORDER BY owner, id");
-    let mut statement = connection.prepare(&sql)?;
+    let mut statement = connection.prepare_cached(&sql)?;
     for row in statement.query_map([], row_to_message)? {
         row?;
     }
     drop(statement);
 
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT owner, message_id, conversation_id, conversation_sequence, origin, status, \
             published_at_ms, discarded_at_ms, revision, record_schema \
          FROM message_publications ORDER BY owner, message_id",
@@ -3509,20 +3568,20 @@ fn audit_row_contracts(connection: &Connection) -> Result<()> {
     drop(statement);
 
     let sql = format!("SELECT {DELIVERY_COLUMNS} FROM deliveries ORDER BY owner, id");
-    let mut statement = connection.prepare(&sql)?;
+    let mut statement = connection.prepare_cached(&sql)?;
     for row in statement.query_map([], row_to_delivery)? {
         row?;
     }
     drop(statement);
 
     let sql = format!("SELECT {EVENT_COLUMNS} FROM message_events ORDER BY owner, sequence");
-    let mut statement = connection.prepare(&sql)?;
+    let mut statement = connection.prepare_cached(&sql)?;
     for row in statement.query_map([], row_to_event)? {
         row?;
     }
     drop(statement);
 
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT owner, delivery_id, generation, route, target_kind, target_id, consumer, \
             token_hash, claimed_at_ms, initial_expires_at_ms \
          FROM delivery_attempts ORDER BY owner, delivery_id, generation",
@@ -3575,7 +3634,7 @@ fn audit_row_contracts(connection: &Connection) -> Result<()> {
         }
     }
 
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT owner, delivery_id, generation, operation_key, result_json, completed_at_ms \
          FROM receipt_operations ORDER BY owner, delivery_id, generation, operation_key",
     )?;
@@ -3872,7 +3931,7 @@ fn validate_relational_integrity(connection: &Connection) -> Result<()> {
             "transport receipt contradicts the authoritative delivery lifecycle".into(),
         ));
     }
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT DISTINCT owner, delivery_id FROM delivery_transport_receipts \
          ORDER BY owner, delivery_id",
     )?;
@@ -4100,7 +4159,7 @@ fn expected_schema() -> Result<&'static [SchemaObject]> {
 }
 
 fn schema_manifest(connection: &Connection) -> Result<Vec<SchemaObject>> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT type, name, tbl_name, COALESCE(sql, '') FROM sqlite_schema \
          WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name",
     )?;
@@ -4200,198 +4259,10 @@ fn ensure_one_change(changed: usize, operation: &str) -> Result<()> {
     }
 }
 
-fn open_database(path: &Path) -> Result<Connection> {
-    #[cfg(unix)]
-    {
-        reject_symlink_components(path)?;
-        reject_existing_sidecar_symlinks(path)?;
-        // Validate before SQLite opens the files. SQLite may normalize sidecar
-        // modes during open, which would hide an unsafe at-rest state.
-        validate_database_files(path)?;
-    }
-    #[cfg(windows)]
-    {
-        reject_symlink_components(path)?;
-        reject_existing_sidecar_symlinks(path)?;
-        validate_database_files_strict(path)?;
-    }
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    Ok(Connection::open_with_flags(path, flags)?)
-}
-
-fn process_connection_lock(path: &Path) -> Result<Arc<Mutex<()>>> {
-    let key = canonical_lock_key(path)?;
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
-    let mut locks = LOCKS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // The store holds the strong Arc; the registry only keeps Weak so the
-    // mutex dies with the last store. Retain live Weaks on every lookup so
-    // dead PathBuf keys cannot accumulate. The map is one entry per distinct
-    // DB path, so the sweep is cheap.
-    locks.retain(|_, weak| weak.upgrade().is_some());
-    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
-        return Ok(lock);
-    }
-    let lock = Arc::new(Mutex::new(()));
-    locks.insert(key, Arc::downgrade(&lock));
-    Ok(lock)
-}
-
-/// Normalize a message database path into a stable per-file lock key without
-/// creating directories or files on disk.
-///
-/// Canonicalizes the deepest existing ancestor and replays any not-yet-created
-/// trailing components so `open` (before file/parent creation) and subsequent
-/// `open` calls (after creation) map to the same shard key. On Windows,
-/// non-verbatim DOS trailing dots and spaces are normalized to match Win32 and
-/// SQLite path resolution. On Windows and macOS, the key is case-folded so
-/// case-varied spellings of the same file share one mutex while Linux retains
-/// exact case sensitivity.
-fn canonical_lock_key(path: &Path) -> Result<PathBuf> {
-    if path.as_os_str().is_empty() || path.file_name().is_none() {
-        return Err(MessageStoreError::InvalidInput(
-            "message database path must include a file name".into(),
-        ));
-    }
-    #[cfg(windows)]
-    let verbatim = is_windows_verbatim(path);
-    #[cfg(windows)]
-    if !verbatim && let Some(raw_name) = path.file_name() {
-        let _ = trim_windows_component(raw_name)?;
-    }
-    let absolute = std::path::absolute(path)?;
-    if absolute.file_name().is_none() {
-        return Err(MessageStoreError::InvalidInput(
-            "message database path must include a file name".into(),
-        ));
-    }
-    let mut cursor = absolute.as_path();
-    let mut tail = Vec::new();
-    let canonical_base = loop {
-        match std::fs::canonicalize(cursor) {
-            Ok(canonical) => break canonical,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                let Some(parent) = cursor.parent() else {
-                    return Err(error.into());
-                };
-                let component = cursor
-                    .components()
-                    .next_back()
-                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
-                if matches!(component, Component::RootDir | Component::Prefix(_)) {
-                    return Err(error.into());
-                }
-                tail.push(component);
-                cursor = parent;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    };
-    let mut resolved = canonical_base;
-    for component in tail.into_iter().rev() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                resolved.pop();
-            }
-            Component::Normal(name) => {
-                #[cfg(windows)]
-                if !verbatim {
-                    resolved.push(trim_windows_component(name)?);
-                    continue;
-                }
-                resolved.push(name);
-            }
-            Component::RootDir | Component::Prefix(_) => {}
-        }
-    }
-    if resolved.file_name().is_none() {
-        return Err(MessageStoreError::InvalidInput(
-            "message database path must include a file name".into(),
-        ));
-    }
-    Ok(fold_lock_key_case(resolved))
-}
-
-#[cfg(windows)]
-fn is_windows_verbatim(path: &Path) -> bool {
-    matches!(
-        path.components().next(),
-        Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim()
-    )
-}
-
-#[cfg(windows)]
-fn trim_windows_component(name: &std::ffi::OsStr) -> Result<std::ffi::OsString> {
-    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
-
-    let mut units: Vec<u16> = name.encode_wide().collect();
-    while matches!(units.last().copied(), Some(0x0020 | 0x002E)) {
-        units.pop();
-    }
-    if units.is_empty() {
-        return Err(MessageStoreError::InvalidInput(
-            "message database path must include a file name".into(),
-        ));
-    }
-    Ok(std::ffi::OsString::from_wide(&units))
-}
-
-#[cfg(windows)]
-fn fold_lock_key_case(path: PathBuf) -> PathBuf {
-    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
-
-    if let Some(utf8) = path.to_str() {
-        return PathBuf::from(utf8.to_lowercase());
-    }
-    let mut folded = Vec::new();
-    for unit in path.as_os_str().encode_wide() {
-        if let Some(ch) = char::from_u32(u32::from(unit)) {
-            let mut buf = [0_u16; 2];
-            for lower in ch.to_lowercase() {
-                folded.extend_from_slice(lower.encode_utf16(&mut buf));
-            }
-        } else {
-            folded.push(unit);
-        }
-    }
-    PathBuf::from(std::ffi::OsString::from_wide(&folded))
-}
-
-#[cfg(target_os = "macos")]
-fn fold_lock_key_case(path: PathBuf) -> PathBuf {
-    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
-
-    if let Some(utf8) = path.to_str() {
-        return PathBuf::from(utf8.to_lowercase());
-    }
-    let bytes = path.as_os_str().as_bytes().to_ascii_lowercase();
-    PathBuf::from(std::ffi::OsString::from_vec(bytes))
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn fold_lock_key_case(path: PathBuf) -> PathBuf {
-    path
-}
-
 fn database_parent(path: &Path) -> &Path {
     path.parent()
         .filter(|value| !value.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
-}
-
-fn acquire_op_lock(lock: &Mutex<()>) -> MutexGuard<'_, ()> {
-    lock.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn acquire_write_lock(path: &Path) -> Result<File> {
@@ -4448,6 +4319,30 @@ fn acquire_write_lock(path: &Path) -> Result<File> {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[cfg(windows)]
+fn is_windows_verbatim(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(prefix)) if prefix.kind().is_verbatim()
+    )
+}
+
+#[cfg(windows)]
+fn trim_windows_component(name: &std::ffi::OsStr) -> Result<std::ffi::OsString> {
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+
+    let mut units: Vec<u16> = name.encode_wide().collect();
+    while matches!(units.last().copied(), Some(0x0020 | 0x002E)) {
+        units.pop();
+    }
+    if units.is_empty() {
+        return Err(MessageStoreError::InvalidInput(
+            "message database path must include a file name".into(),
+        ));
+    }
+    Ok(std::ffi::OsString::from_wide(&units))
 }
 
 fn companion_path(path: &Path, suffix: &str) -> PathBuf {
@@ -4964,8 +4859,20 @@ fn validate_database_file(path: &Path, required: bool) -> Result<()> {
 }
 
 #[cfg(test)]
+fn canonical_lock_key(path: &Path) -> Result<PathBuf> {
+    vyane_store::canonical_db_key(path).map_err(MessageStoreError::from)
+}
+
+#[cfg(test)]
+fn process_connection_lock(path: &Path) -> Result<Arc<std::sync::RwLock<()>>> {
+    vyane_store::process_lifecycle_lock(path).map_err(MessageStoreError::from)
+}
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    #[cfg(windows)]
+    use std::path::Component;
     #[cfg(unix)]
     use std::process::Command;
     use std::sync::{Arc, Barrier};
@@ -5192,8 +5099,14 @@ mod tests {
                 SqliteMessageStore::open(&upper).expect("open uppercase alias store");
             let reopened_lower =
                 SqliteMessageStore::open(&direct).expect("open lowercase alias store");
-            assert!(Arc::ptr_eq(&created_mixed.op_lock, &reopened_upper.op_lock));
-            assert!(Arc::ptr_eq(&created_mixed.op_lock, &reopened_lower.op_lock));
+            assert!(Arc::ptr_eq(
+                created_mixed.engine.lifecycle_lock(),
+                reopened_upper.engine.lifecycle_lock()
+            ));
+            assert!(Arc::ptr_eq(
+                created_mixed.engine.lifecycle_lock(),
+                reopened_lower.engine.lifecycle_lock()
+            ));
             assert_eq!(
                 direct_key,
                 canonical_lock_key(&upper).expect("uppercase key after file creation")
@@ -5203,7 +5116,10 @@ mod tests {
                 .expect("open lowercase parent store");
             let parent_b = SqliteMessageStore::open(&uncreated_parent_upper)
                 .expect("open uppercase parent alias store");
-            assert!(Arc::ptr_eq(&parent_a.op_lock, &parent_b.op_lock));
+            assert!(Arc::ptr_eq(
+                parent_a.engine.lifecycle_lock(),
+                parent_b.engine.lifecycle_lock()
+            ));
         }
 
         #[cfg(not(any(windows, target_os = "macos")))]
@@ -5216,7 +5132,10 @@ mod tests {
             let lower_store = SqliteMessageStore::open(&direct).expect("open lowercase store");
             let upper_store = SqliteMessageStore::open(&upper).expect("open uppercase store");
             assert!(
-                !Arc::ptr_eq(&lower_store.op_lock, &upper_store.op_lock),
+                !Arc::ptr_eq(
+                    lower_store.engine.lifecycle_lock(),
+                    upper_store.engine.lifecycle_lock()
+                ),
                 "case-distinct files on Linux must not falsely share a process lock"
             );
         }
@@ -5301,7 +5220,10 @@ mod tests {
         let store_trailing_dot =
             SqliteMessageStore::open(&trailing_dot).expect("open trailing-dot store");
         assert!(
-            Arc::ptr_eq(&store_direct.op_lock, &store_trailing_dot.op_lock),
+            Arc::ptr_eq(
+                store_direct.engine.lifecycle_lock(),
+                store_trailing_dot.engine.lifecycle_lock()
+            ),
             "Windows trailing-dot alias must share the same process lock"
         );
         assert_eq!(
@@ -5361,15 +5283,15 @@ mod tests {
         let d = SqliteMessageStore::open(&other).unwrap();
 
         assert!(
-            Arc::ptr_eq(&a.op_lock, &b.op_lock),
+            Arc::ptr_eq(a.engine.lifecycle_lock(), b.engine.lifecycle_lock()),
             "dir/x.sqlite3 and dir/./x.sqlite3 must share the process lock"
         );
         assert!(
-            Arc::ptr_eq(&a.op_lock, &c.op_lock),
+            Arc::ptr_eq(a.engine.lifecycle_lock(), c.engine.lifecycle_lock()),
             "dir/x.sqlite3 and dir/nested/../x.sqlite3 must share the process lock"
         );
         assert!(
-            !Arc::ptr_eq(&a.op_lock, &d.op_lock),
+            !Arc::ptr_eq(a.engine.lifecycle_lock(), d.engine.lifecycle_lock()),
             "distinct database files must not share the process lock"
         );
     }
@@ -5381,7 +5303,7 @@ mod tests {
         let other = directory.path().join("other.sqlite3");
 
         let store = SqliteMessageStore::open(&path).unwrap();
-        let stale = Arc::downgrade(&store.op_lock);
+        let stale = Arc::downgrade(store.engine.lifecycle_lock());
         drop(store);
 
         assert!(
@@ -5409,34 +5331,39 @@ mod tests {
     }
 
     #[test]
-    fn locked_connection_closes_sqlite_handle_before_releasing_process_lock() {
+    fn exclusive_connection_closes_sqlite_handle_before_releasing_lifecycle_lock() {
         let directory = crate::test_support::private_tempdir();
         let path = directory.path().join("drop-order.sqlite3");
         let store = SqliteMessageStore::open(&path).expect("open message store");
 
-        let held = store.connection().expect("acquire locked connection");
+        let held = store
+            .engine
+            .exclusive_connection()
+            .expect("acquire exclusive connection");
         held.execute_batch("BEGIN EXCLUSIVE")
-            .expect("hold exclusive SQLite lock inside LockedConnection");
+            .expect("hold exclusive SQLite lock inside the exclusive connection");
 
-        let waiter_lock = Arc::clone(&store.op_lock);
+        let waiter_lock = Arc::clone(store.engine.lifecycle_lock());
         let waiter_path = path.clone();
         let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
             waiting_tx.send(()).expect("signal waiter ready");
-            let _guard = acquire_op_lock(&waiter_lock);
-            // If `LockedConnection` released `_op` before closing `Connection`,
-            // a zero-timeout `BEGIN EXCLUSIVE` could race the still-closing
-            // handle and fail with `SQLITE_BUSY`.
+            let _guard = waiter_lock
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // If the guard released the lifecycle lock before closing its
+            // connection, a zero-timeout `BEGIN EXCLUSIVE` could race the
+            // still-closing handle and fail with `SQLITE_BUSY`.
             let raw = Connection::open_with_flags(
                 &waiter_path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE
-                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                    | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )
-            .expect("open raw connection immediately after op_lock release");
+            .expect("open raw connection immediately after lifecycle lock release");
             raw.busy_timeout(Duration::ZERO).expect("zero busy timeout");
             raw.execute_batch("BEGIN EXCLUSIVE")
-                .expect("exclusive lock must be free before op_lock is released");
+                .expect("exclusive lock must be free before the lifecycle lock is released");
             raw.execute_batch("ROLLBACK").expect("rollback probe");
         });
 
@@ -5447,7 +5374,7 @@ mod tests {
         drop(held);
         waiter
             .join()
-            .expect("Connection must finish closing before op_lock is released");
+            .expect("Connection must finish closing before the lifecycle lock is released");
     }
 
     #[test]
@@ -5455,21 +5382,56 @@ mod tests {
         let directory = crate::test_support::private_tempdir();
         let path = directory.path().join("wal-readback.sqlite3");
         prepare_database_path(&path).expect("prepare database file");
-        let file_connection = open_database(&path).expect("open file database");
-        enable_wal(&file_connection).expect("enable WAL on file database");
+        let file_connection = vyane_store::open_database(&path).expect("open file database");
+        vyane_store::enable_wal(&file_connection).expect("enable WAL on file database");
         let mode: String = file_connection
             .pragma_query_value(None, "journal_mode", |row| row.get(0))
             .expect("query journal_mode");
         assert!(mode.eq_ignore_ascii_case("wal"), "expected wal, got {mode}");
-        enable_wal(&file_connection).expect("re-running enable_wal on WAL database is idempotent");
+        vyane_store::enable_wal(&file_connection)
+            .expect("re-running enable_wal on WAL database is idempotent");
 
         // SQLite cannot enable WAL on an in-memory database and silently returns
         // `memory` from `PRAGMA journal_mode = WAL`; strict readback must reject it.
         let memory_connection = Connection::open_in_memory().expect("open in-memory SQLite");
-        assert!(matches!(
-            enable_wal(&memory_connection),
-            Err(MessageStoreError::CorruptData(_))
-        ));
+        assert!(vyane_store::enable_wal(&memory_connection).is_err());
+    }
+
+    #[test]
+    fn multi_statement_reads_see_one_snapshot_across_a_concurrent_commit() {
+        let directory = crate::test_support::private_tempdir();
+        let path = directory.path().join("snapshot.sqlite3");
+        let store = SqliteMessageStore::open(&path).expect("open message store");
+        let external = Connection::open(&path).expect("open external writer");
+        let count = |connection: &Connection| -> Result<i64> {
+            Ok(
+                connection.query_row("SELECT COUNT(*) FROM owner_event_sequences", [], |row| {
+                    row.get(0)
+                })?,
+            )
+        };
+
+        let (before, during) = store
+            .read(|connection| {
+                let before = count(connection)?;
+                external
+                    .execute(
+                        "INSERT INTO owner_event_sequences (owner, next_sequence) VALUES ('external', 2)",
+                        [],
+                    )
+                    .expect("commit a write between two statements of one read");
+                Ok((before, count(connection)?))
+            })
+            .expect("snapshot read");
+        assert_eq!(
+            during, before,
+            "one read call must not see a mid-call commit"
+        );
+        assert_eq!(
+            store.read(count).expect("next read"),
+            before + 1,
+            "the next read sees the committed row"
+        );
     }
 
     #[test]
@@ -5484,21 +5446,21 @@ mod tests {
             )
             .expect("seed message before poison");
 
-        let poisoned_lock = Arc::clone(&store.op_lock);
+        let poisoned_lock = Arc::clone(store.engine.lifecycle_lock());
         let join_result = std::thread::spawn(move || {
-            let _guard = poisoned_lock.lock().expect("lock before simulated panic");
-            panic!("simulated panic while holding message op_lock");
+            let _guard = poisoned_lock.write().expect("lock before simulated panic");
+            panic!("simulated panic while holding the message lifecycle lock");
         })
         .join();
         assert!(join_result.is_err());
         assert!(
-            store.op_lock.is_poisoned(),
-            "test fixture must poison op_lock"
+            store.engine.lifecycle_lock().is_poisoned(),
+            "test fixture must poison the lifecycle lock"
         );
 
         let loaded = store
             .get("local", &seeded.bundle.message.id)
-            .expect("read must recover from poisoned op_lock")
+            .expect("read must recover from a poisoned lifecycle lock")
             .expect("seeded message exists");
         assert_eq!(loaded.message.id, seeded.bundle.message.id);
 
@@ -5507,7 +5469,7 @@ mod tests {
                 "local",
                 &sample_message("after-poison", "world", "worker-a"),
             )
-            .expect("write must recover from poisoned op_lock");
+            .expect("write must recover from a poisoned lifecycle lock");
         let reopened = SqliteMessageStore::open(&path).expect("reopen after poison");
         assert!(
             reopened
@@ -5674,7 +5636,7 @@ mod tests {
             .expect_err("external WAL writer unexpectedly acquired the lock");
         assert!(matches!(
             error.sqlite_error_code(),
-            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
         ));
     }
 }

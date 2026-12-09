@@ -20,6 +20,7 @@ use vyane_agent::{
     RunLeaseReceipt, RunSettlement, RunState,
 };
 use vyane_core::CancellationToken;
+use vyane_core::text::lower_hex;
 
 /// Maximum runs claimed by one invocation.
 pub const MAX_EXECUTION_BATCH: usize = 64;
@@ -1164,16 +1165,6 @@ fn random_controller(kind: ControllerKind) -> Result<ControllerRef, AgentExecuti
         id: format!("{CONTROLLER_PREFIX}{}", lower_hex(&id)),
         fingerprint: Some(lower_hex(&fingerprint)),
     })
-}
-
-fn lower_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push(char::from(HEX[usize::from(byte >> 4)]));
-        output.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    output
 }
 
 fn is_lower_hex(value: &str) -> bool {

@@ -186,11 +186,12 @@ pub use diagnostics::{
     DIAGNOSTIC_MAX_CONFIG_ITEMS, DIAGNOSTIC_MAX_ENDPOINT_BYTES, DIAGNOSTIC_MAX_FAILOVER_LEGS,
     DIAGNOSTIC_MAX_METADATA_BYTES, DIAGNOSTIC_MAX_METADATA_DEPTH, DIAGNOSTIC_MAX_METADATA_ITEMS,
     DIAGNOSTIC_MAX_OUTPUT_BYTES, DiagnosticError, DiagnosticErrorKind, HarnessPermissionCheck,
-    NativePermissionAxisStatus, NativePermissionCheck, PermissionCheck, ProfileCheck,
-    ProfileCheckStatus, ProviderCheck, ROUTE_PREVIEW_MAX_LIST_ITEMS, ROUTE_PREVIEW_MAX_SIGNAL,
-    ROUTE_PREVIEW_MAX_TASK_BYTES, ROUTE_PREVIEW_MAX_VALUE_BYTES, RoutePreview, RoutePreviewParams,
-    RouteSelectionBasis, SANDBOX_CAPABILITY_SCOPE, SandboxCapabilityCheck, SandboxCapabilityReport,
-    ServiceSelfCheck, check_config, check_permissions, sandbox_capability_report,
+    HarnessProbeCheck, NativePermissionAxisStatus, NativePermissionCheck, PermissionCheck,
+    ProfileCheck, ProfileCheckStatus, ProviderCheck, ROUTE_PREVIEW_MAX_LIST_ITEMS,
+    ROUTE_PREVIEW_MAX_SIGNAL, ROUTE_PREVIEW_MAX_TASK_BYTES, ROUTE_PREVIEW_MAX_VALUE_BYTES,
+    RoutePreview, RoutePreviewParams, RouteSelectionBasis, SANDBOX_CAPABILITY_SCOPE,
+    SandboxCapabilityCheck, SandboxCapabilityReport, ServiceSelfCheck, check_config,
+    check_permissions, probe_harness_binaries, sandbox_capability_report,
     sandbox_capability_report_with, service_self_check,
 };
 pub use dogfood::{

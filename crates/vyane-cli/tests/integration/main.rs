@@ -32,6 +32,7 @@ mod explicit_dispatch_and_quota_acceptance;
 mod export_acceptance;
 mod feedback_outcomes_acceptance;
 mod goal_acceptance;
+mod harness_detect_acceptance;
 mod history_archives_provenance_acceptance;
 mod history_cost_acceptance;
 mod history_duration_acceptance;
@@ -57,6 +58,8 @@ mod rules_manifest_cli_acceptance;
 mod sandbox_orphans_acceptance;
 mod secrets_redaction_acceptance;
 mod session_inspect_acceptance;
+#[cfg(all(windows, target_env = "msvc"))]
+mod startup_imports;
 mod task_dispatch_lease_acceptance;
 mod waiting_acceptance;
 mod wake_dlq_acceptance;

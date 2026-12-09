@@ -14,6 +14,7 @@ use vyane_agent::{
     ActiveExecutionPermit, AgentStore, ControllerKind, ControllerRef, ExecutionPermitSnapshot,
     RunFailureCode,
 };
+use vyane_core::text::lower_hex;
 use vyane_core::{
     AttemptOutcome, ErrorKind, HarnessLifecycleEvent, HarnessLifecycleReporter,
     HarnessSpawnAuthority, RunStatus, Sandbox, VyaneError,
@@ -550,11 +551,7 @@ fn completion_key(run_id: &str, generation: u64) -> String {
     digest.update((run_id.len() as u64).to_be_bytes());
     digest.update(run_id.as_bytes());
     digest.update(generation.to_be_bytes());
-    digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    lower_hex(&digest.finalize())
 }
 
 fn completion_message(input: &AgentSpoolInput, key: &str, output: String) -> NewMessage {

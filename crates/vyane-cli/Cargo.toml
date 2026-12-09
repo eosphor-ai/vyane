@@ -34,11 +34,10 @@ clap = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
-dirs = { workspace = true }
 futures = { workspace = true }
 fs4 = { workspace = true }
 getrandom = { workspace = true }
-async-stream = "0.3"
+async-stream = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -56,7 +55,7 @@ tempfile = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 command-fds = { workspace = true }
 nix = { version = "=0.28.0", default-features = false, features = ["fs"] }
-process-wrap = { version = "=8.0.2", default-features = false, features = ["std", "tokio1", "process-session"] }
+process-wrap = { workspace = true, features = ["std", "tokio1", "process-session"] }
 rustix = { workspace = true }
 
 [dev-dependencies]

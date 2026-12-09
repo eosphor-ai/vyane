@@ -13,7 +13,13 @@
 //! [`vyane_harness::detect_sandbox_capabilities`] and drops the path-bearing
 //! detail string. It does not spawn a process, and [`check_config`] does not
 //! include it.
+//!
+//! [`probe_harness_binaries`] is another opt-in host observation. It looks up
+//! each named coding-agent CLI on `PATH` with the lookup and launch rules of
+//! [`vyane_core::binaries`] and never executes what it finds. Paths are left
+//! out unless the caller asks for them.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use anyhow::Result;
@@ -429,6 +435,48 @@ pub struct ServiceSelfCheck {
     pub sandbox: SandboxCapabilityReport,
 }
 
+/// Availability of one named coding-agent CLI on this host.
+///
+/// `reason` is a closed token from [`vyane_harness::BinaryProbeReason`].
+/// `path` and `target` are present only when the caller asked for paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HarnessProbeCheck {
+    pub available: bool,
+    pub reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+/// Probe every named CLI harness in [`vyane_harness::PROBED_HARNESS_BINARIES`]
+/// on the process `PATH`, keyed by harness name.
+///
+/// Nothing is executed. With `show_paths == false` the result carries no
+/// filesystem path.
+#[must_use]
+pub fn probe_harness_binaries(show_paths: bool) -> BTreeMap<&'static str, HarnessProbeCheck> {
+    vyane_harness::PROBED_HARNESS_BINARIES
+        .iter()
+        .filter_map(|(harness, _)| {
+            let probe = vyane_harness::probe_harness(harness)?;
+            let shown = |path: Option<&std::path::Path>| {
+                path.filter(|_| show_paths)
+                    .map(|path| path.display().to_string())
+            };
+            Some((
+                *harness,
+                HarnessProbeCheck {
+                    available: probe.available(),
+                    reason: probe.reason.as_str(),
+                    path: shown(probe.path.as_deref()),
+                    target: shown(probe.target.as_deref()),
+                },
+            ))
+        })
+        .collect()
+}
+
 pub(crate) fn route_preview(
     loaded: &LoadedConfig,
     params: RoutePreviewParams,
@@ -720,6 +768,7 @@ fn static_profile_resolvability(
                         .get(provider)
                         .map_err(|_| StaticProfileFailure::Unresolvable)?;
                     if model.as_str().is_empty()
+                        || provider.base_url.is_empty()
                         || provider
                             .api_key_env
                             .as_deref()
@@ -750,18 +799,6 @@ fn validate_profile_target(
         .providers
         .get(provider_id)
         .map_err(|_| StaticProfileFailure::Unresolvable)?;
-    if profile
-        .model
-        .as_ref()
-        .or(provider.default_model.as_ref())
-        .is_none_or(|model| model.as_str().is_empty())
-        || provider
-            .api_key_env
-            .as_deref()
-            .is_some_and(|name| !loaded.env_present(name))
-    {
-        return Err(StaticProfileFailure::Unresolvable);
-    }
     let harness = match profile.harness.as_deref() {
         None | Some("none") => None,
         Some(raw) if raw.chars().any(|character| character.is_ascii_uppercase()) => {
@@ -769,6 +806,21 @@ fn validate_profile_target(
         }
         Some(raw) => Some(HarnessKind::from(raw)),
     };
+    // A CLI harness accepts an empty model (its own default) and an empty
+    // base URL (its own endpoint); a direct-HTTP target needs both.
+    let model_unusable = match profile.model.as_ref().or(provider.default_model.as_ref()) {
+        None => true,
+        Some(model) => model.as_str().is_empty() && harness.is_none(),
+    };
+    if model_unusable
+        || (provider.base_url.is_empty() && harness.is_none())
+        || provider
+            .api_key_env
+            .as_deref()
+            .is_some_and(|name| !loaded.env_present(name))
+    {
+        return Err(StaticProfileFailure::Unresolvable);
+    }
     let transport = if harness.is_some() {
         AdapterTransport::CliWrap
     } else {
@@ -837,11 +889,21 @@ fn validate_config_budget(config: &ResolvedConfig) -> Result<()> {
 
     for (provider_id, provider) in &config.providers.providers {
         validate_config_identifier(provider_id)?;
-        validate_config_endpoint(&provider.base_url)?;
+        // An empty base URL means "no endpoint override": a CLI harness then
+        // uses its own sign-in and endpoint. Direct-HTTP targets on such a
+        // provider are reported unresolvable per profile instead.
+        if !provider.base_url.is_empty() {
+            validate_config_endpoint(&provider.base_url)?;
+        }
         if let Some(env_name) = provider.api_key_env.as_deref() {
             validate_config_metadata(env_name)?;
         }
-        if let Some(model) = provider.default_model.as_ref() {
+        // An empty model lets a CLI harness pick its own default model.
+        if let Some(model) = provider
+            .default_model
+            .as_ref()
+            .filter(|model| !model.as_str().is_empty())
+        {
             validate_config_identifier(model.as_str())?;
         }
         if provider.env_inject.len() > DIAGNOSTIC_MAX_METADATA_ITEMS {
@@ -860,7 +922,11 @@ fn validate_config_budget(config: &ResolvedConfig) -> Result<()> {
         if let Some(provider_id) = profile.provider.as_deref() {
             validate_config_identifier(provider_id)?;
         }
-        if let Some(model) = profile.model.as_ref() {
+        if let Some(model) = profile
+            .model
+            .as_ref()
+            .filter(|model| !model.as_str().is_empty())
+        {
             validate_config_identifier(model.as_str())?;
         }
         for metadata in [
@@ -1795,6 +1861,72 @@ mod tests {
                 );
             }
             _ => assert!(host.backends.is_empty()),
+        }
+    }
+
+    #[test]
+    fn check_config_accepts_cli_harness_targets_without_endpoint_or_model() {
+        let loaded = loaded_from_json(
+            json!({
+                "providers": {
+                    "cli": {
+                        "base_url": "",
+                        "auth_style": "x_api_key",
+                        "protocol": "anthropic_messages",
+                        "default_model": ""
+                    }
+                },
+                "profiles": {
+                    "harness": { "provider": "cli", "harness": "claude-code", "model": "" },
+                    "direct": { "provider": "cli", "model": "named-model" },
+                    "direct-leg": {
+                        "provider": "cli",
+                        "harness": "claude-code",
+                        "failover": ["cli/named-model"]
+                    }
+                }
+            }),
+            false,
+        );
+
+        let report = check_config(&loaded).unwrap();
+        let status = |name: &str| {
+            report
+                .profiles
+                .iter()
+                .find(|profile| profile.name == name)
+                .unwrap()
+                .status
+        };
+        assert!(report.issues.is_empty(), "{:?}", report.issues);
+        assert_eq!(status("harness"), ProfileCheckStatus::Resolvable);
+        assert_eq!(status("direct"), ProfileCheckStatus::Unresolvable);
+        assert_eq!(status("direct-leg"), ProfileCheckStatus::Unresolvable);
+        assert_eq!(report.status, ConfigCheckStatus::Partial);
+    }
+
+    #[test]
+    fn harness_probe_report_is_path_free_by_default() {
+        let report = probe_harness_binaries(false);
+        let names: Vec<_> = report.keys().copied().collect();
+        let mut expected: Vec<_> = vyane_harness::PROBED_HARNESS_BINARIES
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(names, expected);
+        for check in report.values() {
+            assert!(check.path.is_none() && check.target.is_none());
+            assert_eq!(
+                check.available,
+                matches!(check.reason, "found" | "forwarding_shim")
+            );
+        }
+        let wire = serde_json::to_value(&report).unwrap();
+        for entry in wire.as_object().unwrap().values() {
+            let mut keys: Vec<_> = entry.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            assert_eq!(keys, ["available", "reason"]);
         }
     }
 }

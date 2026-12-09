@@ -5,7 +5,6 @@
 //! `main`. This reads the PE import tables of the built binary and fails if
 //! either DLL moves back to the eager import list.
 
-#![cfg(all(windows, target_env = "msvc"))]
 #![allow(clippy::unwrap_used)]
 
 const IMPORT_DIRECTORY: usize = 1;

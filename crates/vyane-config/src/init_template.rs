@@ -66,6 +66,49 @@ impl Default for InitConfigSpec {
     }
 }
 
+/// Coding-agent CLI harnesses that [`harness_starter_provider`] can configure,
+/// in output order: the built-in pool members first, then explicit-only
+/// harnesses.
+pub const DETECTABLE_HARNESSES: &[&str] = &[
+    "claude-code",
+    "codex-cli",
+    "cursor-cli",
+    "grok-build",
+    "agy",
+];
+
+/// Starter provider for a locally installed coding-agent CLI harness, keyed by
+/// harness name, or `None` for a harness outside [`DETECTABLE_HARNESSES`].
+///
+/// The CLI keeps its own sign-in: no `api_key_env` is written and
+/// `base_url` is empty, so no endpoint override reaches the CLI. The model is
+/// empty so the CLI picks its own default, except for `agy`, whose adapter
+/// requires an explicit model and gets a placeholder to edit.
+///
+/// The profile rendered for this provider sets `harness`. `claude-code` and
+/// `codex-cli` belong to the built-in routing pool; the other harnesses are
+/// explicit-only and are never admitted into automatic routing, failover, or
+/// broadcast pools, so they can only be selected by profile name.
+#[must_use]
+pub fn harness_starter_provider(harness: &str) -> Option<StarterProvider> {
+    let (protocol, auth_style, default_model) = match harness {
+        "claude-code" => (Protocol::AnthropicMessages, AuthStyle::XApiKey, ""),
+        "codex-cli" => (Protocol::OpenaiResponses, AuthStyle::Bearer, ""),
+        "cursor-cli" | "grok-build" => (Protocol::OpenaiChat, AuthStyle::Bearer, ""),
+        "agy" => (Protocol::OpenaiChat, AuthStyle::Bearer, "your-agy-model"),
+        _ => return None,
+    };
+    Some(StarterProvider {
+        id: harness.to_owned(),
+        base_url: String::new(),
+        api_key_env: None,
+        auth_style,
+        protocol,
+        default_model: default_model.to_owned(),
+        harness: Some(harness.to_owned()),
+    })
+}
+
 /// Render a starter configuration document in Vyane's TOML format (`schema_version = 1`).
 ///
 /// The rendered document parses cleanly into [`crate::RawRoot`] and
@@ -254,5 +297,60 @@ fn toml_key(name: &str) -> String {
         name.to_owned()
     } else {
         toml_string(name)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use vyane_core::HarnessKind;
+
+    use super::*;
+    use crate::{ConfigLayers, ResolvedConfig};
+
+    #[test]
+    fn harness_starter_providers_render_secret_free_cli_profiles() {
+        let providers: Vec<_> = DETECTABLE_HARNESSES
+            .iter()
+            .map(|harness| harness_starter_provider(harness).unwrap())
+            .collect();
+        assert!(harness_starter_provider("opencode").is_none());
+        let spec = InitConfigSpec {
+            providers,
+            default_profile: Some("default".to_owned()),
+            include_policy: true,
+        };
+        let rendered = render_starter_config_toml(&spec);
+        assert!(!rendered.contains("api_key_env"), "{rendered}");
+
+        let root: RawRoot = toml::from_str(&rendered).unwrap();
+        let mut layers = ConfigLayers::new();
+        layers.merge(&root).unwrap();
+        let config = ResolvedConfig::from(layers);
+
+        // The default profile binds the first pool harness.
+        assert_eq!(
+            config.profiles["default"].harness.as_deref(),
+            Some("claude-code")
+        );
+        for harness in DETECTABLE_HARNESSES {
+            let profile = &config.profiles[*harness];
+            assert_eq!(profile.harness.as_deref(), Some(*harness));
+            let provider = config.providers.get(harness).unwrap();
+            assert!(provider.base_url.is_empty());
+            assert!(provider.api_key_env.is_none());
+            let kind = HarnessKind::from(*harness);
+            assert_eq!(
+                kind.is_builtin_pool(),
+                matches!(*harness, "claude-code" | "codex-cli"),
+                "{harness}"
+            );
+            assert!(kind.is_supported_cli(), "{harness}");
+            let bound = config
+                .resolve_failover_with(harness, &|_| None)
+                .unwrap()
+                .remove(0);
+            assert_eq!(bound.target.harness, Some(kind));
+        }
     }
 }

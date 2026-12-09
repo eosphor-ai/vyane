@@ -5,7 +5,7 @@ use vyane_service::HistoryStats;
 
 fn records(costs: &[Option<f64>]) -> Vec<RunRecord> {
     let row: RunRecord = serde_json::from_str(
-        include_str!("fixtures/history_cost.jsonl")
+        include_str!("../fixtures/history_cost.jsonl")
             .lines()
             .next()
             .unwrap(),

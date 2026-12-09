@@ -281,6 +281,12 @@ pub struct CheckArgs {
     /// Emit static configuration diagnostics as JSON without probing harnesses.
     #[arg(long)]
     pub json: bool,
+    /// Also look up each named coding-agent CLI on PATH (never runs it) and report availability.
+    #[arg(long)]
+    pub probe_harnesses: bool,
+    /// Include resolved executable paths in the `--probe-harnesses` report.
+    #[arg(long, requires = "probe_harnesses")]
+    pub show_paths: bool,
 }
 
 #[derive(Debug, Args)]
@@ -306,6 +312,9 @@ pub struct InitArgs {
     /// Emit machine-readable JSON (`vyane-init.v1`).
     #[arg(long)]
     pub json: bool,
+    /// Configure the coding-agent CLIs found on PATH (never runs them) instead of HTTP provider presets; writes no credentials.
+    #[arg(long, conflicts_with = "providers")]
+    pub detect_harnesses: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1221,6 +1230,7 @@ pub enum PresenceCommand {
     /// Refresh the heartbeat without changing card or status.
     Heartbeat(PresenceHeartbeatArgs),
     /// Remove this session from the online table.
+    #[command(visible_alias = "checkout")]
     Leave(PresenceLeaveArgs),
     /// List sessions that are currently online.
     List(PresenceListArgs),
@@ -1261,6 +1271,27 @@ pub struct PresenceCheckinArgs {
     /// Harness name.
     #[arg(long, default_value = "")]
     pub harness: String,
+    /// Process id of the session's agent process.
+    #[arg(long, value_name = "PID")]
+    pub pid: Option<u32>,
+    /// Activity: busy or idle. An empty value keeps the stored activity.
+    #[arg(long, value_name = "ACTIVITY", value_parser = parse_presence_activity)]
+    pub activity: Option<String>,
+    /// Unix seconds when the --activity event happened. Older activity is ignored.
+    #[arg(long = "activity-ts", value_name = "SECONDS")]
+    pub activity_ts: Option<f64>,
+    /// Start or restart the session. Only a session start later than a leave
+    /// brings a left session back online.
+    #[arg(long = "session-start")]
+    pub session_start: bool,
+}
+
+fn parse_presence_activity(value: &str) -> Result<String, String> {
+    match value.trim() {
+        "" => Ok(String::new()),
+        "busy" | "idle" => Ok(value.trim().to_owned()),
+        _ => Err("expected busy, idle, or an empty value".to_owned()),
+    }
 }
 
 #[derive(Debug, Args)]

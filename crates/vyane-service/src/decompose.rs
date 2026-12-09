@@ -29,6 +29,7 @@ use std::fmt;
 use async_trait::async_trait;
 use futures::stream::{self, StreamExt};
 use serde::Serialize;
+use vyane_core::text::truncate_utf8;
 use vyane_core::{CancellationToken, RunStatus, Sandbox};
 use vyane_router::{
     DecompositionLimits, DecompositionPlan, Subtask, build_decomposition_prompt_with_limits,
@@ -1025,18 +1026,6 @@ fn dependency_block(name: &str, output: &str, budget: usize) -> Option<String> {
     block.push_str(body);
     block.push_str(trailer);
     Some(block)
-}
-
-/// Shorten `text` to at most `max_bytes` without splitting a UTF-8 scalar.
-fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
-    if max_bytes >= text.len() {
-        return text;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
 }
 
 /// Sends each step through [`VyaneService::dispatch`] with a read-only

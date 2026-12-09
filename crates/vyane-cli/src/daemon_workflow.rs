@@ -1859,13 +1859,7 @@ fn submission_digest(
         digest_field(&mut hash, key.as_bytes());
         digest_field(&mut hash, value.as_bytes());
     }
-    let digest = hash.finalize();
-    let mut encoded = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut encoded, "{byte:02x}");
-    }
-    encoded
+    vyane_core::text::lower_hex(&hash.finalize())
 }
 
 fn digest_field(hash: &mut Sha256, value: &[u8]) {

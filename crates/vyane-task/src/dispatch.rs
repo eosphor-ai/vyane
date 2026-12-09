@@ -233,7 +233,8 @@ fn dispatch_schema_spec() -> SchemaSpec {
                 .map(|_| ())
                 .map_err(to_store_error)
         },
-        migrate_and_validate: |connection| {
+        configure_connection: |_| Ok(()),
+        migrate_and_validate: |connection, _path| {
             migrate_and_validate_dispatch_schema(connection).map_err(to_store_error)
         },
         require_current_schema: |connection| {

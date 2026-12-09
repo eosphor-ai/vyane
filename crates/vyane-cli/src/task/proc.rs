@@ -144,16 +144,36 @@ pub fn spawn_tokio_in_session(
     Ok(wrapped.spawn()?.into_inner())
 }
 
+/// Spawn a background process that must not keep the caller's stdio alive.
+///
+/// Windows has no POSIX session. `CreateProcess` would also hand the child
+/// every inheritable handle of this process, including standard streams a
+/// caller captures through pipes (`$(vyane dispatch --detach …)`), so the
+/// caller would not see EOF until the background process exits. This process's
+/// standard handles are made non-inheritable first; the child still receives
+/// exactly the stdio configured on `cmd`.
 #[cfg(not(unix))]
 pub fn spawn_in_session(mut cmd: std::process::Command) -> std::io::Result<std::process::Child> {
+    disinherit_caller_stdio();
     cmd.spawn()
 }
 
+/// Tokio-command equivalent of [`spawn_in_session`] for the resident daemon.
 #[cfg(not(unix))]
 pub fn spawn_tokio_in_session(
     mut cmd: tokio::process::Command,
 ) -> std::io::Result<tokio::process::Child> {
+    disinherit_caller_stdio();
     cmd.spawn()
+}
+
+/// Best effort: a failure leaves the previous inheritance in place and only
+/// delays the caller's EOF, so it is logged rather than failing the spawn.
+#[cfg(not(unix))]
+fn disinherit_caller_stdio() {
+    if let Err(error) = vyane_core::proc::disinherit_standard_handles() {
+        tracing::warn!(%error, "could not make standard handles non-inheritable before a background spawn");
+    }
 }
 
 /// Send `sig` to the process group `pgid` by passing the negative pid, which is

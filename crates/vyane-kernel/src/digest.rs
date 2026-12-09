@@ -6,7 +6,7 @@
 //! SHA-256, lower-case hex, first 16 characters — so it must not be
 //! hand-rolled from `std`.
 
-use sha2::{Digest, Sha256};
+use vyane_core::text::sha256_hex;
 
 /// Number of leading hex characters kept from the SHA-256 digest.
 ///
@@ -20,18 +20,10 @@ const DIGEST_HEX_LEN: usize = 16;
 /// Deterministic and dependency-pinned so a given prompt always yields the same
 /// digest across machines and releases.
 pub fn task_digest(prompt: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(prompt.as_bytes());
-    let full = hasher.finalize();
     // Render the whole digest to hex, then keep the leading window. Encoding
     // then truncating (rather than truncating bytes) keeps the boundary on a
     // hex-character edge and matches the "hex, first 16 chars" spec exactly.
-    let mut hex = String::with_capacity(full.len() * 2);
-    for byte in full {
-        use std::fmt::Write as _;
-        // Writing to a String is infallible; ignore the formatter Result.
-        let _ = write!(hex, "{byte:02x}");
-    }
+    let mut hex = sha256_hex(prompt.as_bytes());
     hex.truncate(DIGEST_HEX_LEN);
     hex
 }

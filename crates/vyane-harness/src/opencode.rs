@@ -67,6 +67,7 @@ use vyane_core::run::Usage;
 use vyane_core::target::HarnessKind;
 use vyane_core::traits::{Harness, HarnessJob, HarnessOutcome};
 
+use crate::spawn::sanitize_extra;
 use crate::spawn::{
     RunControl, RunResult, Termination, env_key_list, materialize_env, parent_env_snapshot,
     run_capture_with_pinned,
@@ -206,30 +207,6 @@ fn take_optional_string(extra: &mut Map<String, Value>, key: &str) -> Result<Opt
             "opencode refuses to spawn because extra argument `{key}` must be a string"
         ))),
     }
-}
-
-fn sanitize_extra(extra: &Map<String, Value>) -> Map<String, Value> {
-    let mut safe = Map::new();
-    for (key, value) in extra {
-        match value {
-            Value::String(text) if text.starts_with('-') => {}
-            Value::Array(items) => {
-                let filtered = items
-                    .iter()
-                    .filter(|item| match item {
-                        Value::String(text) => !text.starts_with('-'),
-                        _ => true,
-                    })
-                    .cloned()
-                    .collect();
-                safe.insert(key.clone(), Value::Array(filtered));
-            }
-            other => {
-                safe.insert(key.clone(), other.clone());
-            }
-        }
-    }
-    safe
 }
 
 fn extra_flags(extra: &Map<String, Value>) -> Result<Vec<String>> {

@@ -2,7 +2,7 @@
 //!
 //! This is a public-safe CLI lifecycle stand-in — not formal vendor integration.
 
-mod common;
+use crate::common;
 use std::fs;
 use std::process::Command;
 use std::thread;
