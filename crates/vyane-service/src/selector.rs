@@ -2,8 +2,10 @@
 //!
 //! A selector is either a *profile name* (resolved through the config's
 //! failover chain, so a profile with a `failover` list yields multiple targets)
-//! or a *provider/model pair* (`provider/model`, always a single direct-HTTP
-//! target). This is the single chokepoint the dispatch path, the detached
+//! or a *provider/model pair* (`provider/model`, always a single target: direct
+//! HTTP for a provider with an HTTP endpoint, or the one CLI harness the
+//! profiles bind to a provider with an empty `base_url`; see
+//! [`resolve_target_chain`]). This is the single chokepoint the dispatch path, the detached
 //! worker, and the workflow engine all share — the env lookup is injected so
 //! secrets-file resolution stays identical across every front-end.
 

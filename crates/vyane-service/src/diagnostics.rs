@@ -750,7 +750,7 @@ fn optional_native_axis(
 
 /// `check` issue text for a profile bound to an explicit-only CLI harness.
 /// The code stays `target_unsupported`: the default pool refuses it.
-pub const EXPLICIT_ONLY_PROFILE_MESSAGE: &str = "profile uses an explicit-only CLI harness;      it runs only as a single foreground target with `vyane dispatch --allow-explicit-harness`      and never through automatic routing, failover, broadcast or --detach";
+pub const EXPLICIT_ONLY_PROFILE_MESSAGE: &str = "profile uses an explicit-only CLI harness; it runs only as a single foreground target with `vyane dispatch --allow-explicit-harness` and never through automatic routing, failover, broadcast or --detach";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StaticProfileFailure {
@@ -790,7 +790,7 @@ fn static_profile_resolvability(
                         .get(provider)
                         .map_err(|_| StaticProfileFailure::Unresolvable)?;
                     if model.as_str().is_empty()
-                        || provider.base_url.is_empty()
+                        || provider.base_url.trim().is_empty()
                         || provider
                             .api_key_env
                             .as_deref()
@@ -835,7 +835,7 @@ fn validate_profile_target(
         Some(model) => model.as_str().is_empty() && harness.is_none(),
     };
     if model_unusable
-        || (provider.base_url.is_empty() && harness.is_none())
+        || (provider.base_url.trim().is_empty() && harness.is_none())
         || provider
             .api_key_env
             .as_deref()
@@ -917,7 +917,7 @@ fn validate_config_budget(config: &ResolvedConfig) -> Result<()> {
         // An empty base URL means "no endpoint override": a CLI harness then
         // uses its own sign-in and endpoint. Direct-HTTP targets on such a
         // provider are reported unresolvable per profile instead.
-        if !provider.base_url.is_empty() {
+        if !provider.base_url.trim().is_empty() {
             validate_config_endpoint(&provider.base_url)?;
         }
         if let Some(env_name) = provider.api_key_env.as_deref() {

@@ -158,7 +158,13 @@ reports the model it actually used (Claude Code's result envelope naming one
 model in `modelUsage`, or the `system`/`init` event in stream mode; `agy`'s
 `init.model`), the run record carries it as the additive `effective_model`
 field and `vyane history` shows `provider/(harness default: <model>)`. Nothing
-is recorded when the CLI reports no model or several.
+is recorded when the CLI reports no model or several, or when the reported id
+is longer than 128 characters or contains whitespace or control characters.
+
+`vyane roundtable` (and MCP `vyane_roundtable`) runs every turn as a direct
+HTTP call, like `vyane collaborate`. A participant on a provider with an empty
+`base_url` would only run through a CLI harness, so it is refused before any
+turn (exit 2 on the CLI, `invalid_argument` over MCP).
 
 ## Machine-readable dispatch events
 
@@ -240,7 +246,9 @@ request before dispatching any target.
 ## Consensus roundtable
 
 `vyane roundtable` runs an opt-in multi-participant consensus session through
-`vyane-service::RoundtableRunner` and `vyane-goal::roundtable::RoundtableSession`:
+`vyane-service::RoundtableRunner` and `vyane-goal::roundtable::RoundtableSession`.
+Participants are direct-HTTP `provider/model` targets; a provider with an empty
+`base_url` (a CLI-harness provider) is refused before any turn:
 
 ```sh
 vyane roundtable "Should we adopt this interface?" \

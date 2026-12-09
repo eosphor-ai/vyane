@@ -493,8 +493,10 @@ not exit 3 and does not claim the writes landed.
 For a task that ended unsuccessfully, `vyane task status` also reads the run
 ledger record named by `ledger_run_id` and shows why it failed: the last failed
 attempt's error class and message (or the record's top-level error), with
-credentials and absolute paths masked, control characters removed and the text
-cut to 512 characters. Text output adds `error:` and a `hint:` line pointing at
+credentials masked, best-effort masking of absolute paths (including `file://`
+URLs, quoted and JSON values, and paths with spaces where detectable), control
+and bidirectional formatting characters removed, and the text cut to 512
+characters. Text output adds `error:` and a `hint:` line pointing at
 the full record; `--json` adds an optional `failure_summary` object
 (`error_kind`, `message`, `ledger_run_id`) and leaves every other field as it
 was. A missing ledger record leaves the output unchanged.

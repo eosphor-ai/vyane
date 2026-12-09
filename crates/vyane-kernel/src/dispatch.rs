@@ -1773,7 +1773,7 @@ impl Dispatcher {
                 let text = outcome.text.clone();
                 let usage = outcome.usage;
                 let native_session_id = outcome.native_session_id.clone();
-                let effective_model = outcome.model.clone();
+                let effective_model = vyane_core::bounded_effective_model(outcome.model.clone());
                 let result: (String, Option<Usage>) = (text.clone(), usage);
                 let result_ref: std::result::Result<&(String, Option<Usage>), &VyaneError> =
                     Ok(&result);
@@ -2099,7 +2099,7 @@ impl Dispatcher {
                     text: out.text,
                     usage: out.usage,
                     native_session_id: out.native_session_id,
-                    effective_model: out.model,
+                    effective_model: vyane_core::bounded_effective_model(out.model),
                     // Harness history is CLI-owned; the kernel never
                     // fabricates a transcript for it.
                     transcript_delta: None,

@@ -298,6 +298,48 @@ fn check_agrees_with_dispatch_on_models_and_explicit_only_profiles() {
     );
 }
 
+/// Roundtable turns are direct HTTP calls: a participant on an endpoint-free
+/// provider is refused before any turn rather than running a CLI harness.
+#[test]
+fn roundtable_refuses_a_harness_backed_participant_before_any_turn() {
+    let fixture = fixture();
+    fs::write(
+        &fixture.config,
+        format!(
+            "{DETECTED_CONFIG}\n[providers.http]\nbase_url = \"https://api.example.invalid/v1\"\nauth_style = \"bearer\"\nprotocol = \"openai_chat\"\n"
+        ),
+    )
+    .unwrap();
+    let output = fixture
+        .vyane()
+        .args([
+            "roundtable",
+            "ship it",
+            "--participants",
+            "ada=claude-code/sonnet",
+            "--participants",
+            "grace=http/model",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("roundtable participants must be direct HTTP"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("participant `ada`"), "{stderr}");
+    assert!(
+        !fixture
+            .dir
+            .path()
+            .join("data")
+            .join("ledger.jsonl")
+            .exists(),
+        "no turn may run"
+    );
+}
+
 #[test]
 fn provider_without_a_single_bound_harness_fails_as_input_and_names_profile() {
     let fixture = fixture();

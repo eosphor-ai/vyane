@@ -235,6 +235,7 @@ impl Harness for MockHarnessImpl {
         true
     }
     async fn run(&self, job: HarnessJob, _cancel: CancellationToken) -> Result<HarnessOutcome> {
+        let reported = reported_model(job.model.as_str());
         self.probe.harness_jobs.lock().unwrap().push(job);
         let _guard = self.probe.enter();
         match settle(&self.behaviour).await {
@@ -246,7 +247,7 @@ impl Harness for MockHarnessImpl {
                 text: text.clone(),
                 native_session_id: native_session_id.clone(),
                 usage: *usage,
-                model: None,
+                model: reported,
                 exit_code: 0,
                 duration: std::time::Duration::from_millis(1),
             }),
@@ -279,6 +280,15 @@ impl Harness for MockHarnessImpl {
             reporter.report(HarnessLifecycleEvent::Started { pid: 41, pgid: 41 })?;
         }
         self.run(job, cancel).await
+    }
+}
+
+/// The model the mock harness reports for a requested model id: none unless
+/// the id starts with `reports-`, an oversized id for `reports-oversized`.
+fn reported_model(requested: &str) -> Option<String> {
+    match requested.strip_prefix("reports-")? {
+        "oversized" => Some("m".repeat(vyane_core::MAX_EFFECTIVE_MODEL_CHARS + 1)),
+        rest => Some(format!("upstream-{rest}")),
     }
 }
 
@@ -3472,6 +3482,39 @@ async fn harness_prompt_appends_system_instructions() {
 }
 
 #[tokio::test]
+async fn harness_reported_model_is_recorded_only_when_bounded() {
+    let factory = MockFactory::new()
+        .on("reports-model-x", Behaviour::succeed("done"))
+        .on("reports-oversized", Behaviour::succeed("done"))
+        .on("silent-model", Behaviour::succeed("done"));
+    let ledger = MockLedger::new();
+    let d = dispatcher(factory.into_arc(), ledger.clone(), MockSessions::new());
+    let task = TaskSpec::new("work");
+    for (model, expected) in [
+        ("reports-model-x", Some("upstream-model-x")),
+        ("reports-oversized", None),
+        ("silent-model", None),
+    ] {
+        let outcome = d
+            .dispatch(
+                &task,
+                vec![cli_target("anthropic", model)],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.record.status, RunStatus::Success, "{model}");
+        assert_eq!(
+            outcome.record.effective_model.as_deref(),
+            expected,
+            "{model}"
+        );
+        // The requested model stays the target model.
+        assert_eq!(outcome.record.target.model.as_str(), model);
+    }
+}
+
+#[tokio::test]
 async fn harness_prompt_without_system_is_unchanged() {
     let factory = MockFactory::new().on("agent-model", Behaviour::succeed("done"));
     let probe = factory.probe();
@@ -3837,7 +3880,7 @@ impl Harness for StreamingHarness {
                 text: text.clone(),
                 native_session_id: Some("native-stream-session".to_string()),
                 usage: *usage,
-                model: None,
+                model: Some("stream-reported-model".to_string()),
                 exit_code: 0,
                 duration: Duration::from_millis(1),
             }),
@@ -4052,6 +4095,10 @@ async fn dispatch_stream_harness_success_delivers_all_deltas_and_records() {
     assert_eq!(outcome.output.as_deref(), Some("first second"));
     assert_eq!(outcome.record.status, RunStatus::Success);
     assert_eq!(outcome.record.transport, AdapterTransport::CliWrap);
+    assert_eq!(
+        outcome.record.effective_model.as_deref(),
+        Some("stream-reported-model")
+    );
     assert_eq!(outcome.record.output_chars, Some(12));
     assert_eq!(outcome.record.usage.as_ref().unwrap().input_tokens, 11);
     assert_eq!(outcome.record.usage.as_ref().unwrap().output_tokens, 7);

@@ -155,6 +155,24 @@ pub struct RunRecord {
     pub labels: std::collections::BTreeMap<String, String>,
 }
 
+/// Longest model id kept as [`RunRecord::effective_model`], in characters.
+pub const MAX_EFFECTIVE_MODEL_CHARS: usize = 128;
+
+/// A harness-reported model id fit to record as [`RunRecord::effective_model`]:
+/// non-empty, at most [`MAX_EFFECTIVE_MODEL_CHARS`] characters, and only
+/// printable non-whitespace characters. Anything else is left unrecorded
+/// rather than trimmed or repaired.
+#[must_use]
+pub fn bounded_effective_model(reported: Option<String>) -> Option<String> {
+    reported.filter(|model| {
+        !model.is_empty()
+            && model.chars().count() <= MAX_EFFECTIVE_MODEL_CHARS
+            && model
+                .chars()
+                .all(|ch| !ch.is_control() && !ch.is_whitespace())
+    })
+}
+
 fn default_owner() -> String {
     "local".to_string()
 }
@@ -178,6 +196,24 @@ pub struct RunQuery {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effective_model_is_kept_only_when_bounded_and_printable() {
+        let keep = |raw: &str| bounded_effective_model(Some(raw.to_owned()));
+        assert_eq!(keep("claude-model-1").as_deref(), Some("claude-model-1"));
+        let longest = "m".repeat(MAX_EFFECTIVE_MODEL_CHARS);
+        assert_eq!(keep(&longest), Some(longest.clone()));
+        for rejected in [
+            String::new(),
+            "m".repeat(MAX_EFFECTIVE_MODEL_CHARS + 1),
+            "model\u{1b}[31m".to_owned(),
+            "model\nnext".to_owned(),
+            "two words".to_owned(),
+        ] {
+            assert_eq!(keep(&rejected), None, "{rejected:?}");
+        }
+        assert_eq!(bounded_effective_model(None), None);
+    }
 
     #[test]
     fn usage_add_accumulates_every_field() {

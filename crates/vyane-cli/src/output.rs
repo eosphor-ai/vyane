@@ -2708,9 +2708,9 @@ const REDACTED_PATH: &str = "[path]";
 
 /// Why a detached run failed, read back from its run ledger record.
 ///
-/// The message is redacted ([`sanitize_failure_message`]): credentials and
-/// absolute paths are masked, control characters removed, and the length
-/// bounded, so it can be printed or returned as JSON.
+/// The message is redacted ([`sanitize_failure_message`]): credentials are
+/// masked, absolute paths get best-effort masking, control and bidirectional
+/// formatting characters are removed, and the length is bounded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TaskFailureSummary {
     /// The run's error class (for example `harness_failed`), when an attempt
@@ -2755,27 +2755,47 @@ impl TaskFailureSummary {
 
 /// Redact and bound a run failure message for display.
 ///
-/// Credentials go through [`vyane_core::text::redact_credentials`]. Words
-/// that look like absolute paths (`/a/b`, `~/a`, `C:\a`, `\\server\share`)
-/// become `[path]`, so host layout and user names are not echoed. Control
-/// characters become spaces, whitespace runs collapse, and the result is cut
-/// to [`TASK_FAILURE_MESSAGE_MAX_CHARS`] characters.
+/// Credentials go through [`vyane_core::text::redact_credentials`]. Paths get
+/// best-effort masking as `[path]`: absolute and home-relative forms (`/a/b`,
+/// `~/a`, `~user/a`, `C:\a`, `\a\b`, `\server\share`) and `file://` URLs,
+/// including inside quotes, JSON string values and after a `key=` or
+/// `--flag=` prefix, which is kept. A path with spaces is masked through the
+/// following words while they still look like path segments. This is not a
+/// guarantee that no host detail survives. Control and bidirectional
+/// formatting characters become spaces, whitespace runs collapse, and the
+/// result is cut to [`TASK_FAILURE_MESSAGE_MAX_CHARS`] characters.
 #[must_use]
 pub fn sanitize_failure_message(raw: &str) -> String {
     let redacted = vyane_core::text::redact_credentials(raw);
-    let mut words = Vec::new();
-    for word in redacted
-        .split(|ch: char| ch.is_whitespace() || ch.is_control())
-        .filter(|word| !word.is_empty())
-    {
-        if looks_like_absolute_path(word) {
-            // Keep the punctuation around the path so the sentence still reads.
-            let lead = &word[..word.len() - word.trim_start_matches(PATH_QUOTES).len()];
-            let tail = &word[word.trim_end_matches(PATH_TRAILERS).len()..];
-            words.push(format!("{lead}{REDACTED_PATH}{tail}"));
-        } else {
-            words.push(word.to_owned());
+    let cleaned: String = redacted
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || is_bidi_control(ch) {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let mut words: Vec<String> = Vec::new();
+    // Whether the last masked path ran to the end of its word, so a following
+    // word may still belong to it (a path containing spaces).
+    let mut open_path = false;
+    for word in cleaned.split_whitespace() {
+        if open_path && is_path_continuation(word) {
+            let end = word.find(PATH_TERMINATORS).unwrap_or(word.len());
+            let rest = &word[end..];
+            if !rest.is_empty()
+                && let Some(last) = words.last_mut()
+            {
+                last.push_str(rest);
+                open_path = false;
+            }
+            continue;
         }
+        let (masked, open) = mask_paths_in_word(word);
+        open_path = open;
+        words.push(masked);
     }
     let joined = words.join(" ");
     if joined.chars().count() <= TASK_FAILURE_MESSAGE_MAX_CHARS {
@@ -2789,24 +2809,84 @@ pub fn sanitize_failure_message(raw: &str) -> String {
     cut
 }
 
-const PATH_QUOTES: &[char] = &['"', '\'', '`', '(', '[', '<'];
-const PATH_TRAILERS: &[char] = &['"', '\'', '`', ')', ']', '>', ',', ';', ':', '.'];
+/// Characters that end a path inside a word (quotes, brackets, separators).
+const PATH_TERMINATORS: &[char] = &['"', '\'', '`', ')', ']', '>', '}', ',', ';', '|'];
+/// Characters after which a path may start inside a word.
+const PATH_LEADERS: &[char] = &['"', '\'', '`', '(', '[', '<', '{', '=', ':', ','];
 
-fn looks_like_absolute_path(word: &str) -> bool {
-    let word = word.trim_start_matches(PATH_QUOTES);
-    let bytes = word.as_bytes();
-    let unix = word.starts_with('/') && word.len() > 1 && word[1..].contains('/');
-    let home = word.starts_with("~/") || word.starts_with("~\\");
+fn is_bidi_control(ch: char) -> bool {
+    matches!(ch, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Mask every path that starts at the beginning of `word` or right after a
+/// [`PATH_LEADERS`] character. Returns the masked word and whether the last
+/// path ran to the end of the word.
+fn mask_paths_in_word(word: &str) -> (String, bool) {
+    let mut out = String::with_capacity(word.len());
+    let mut open = false;
+    let mut index = 0;
+    let mut previous: Option<char> = None;
+    while index < word.len() {
+        let rest = &word[index..];
+        let at_start = previous.is_none_or(|ch| PATH_LEADERS.contains(&ch));
+        if at_start && starts_path(rest) {
+            let end = rest.find(PATH_TERMINATORS).unwrap_or(rest.len());
+            // A trailing `.` or `:` is sentence punctuation, not the path.
+            let path = rest[..end].trim_end_matches(['.', ':']);
+            out.push_str(REDACTED_PATH);
+            out.push_str(&rest[path.len()..end]);
+            open = end == rest.len() && path.len() == end;
+            index += end;
+            previous = rest[..end].chars().last();
+            continue;
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        open = false;
+        previous = Some(ch);
+        index += ch.len_utf8();
+    }
+    (out, open)
+}
+
+/// Whether `text` begins with something that looks like a host path.
+fn starts_path(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let file_url = text
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"));
+    // `//host` after a scheme is a URL authority, not a path.
+    let unix = text.starts_with('/') && !text.starts_with("//") && text[1..].contains('/');
+    let home = text.strip_prefix('~').is_some_and(|after| {
+        let user = after
+            .find(PATH_SEPARATORS)
+            .map_or("", |separator| &after[..separator]);
+        after.starts_with(PATH_SEPARATORS)
+            || (!user.is_empty()
+                && user
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-')))
+    });
     let drive = bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
-        && matches!(bytes[2], b'\\' | b'/');
-    let unc = word.starts_with("\\\\");
-    // A path that follows a `key=` prefix, as in `path=/srv/data`.
-    let assigned = word
-        .split_once('=')
-        .is_some_and(|(_, value)| !value.is_empty() && looks_like_absolute_path(value));
-    unix || home || drive || unc || assigned
+        && PATH_SEPARATORS.contains(&char::from(bytes[2]));
+    let unc = text.starts_with(r"\\");
+    let root_relative = text.starts_with(BACKSLASH)
+        && bytes.get(1).is_some_and(u8::is_ascii_alphanumeric)
+        && text[1..].contains(BACKSLASH);
+    file_url || unix || home || drive || unc || root_relative
+}
+
+const BACKSLASH: char = '\\';
+const PATH_SEPARATORS: [char; 2] = ['/', BACKSLASH];
+
+/// Whether `word` reads as the next segment of a path that contained a space.
+fn is_path_continuation(word: &str) -> bool {
+    let segment = &word[..word.find(PATH_TERMINATORS).unwrap_or(word.len())];
+    !word.contains("://") && segment.contains(PATH_SEPARATORS)
 }
 
 #[cfg(test)]
@@ -2849,10 +2929,14 @@ pub fn format_durable_task_status_with_failure(
     if let Some(failure) = failure {
         match failure.error_kind {
             Some(kind) => {
-                let _ = writeln!(out, "error:      {kind}: {}", failure.message);
+                let _ = writeln!(
+                    out,
+                    "error:      {kind}: {}",
+                    terminal_safe(&failure.message)
+                );
             }
             None => {
-                let _ = writeln!(out, "error:      {}", failure.message);
+                let _ = writeln!(out, "error:      {}", terminal_safe(&failure.message));
             }
         }
         let _ = writeln!(
@@ -3594,6 +3678,75 @@ mod tests {
         assert_eq!(
             sanitize_failure_message("invalid endpoint base URL https://api.example.invalid/v1"),
             "invalid endpoint base URL https://api.example.invalid/v1"
+        );
+    }
+
+    #[test]
+    fn failure_summary_masks_path_forms_case_by_case() {
+        for (raw, expected) in [
+            // file:// URLs.
+            ("open file:///home/u/x failed", "open [path] failed"),
+            ("see <FILE://C:/Users/u/x>", "see <[path]>"),
+            // Paths inside JSON string values.
+            (
+                r#"bad {"cwd":"/home/u/p","n":1}"#,
+                r#"bad {"cwd":"[path]","n":1}"#,
+            ),
+            // The rest of a path that contains spaces.
+            (
+                r"cannot read C:\Users\John Smith\cfg.toml now",
+                "cannot read [path] now",
+            ),
+            (
+                r#"missing "C:\Program Files\Tool\bin\x.exe": gone"#,
+                r#"missing "[path]": gone"#,
+            ),
+            // Root-relative Windows and `~user` forms.
+            (r"under \Users\u\repo here", "under [path] here"),
+            ("in ~alice/notes and ~/x", "in [path] and [path]"),
+            // A `--flag=` or `key=` prefix stays.
+            ("ran --config=/a/b ok", "ran --config=[path] ok"),
+            ("path=/srv/data.", "path=[path]."),
+            // Ordinary words and URLs are left alone.
+            ("w/o and/or 3/4 /v1", "w/o and/or 3/4 /v1"),
+            (
+                "see https://example.invalid/a/b",
+                "see https://example.invalid/a/b",
+            ),
+        ] {
+            assert_eq!(sanitize_failure_message(raw), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn failure_summary_strips_bidi_controls_and_the_error_line_is_terminal_safe() {
+        let text = sanitize_failure_message("safe\u{202E}txt.exe \u{2066}x\u{2069} \u{200F}y");
+        for bidi in ['\u{202E}', '\u{2066}', '\u{2069}', '\u{200F}'] {
+            assert!(!text.contains(bidi), "{text:?}");
+        }
+        assert_eq!(text, "safe txt.exe x y");
+
+        let summary = TaskFailureSummary {
+            error_kind: Some("harness_failed"),
+            message: "say \u{7f}\u{e9}".into(),
+            ledger_run_id: "019bbbbb-1111-7aaa-8aaa-0123456789ab".into(),
+        };
+        let task = sample_durable_task(
+            vyane_task::TaskState::Failed,
+            Some(FailureCode::DispatchFailed),
+        );
+        let body = format_durable_task_status_with_failure(&task, Some(&summary), &[]);
+        let line = body
+            .lines()
+            .find(|line| line.starts_with("error:"))
+            .expect("error line");
+        assert!(!line.contains('\u{7f}'), "{line:?}");
+        assert_eq!(
+            line,
+            format!(
+                "error:      harness_failed: {}",
+                terminal_safe("say \u{7f}\u{e9}")
+            )
         );
     }
 

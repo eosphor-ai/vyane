@@ -643,6 +643,27 @@ impl<E: RoundtableTurnExecutor> RoundtableRunner<E> {
     }
 }
 
+/// Refusal for a roundtable participant whose provider has no HTTP endpoint.
+///
+/// Roundtable turns are direct HTTP calls. A provider with an empty
+/// `base_url` can only run through a CLI harness, which roundtable does not
+/// offer, so such a participant is refused before any turn.
+pub const ROUNDTABLE_HARNESS_PARTICIPANT: &str = "roundtable participants must be direct HTTP provider/model targets; a participant names a provider with no HTTP endpoint (empty base_url), which runs only through a CLI harness";
+
+/// The first participant whose provider runs only through a CLI harness (an
+/// empty `base_url`), or `None` when every participant is a direct-HTTP
+/// candidate. Callers refuse the request with
+/// [`ROUNDTABLE_HARNESS_PARTICIPANT`] before running any turn.
+#[must_use]
+pub fn harness_backed_roundtable_participant<'a>(
+    config: &vyane_config::ResolvedConfig,
+    participants: &'a [RoundtableParticipant],
+) -> Option<&'a RoundtableParticipant> {
+    participants
+        .iter()
+        .find(|participant| crate::harness_backed_provider(config, participant.provider.trim()))
+}
+
 /// Sends each turn through [`VyaneService::dispatch`].
 ///
 /// The adapter reads only the run status and the reply text. Resolution
@@ -762,6 +783,13 @@ impl ModelDispatch for ServiceDispatch<'_> {
     ) -> Result<(RunStatus, Option<String>), RoundtableTurnFault> {
         if self.cancel.is_cancelled() {
             return Err(RoundtableTurnFault::Cancelled);
+        }
+        // Front-ends refuse these participants up front; never let a turn
+        // fall through to a CLI harness if one does not.
+        if params.target.split_once('/').is_some_and(|(provider, _)| {
+            crate::harness_backed_provider(&self.service.config().config, provider)
+        }) {
+            return Err(RoundtableTurnFault::Unavailable);
         }
         // Drop the error as a value. Its display text can quote the selector.
         match self.service.dispatch(params, self.cancel.clone()).await {
