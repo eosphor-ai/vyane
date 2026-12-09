@@ -9,4 +9,5 @@ mod http_server;
 mod mcp_tools;
 mod protocol_handshake;
 mod roundtable_tool;
+mod task_and_effort;
 mod workflow_control;

@@ -53,6 +53,7 @@ mod presence_acceptance;
 mod profile_cli_acceptance;
 mod quota_route_acceptance;
 mod quota_snapshot_acceptance;
+mod request_effort_acceptance;
 mod rest_decompose_acceptance;
 mod roundtable_acceptance;
 mod route_normalization_acceptance;

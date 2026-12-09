@@ -280,8 +280,9 @@ pub use roundtable::{
     ServiceRoundtableExecutor, TurnRecord, UNUSABLE_OUTPUT_REASON,
 };
 pub use routing::{
-    CallerExclusionPolicy, DispatchPlan, RouteParams, RouteResult, effective_caller_exclusions,
-    plan_dispatch, plan_dispatch_with, replay_recorded_auto_chain,
+    CallerExclusionPolicy, DispatchPlan, RouteParams, RouteResult, UnsupportedRequestEffort,
+    apply_request_effort, effective_caller_exclusions, override_chain_effort, plan_dispatch,
+    plan_dispatch_with, plan_dispatch_with_effort, replay_recorded_auto_chain,
     resolve_auto_route_candidate_chains, route_task, route_task_with_exclusions,
     validate_auto_route_candidates,
 };
