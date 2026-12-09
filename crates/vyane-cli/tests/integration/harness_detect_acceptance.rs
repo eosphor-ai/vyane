@@ -293,7 +293,19 @@ fn check_probe_harnesses_reports_availability_without_paths_or_execution() {
         human.contains("  opencode: unavailable (not_found)\n"),
         "{human}"
     );
-    assert!(!human.contains(&root.display().to_string()), "{human}");
+    // The pre-existing "config files:" section names the config path; the
+    // probe section itself must not carry any path.
+    let probe_section = human.split("harness probe:\n").nth(1).unwrap();
+    assert!(
+        !probe_section.contains(&root.display().to_string()),
+        "{probe_section}"
+    );
+    assert!(
+        probe_section
+            .split_whitespace()
+            .all(|token| !looks_absolute(token)),
+        "{probe_section}"
+    );
 
     let refused = run(root, &["--config", config, "check", "--show-paths"]);
     assert_eq!(refused.status.code(), Some(2));
