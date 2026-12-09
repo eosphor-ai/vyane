@@ -30,5 +30,9 @@ tempfile = { workspace = true }
 name = "ledger"
 harness = false
 
+[[bench]]
+name = "hot_paths"
+harness = false
+
 [lints]
 workspace = true

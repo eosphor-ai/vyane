@@ -413,8 +413,15 @@ async fn run_check(config_path: Option<PathBuf>, args: CheckArgs) -> Result<Exit
     }
 
     println!("{}", crate::output::format_check_harnesses_header());
-    for kind in [HarnessKind::ClaudeCode, HarnessKind::CodexCli] {
-        let available = harness_available(kind.clone()).await;
+    // Each probe walks PATH on a blocking thread; run them side by side.
+    let (claude_available, codex_available) = tokio::join!(
+        harness_available(HarnessKind::ClaudeCode),
+        harness_available(HarnessKind::CodexCli)
+    );
+    for (kind, available) in [
+        (HarnessKind::ClaudeCode, claude_available),
+        (HarnessKind::CodexCli, codex_available),
+    ] {
         // Kind-only pure harness token per check row (WP-414).
         tracing::info!(
             harness = kind.as_str(),

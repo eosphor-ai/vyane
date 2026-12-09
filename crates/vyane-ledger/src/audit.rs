@@ -2,18 +2,24 @@
 //! lifecycle events.
 //!
 //! Callers pass an explicit `audit_file` path — this module never derives a
-//! home directory or default path on its own. Every write opens the audit
-//! file via [`vyane_core::securefile::open_nofollow`] with mode `0o600`, so a
-//! symlink or junction planted at the leaf is refused fail-closed. The first
-//! open is `O_WRONLY | O_CREAT | O_APPEND`. When that handle cannot read the
-//! last byte, the same append reopens with `O_RDWR | O_CREAT | O_APPEND` and
-//! still writes at end of file. audit JSONL appends take an exclusive lock
-//! and never glue onto a torn tail.
+//! home directory or default path on its own. The audit file is opened via
+//! [`vyane_core::securefile::open_nofollow`] with mode `0o600`, so a symlink
+//! or junction planted at the leaf is refused fail-closed. The first open is
+//! `O_WRONLY | O_CREAT | O_APPEND`. When that handle cannot read the last
+//! byte, the same append reopens with `O_RDWR | O_CREAT | O_APPEND` and still
+//! writes at end of file. audit JSONL appends take an exclusive lock and
+//! never glue onto a torn tail.
+//!
+//! The audit and sidecar handles stay open between appends in one process.
+//! Each append re-checks, under the sidecar lock, that both handles are still
+//! the regular files at their paths and reopens through `open_nofollow` when
+//! they are not, so a replaced, removed or linked leaf is handled exactly as
+//! a fresh open would handle it.
 //!
 //! The cross-process lock is an exclusive `fs4` lock on the sibling
 //! `.<audit-file-name>.vyane-lock`. It is acquired after the in-process path
-//! mutex and unlocked explicitly after the audit handle is closed. The audit
-//! file itself stays unlocked: Windows `LockFileEx` is mandatory, and a locked
+//! mutex and unlocked explicitly after the write. The audit file itself stays
+//! unlocked: Windows `LockFileEx` is mandatory, and a locked
 //! read looks like end of file to [`read_recent`] and [`count_recent`]. A
 //! poisoned path mutex is recovered with `into_inner`. The production path
 //! waits for both locks so a busy lock does not drop a line.
@@ -28,7 +34,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use fs4::fs_std::FileExt;
@@ -373,11 +379,146 @@ pub fn read_recent(
     if hours.is_nan() {
         return entries;
     }
+    scan_recent(
+        audit_file,
+        now,
+        &[hours],
+        owner_user_id,
+        dispatch_only,
+        |_, entry| entries.push(entry),
+    );
+    entries
+}
+
+/// Count dispatch audit entries within the last `hours` relative to `now`
+/// (equivalent to `read_recent(..., dispatch_only = true).len()`).
+#[must_use]
+pub fn count_recent(
+    audit_file: &Path,
+    now: DateTime<Utc>,
+    hours: f64,
+    owner_user_id: Option<&str>,
+) -> usize {
+    count_recent_windows(audit_file, now, &[hours], owner_user_id)[0]
+}
+
+/// [`count_recent`] for several windows in one read of the file.
+///
+/// Element `i` of the result equals `count_recent(audit_file, now, hours[i],
+/// owner_user_id)`; a NaN window counts zero. Rate-limit admission asks for
+/// the last hour and the last day on every dispatch, and this reads the
+/// append-only audit file once for both.
+#[must_use]
+pub fn count_recent_windows(
+    audit_file: &Path,
+    now: DateTime<Utc>,
+    hours: &[f64],
+    owner_user_id: Option<&str>,
+) -> Vec<usize> {
+    let mut counts = vec![0usize; hours.len()];
+    let windows: Vec<f64> = hours
+        .iter()
+        .copied()
+        .filter(|window| !window.is_nan())
+        .collect();
+    if windows.is_empty() {
+        return counts;
+    }
+    let mut matched = vec![0usize; windows.len()];
+    scan_recent(
+        audit_file,
+        now,
+        &windows,
+        owner_user_id,
+        true,
+        |inside, _| {
+            for (slot, hit) in matched.iter_mut().zip(inside) {
+                *slot += usize::from(*hit);
+            }
+        },
+    );
+    let mut matched = matched.into_iter();
+    for (count, window) in counts.iter_mut().zip(hours) {
+        if !window.is_nan() {
+            *count = matched.next().unwrap_or(0);
+        }
+    }
+    counts
+}
+
+/// The fields `read_recent` filters on, borrowed from one line.
+///
+/// Decoding only these (the rest is syntax-checked and skipped) avoids
+/// building a full JSON tree for rows that fall outside every window. Any
+/// line this cannot decode exactly (not an object, a duplicated or
+/// non-string field, an escaped string) goes through the full tree path, so
+/// both paths select the same rows.
+#[derive(Deserialize)]
+struct AuditLinePeek<'a> {
+    #[serde(borrow, default)]
+    owner_user_id: Option<&'a str>,
+    #[serde(borrow, default)]
+    event: Option<&'a str>,
+    #[serde(borrow, default)]
+    timestamp: Option<&'a str>,
+}
+
+/// Owner, dispatch flag, and timestamp of one audit line, decided the way
+/// `read_recent` always has.
+struct LineFilter {
+    owner: String,
+    dispatch: bool,
+    epoch: Option<f64>,
+}
+
+impl LineFilter {
+    fn from_peek(peek: &AuditLinePeek<'_>) -> Self {
+        Self {
+            owner: normalize_owner_user_id(peek.owner_user_id),
+            dispatch: peek.event.is_none_or(|event| {
+                let trimmed = event.trim();
+                trimmed.is_empty() || trimmed == "dispatch"
+            }),
+            epoch: timestamp_epoch(peek.timestamp),
+        }
+    }
+
+    fn from_object(obj: &serde_json::Map<String, Value>) -> Self {
+        Self {
+            owner: entry_owner_user_id(obj),
+            dispatch: is_dispatch_entry(obj),
+            epoch: timestamp_epoch(obj.get("timestamp").and_then(Value::as_str)),
+        }
+    }
+}
+
+fn timestamp_epoch(timestamp: Option<&str>) -> Option<f64> {
+    let timestamp = timestamp.filter(|stamp| !stamp.is_empty())?;
+    parse_iso_timestamp(timestamp).map(datetime_to_epoch_secs)
+}
+
+/// Walk `audit_file` once and call `on_entry` for every row that passes the
+/// owner and dispatch filters, falls inside at least one window, and decodes
+/// as an [`AuditEntry`]. `inside[i]` tells whether the row is inside
+/// `hours[i]`. No window may be NaN.
+fn scan_recent(
+    audit_file: &Path,
+    now: DateTime<Utc>,
+    hours: &[f64],
+    owner_user_id: Option<&str>,
+    dispatch_only: bool,
+    mut on_entry: impl FnMut(&[bool], AuditEntry),
+) {
     let Ok(file) = open_nofollow(audit_file, OpenFlags::RDONLY, 0) else {
-        return entries;
+        return;
     };
-    let cutoff = datetime_to_epoch_secs(now) - (hours * 3600.0);
+    let now_epoch = datetime_to_epoch_secs(now);
+    let cutoffs: Vec<f64> = hours
+        .iter()
+        .map(|window| now_epoch - (window * 3600.0))
+        .collect();
     let owner_filter = normalize_owner_filter(owner_user_id);
+    let mut inside = vec![false; cutoffs.len()];
 
     let mut reader = BufReader::new(file);
     let mut raw_line = Vec::new();
@@ -396,49 +537,58 @@ pub fn read_recent(
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
+        let peeked = if trimmed.starts_with('{') {
+            serde_json::from_str::<AuditLinePeek<'_>>(trimmed).ok()
+        } else {
+            None
         };
-        let Some(obj) = value.as_object() else {
-            continue;
+        // `value` is decoded at most once per line: here when the peek could
+        // not decide, or below only for a row inside a window.
+        let mut value = None;
+        let filter = match peeked {
+            Some(peek) => LineFilter::from_peek(&peek),
+            None => {
+                let Ok(parsed) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                let Some(obj) = parsed.as_object() else {
+                    continue;
+                };
+                let filter = LineFilter::from_object(obj);
+                value = Some(parsed);
+                filter
+            }
         };
         if let Some(ref wanted) = owner_filter
-            && entry_owner_user_id(obj) != *wanted
+            && filter.owner != *wanted
         {
             continue;
         }
-        if dispatch_only && !is_dispatch_entry(obj) {
+        if dispatch_only && !filter.dispatch {
             continue;
         }
-        let Some(ts_str) = obj.get("timestamp").and_then(Value::as_str) else {
+        let Some(epoch) = filter.epoch else {
             continue;
         };
-        if ts_str.is_empty() {
+        let mut any = false;
+        for (hit, cutoff) in inside.iter_mut().zip(&cutoffs) {
+            *hit = epoch >= *cutoff;
+            any |= *hit;
+        }
+        if !any {
             continue;
         }
-        let Some(dt) = parse_iso_timestamp(ts_str) else {
-            continue;
+        let value = match value {
+            Some(value) => value,
+            None => match serde_json::from_str::<Value>(trimmed) {
+                Ok(value) => value,
+                Err(_) => continue,
+            },
         };
-        if datetime_to_epoch_secs(dt) >= cutoff
-            && let Ok(entry) = serde_json::from_value::<AuditEntry>(value)
-        {
-            entries.push(entry);
+        if let Ok(entry) = serde_json::from_value::<AuditEntry>(value) {
+            on_entry(&inside, entry);
         }
     }
-
-    entries
-}
-
-/// Count dispatch audit entries within the last `hours` relative to `now`
-/// (equivalent to `read_recent(..., dispatch_only = true).len()`).
-#[must_use]
-pub fn count_recent(
-    audit_file: &Path,
-    now: DateTime<Utc>,
-    hours: f64,
-    owner_user_id: Option<&str>,
-) -> usize {
-    read_recent(audit_file, now, hours, owner_user_id, true).len()
 }
 
 /// Compute aggregate counts and byte size from `audit_file`, optionally scoped
@@ -522,8 +672,12 @@ pub fn get_audit_stats(audit_file: &Path, owner_user_id: Option<&str>) -> AuditS
 fn append_jsonl_line(audit_file: &Path, line: &str) -> Result<(), AuditError> {
     // Production waits. A busy lock must not drop an audit line.
     let lock = process_lock(audit_file);
-    let _guard = lock_process(&lock);
-    write_audit_line(audit_file, line)
+    let mut cached = lock_process(&lock);
+    let result = write_audit_line(audit_file, line, &mut cached);
+    if result.is_err() {
+        *cached = None;
+    }
+    result
 }
 
 /// Non-blocking append used only to prove same-process contention.
@@ -531,12 +685,16 @@ fn append_jsonl_line(audit_file: &Path, line: &str) -> Result<(), AuditError> {
 #[cfg(test)]
 fn try_append_jsonl_line(audit_file: &Path, line: &str) -> Result<(), TryAppendError> {
     let lock = process_lock(audit_file);
-    let _guard = match lock.try_lock() {
+    let mut cached = match lock.try_lock() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::WouldBlock) => return Err(TryAppendError::Busy),
         Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
     };
-    write_audit_line(audit_file, line).map_err(TryAppendError::Audit)
+    let result = write_audit_line(audit_file, line, &mut cached);
+    if result.is_err() {
+        *cached = None;
+    }
+    result.map_err(TryAppendError::Audit)
 }
 
 #[cfg(test)]
@@ -546,24 +704,55 @@ enum TryAppendError {
     Audit(AuditError),
 }
 
+/// Sidecar and data handles one audit path reuses across appends.
+///
+/// Closing a handle that wrote data is the expensive step on hosts whose
+/// file-system filters scan a file when its writer closes it. Both handles
+/// were opened with [`open_nofollow`]. Every append re-checks, after taking
+/// the sidecar lock, that each handle is still the regular file at its path
+/// (a link now at the leaf never matches), and reopens through
+/// [`open_nofollow`] otherwise, so a planted link is still refused.
+#[derive(Debug)]
+struct AuditAppender {
+    sidecar: File,
+    data: File,
+    /// False for a write-only handle that could not read a later tail byte;
+    /// such a handle is dropped after its one append.
+    reusable: bool,
+}
+
+type AuditSlot = Mutex<Option<AuditAppender>>;
+
+/// Audit paths whose idle handles stay cached. Busy entries are never evicted.
+const MAX_CACHED_AUDIT_FILES: usize = 16;
+
+/// How many times an append reopens a sidecar that another process replaced
+/// between the open and the lock before it gives up.
+const IDENTITY_ATTEMPTS: usize = 3;
+
 /// In-process mutexes keyed by audit path. The file lock covers other
 /// processes; this one stops two threads here from interleaving a torn-tail
-/// repair. A poisoned mutex is recovered with `into_inner` so a panicked
-/// writer does not stick later audit lines.
-fn process_lock(path: &Path) -> Arc<Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+/// repair, and it guards that path's cached handles. A poisoned mutex is
+/// recovered with `into_inner` so a panicked writer does not stick later
+/// audit lines.
+fn process_lock(path: &Path) -> Arc<AuditSlot> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<AuditSlot>>>> = OnceLock::new();
     let locks = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = match locks.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-    map.retain(|_, weak| weak.strong_count() > 0);
     let key = lock_key(path);
-    if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
-        return existing;
+    if let Some(existing) = map.get(&key) {
+        return Arc::clone(existing);
     }
-    let created = Arc::new(Mutex::new(()));
-    map.insert(key, Arc::downgrade(&created));
+    if map.len() >= MAX_CACHED_AUDIT_FILES {
+        // Only the map holds an idle slot, so dropping it closes its handles
+        // and no caller can still be waiting on that mutex.
+        map.retain(|_, slot| Arc::strong_count(slot) > 1);
+    }
+    let created = Arc::new(Mutex::new(None));
+    map.insert(key, Arc::clone(&created));
     created
 }
 
@@ -587,7 +776,7 @@ fn lock_key(path: &Path) -> PathBuf {
     }
 }
 
-fn lock_process(lock: &Mutex<()>) -> MutexGuard<'_, ()> {
+fn lock_process(lock: &AuditSlot) -> MutexGuard<'_, Option<AuditAppender>> {
     match lock.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -596,35 +785,87 @@ fn lock_process(lock: &Mutex<()>) -> MutexGuard<'_, ()> {
 
 /// audit JSONL appends take an exclusive lock and never glue onto a torn tail.
 ///
-/// Caller holds the in-process path mutex. This function then locks the
-/// sibling file, writes the audit line, closes that handle, and unlocks.
-fn write_audit_line(audit_file: &Path, line: &str) -> Result<(), AuditError> {
-    if let Some(parent) = audit_file.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
+/// Caller holds the in-process path mutex and passes that path's cached
+/// handles. This function locks the sibling file, confirms both handles
+/// still name the sidecar and audit paths, writes the audit line, and
+/// unlocks explicitly: Windows does not define when a lock is released if
+/// the only step is closing the handle.
+fn write_audit_line(
+    audit_file: &Path,
+    line: &str,
+    cached: &mut Option<AuditAppender>,
+) -> Result<(), AuditError> {
+    let sidecar_path = sidecar_lock_path(audit_file);
+    for _attempt in 0..IDENTITY_ATTEMPTS {
+        let appender = match cached {
+            Some(appender) => appender,
+            None => {
+                if let Some(parent) = audit_file.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let sidecar = open_append_lock(audit_file)?;
+                let (data, reusable) = open_data_for_append(audit_file)?;
+                cached.insert(AuditAppender {
+                    sidecar,
+                    data,
+                    reusable,
+                })
+            }
+        };
+        lock_append_handle(&appender.sidecar)?;
+        let held = HeldSidecar(&appender.sidecar);
+        if !crate::live_file::same_file_nofollow(&appender.sidecar, &sidecar_path)? {
+            // Replaced or removed while cached: its lock excludes no one.
+            held.release()?;
+            *cached = None;
+            continue;
+        }
+        if !crate::live_file::same_file_nofollow(&appender.data, audit_file)? {
+            (appender.data, appender.reusable) = open_data_for_append(audit_file)?;
+            if !crate::live_file::same_file_nofollow(&appender.data, audit_file)? {
+                held.release()?;
+                *cached = None;
+                continue;
+            }
+        }
+        let write_result = write_one_record(&mut appender.data, line);
+        let unlock_result = held.release();
+        if !appender.reusable {
+            *cached = None;
+        }
+        write_result?;
+        unlock_result?;
+        return Ok(());
     }
-    let sidecar = open_append_lock(audit_file)?;
-    if let Err(err) = lock_append_handle(&sidecar) {
-        drop(sidecar);
-        return Err(err.into());
-    }
-    let write_result = write_one_record(audit_file, line);
-    // Close the audit handle before unlocking. Windows does not define when a
-    // lock is released if the only step is closing the handle.
-    let unlock_result = FileExt::unlock(&sidecar);
-    drop(sidecar);
-    write_result?;
-    unlock_result?;
-    Ok(())
+    Err(AuditError::Io(io::Error::other(
+        "audit lock file changed while appending",
+    )))
 }
 
-fn write_one_record(audit_file: &Path, line: &str) -> Result<(), AuditError> {
-    let mut file = open_data_for_append(audit_file)?;
+/// Unlocks the sidecar on every exit, including `?` and panic.
+struct HeldSidecar<'a>(&'a File);
+
+impl HeldSidecar<'_> {
+    fn release(self) -> io::Result<()> {
+        let result = FileExt::unlock(self.0);
+        std::mem::forget(self);
+        result
+    }
+}
+
+impl Drop for HeldSidecar<'_> {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(self.0);
+    }
+}
+
+fn write_one_record(file: &mut File, line: &str) -> Result<(), AuditError> {
     let mut payload = Vec::with_capacity(line.len() + 2);
     // A crash mid-line leaves a tail with no newline. Start a fresh line so
     // this record is not glued onto that torn tail.
-    if !ends_at_line_boundary(&mut file)? {
+    if !ends_at_line_boundary(file)? {
         payload.push(b'\n');
     }
     payload.extend_from_slice(line.as_bytes());
@@ -634,7 +875,6 @@ fn write_one_record(audit_file: &Path, line: &str) -> Result<(), AuditError> {
     file.seek(SeekFrom::End(0))?;
     file.write_all(&payload)?;
     file.flush()?;
-    drop(file);
     Ok(())
 }
 
@@ -661,11 +901,23 @@ fn open_append_lock(audit_file: &Path) -> Result<File, AuditError> {
     )?)
 }
 
-fn open_data_for_append(path: &Path) -> Result<File, AuditError> {
+/// Open the audit file for appends, returning whether the handle can read
+/// the tail byte and so can be kept for later appends.
+///
+/// The cached writer needs a handle that can read the last byte on every
+/// later append, so it asks for `RDWR|CREAT|APPEND` first. When that open
+/// fails, the original sequence below runs unchanged, so its result and error
+/// are exactly those of an uncached append.
+fn open_data_for_append(path: &Path) -> Result<(File, bool), AuditError> {
+    let readable = OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::APPEND;
+    if let Ok(file) = open_nofollow(path, readable, PRIVATE_FILE_MODE) {
+        return Ok((file, true));
+    }
     let primary = OpenFlags::WRONLY | OpenFlags::CREAT | OpenFlags::APPEND;
     let mut file = open_nofollow(path, primary, PRIVATE_FILE_MODE)?;
     if tail_is_readable(&mut file) {
-        return Ok(file);
+        // Readable only while the file is empty: never reuse it.
+        return Ok((file, false));
     }
     // Windows `WRONLY|APPEND` is `FILE_APPEND_DATA` without read access, so
     // the tail read fails. `RDWR|APPEND` keeps append writes (no
@@ -674,7 +926,7 @@ fn open_data_for_append(path: &Path) -> Result<File, AuditError> {
     // the audit file.
     drop(file);
     let fallback = OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::APPEND;
-    Ok(open_nofollow(path, fallback, PRIVATE_FILE_MODE)?)
+    Ok((open_nofollow(path, fallback, PRIVATE_FILE_MODE)?, true))
 }
 
 fn lock_append_handle(file: &File) -> io::Result<()> {
@@ -896,6 +1148,218 @@ mod tests {
             }
             TryAppendError::Busy => panic!("process lock was free"),
         }
+    }
+
+    /// The full-tree scan `read_recent` used before the borrowed peek; the
+    /// fast path must select exactly the same rows.
+    fn read_recent_reference(
+        audit_file: &Path,
+        now: DateTime<Utc>,
+        hours: f64,
+        owner_user_id: Option<&str>,
+        dispatch_only: bool,
+    ) -> Vec<AuditEntry> {
+        let mut entries = Vec::new();
+        if hours.is_nan() {
+            return entries;
+        }
+        let Ok(raw) = std::fs::read(audit_file) else {
+            return entries;
+        };
+        let cutoff = datetime_to_epoch_secs(now) - (hours * 3600.0);
+        let owner_filter = normalize_owner_filter(owner_user_id);
+        for raw_line in raw.split_inclusive(|byte| *byte == b'\n') {
+            let Ok(line_str) = std::str::from_utf8(raw_line) else {
+                continue;
+            };
+            let trimmed = line_str.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let Some(obj) = value.as_object() else {
+                continue;
+            };
+            if let Some(ref wanted) = owner_filter
+                && entry_owner_user_id(obj) != *wanted
+            {
+                continue;
+            }
+            if dispatch_only && !is_dispatch_entry(obj) {
+                continue;
+            }
+            let Some(ts_str) = obj.get("timestamp").and_then(Value::as_str) else {
+                continue;
+            };
+            if ts_str.is_empty() {
+                continue;
+            }
+            let Some(dt) = parse_iso_timestamp(ts_str) else {
+                continue;
+            };
+            if datetime_to_epoch_secs(dt) >= cutoff
+                && let Ok(entry) = serde_json::from_value::<AuditEntry>(value)
+            {
+                entries.push(entry);
+            }
+        }
+        entries
+    }
+
+    #[test]
+    fn peek_scan_selects_the_same_rows_as_the_full_tree_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit_file = dir.path().join("audit.jsonl");
+        let now = Utc::now();
+        let recent = (now - chrono::TimeDelta::minutes(30)).to_rfc3339();
+        let today = (now - chrono::TimeDelta::hours(5)).to_rfc3339();
+        let old = (now - chrono::TimeDelta::days(3)).to_rfc3339();
+        let naive = (now - chrono::TimeDelta::minutes(10))
+            .naive_utc()
+            .format("%Y-%m-%dT%H:%M:%S")
+            .to_string();
+        let lines = [
+            format!(r#"{{"timestamp":"{recent}","owner_user_id":"o1","provider":"a"}}"#),
+            format!(r#"{{"timestamp":"{today}","owner_user_id":"o1","provider":"b"}}"#),
+            format!(r#"{{"timestamp":"{old}","owner_user_id":"o1","provider":"c"}}"#),
+            format!(r#"{{"timestamp":"{naive}","owner_user_id":" o1 ","provider":"d"}}"#),
+            // Escaped string: the borrowed peek cannot decode it.
+            format!(r#"{{"timestamp":"{recent}","owner_user_id":"o1","provider":"e"}}"#),
+            // Duplicate keys: the tree keeps the last value.
+            format!(
+                r#"{{"timestamp":"{old}","timestamp":"{recent}","owner_user_id":"o1","provider":"f"}}"#
+            ),
+            format!(r#"{{"owner_user_id":"o2","owner_user_id":"o1","timestamp":"{recent}"}}"#),
+            // Non-string filter fields.
+            format!(r#"{{"timestamp":"{recent}","owner_user_id":7,"provider":"g"}}"#),
+            format!(r#"{{"timestamp":"{recent}","event":5,"owner_user_id":"o1"}}"#),
+            format!(r#"{{"timestamp":"{recent}","event":null,"owner_user_id":"o1"}}"#),
+            format!(r#"{{"timestamp":"{recent}","event":" dispatch ","owner_user_id":"o1"}}"#),
+            format!(r#"{{"timestamp":"{recent}","event":"security_scan","owner_user_id":"o1"}}"#),
+            r#"{"timestamp":17,"owner_user_id":"o1"}"#.to_owned(),
+            r#"{"timestamp":"","owner_user_id":"o1"}"#.to_owned(),
+            r#"{"timestamp":"not a time","owner_user_id":"o1"}"#.to_owned(),
+            // Valid filter fields but not a valid AuditEntry.
+            format!(r#"{{"timestamp":"{recent}","owner_user_id":"o1","provider":3}}"#),
+            // Arrays, scalars, garbage, and surrounding Unicode whitespace.
+            format!(r#"["{recent}","o1"]"#),
+            "42".to_owned(),
+            "{not json".to_owned(),
+            format!(
+                "\u{a0}{{\"timestamp\":\"{recent}\",\"owner_user_id\":\"o1\",\"provider\":\"h\"}}\u{a0}"
+            ),
+            format!(r#"{{"timestamp":"{recent}","provider":"legacy-owner"}}"#),
+            format!(r#"{{"timestamp":"{recent}","owner_user_id":"o1","extra":{{"k":[1,2]}}}}"#),
+        ];
+        let mut raw = lines.join("\n").into_bytes();
+        raw.extend_from_slice(b"\n\xff\xfe\n");
+        std::fs::write(&audit_file, raw).unwrap();
+
+        for owner in [Some("o1"), Some("legacy"), Some("  "), None] {
+            for dispatch_only in [true, false] {
+                for hours in [1.0, 24.0, 100.0, 0.0, -1.0, f64::NAN, f64::INFINITY] {
+                    assert_eq!(
+                        read_recent(&audit_file, now, hours, owner, dispatch_only),
+                        read_recent_reference(&audit_file, now, hours, owner, dispatch_only),
+                        "owner={owner:?} dispatch_only={dispatch_only} hours={hours}"
+                    );
+                }
+            }
+            let windows = [1.0, f64::NAN, 24.0, 100.0];
+            let expected: Vec<usize> = windows
+                .iter()
+                .map(|hours| read_recent_reference(&audit_file, now, *hours, owner, true).len())
+                .collect();
+            assert_eq!(
+                count_recent_windows(&audit_file, now, &windows, owner),
+                expected
+            );
+        }
+    }
+
+    fn cached_data_identity(audit_file: &Path) -> Option<File> {
+        let lock = process_lock(audit_file);
+        let cached = lock_process(&lock);
+        cached
+            .as_ref()
+            .map(|appender| appender.data.try_clone().unwrap())
+    }
+
+    /// Regression bound for the cached audit appender: later appends keep
+    /// writing through the handle the first append opened.
+    #[test]
+    fn repeated_appends_reuse_the_cached_audit_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit_file = dir.path().join("audit.jsonl");
+        log_dispatch(&audit_file, &AuditEntry::default()).unwrap();
+        let first = cached_data_identity(&audit_file).expect("first append caches its handle");
+        for _ in 0..20 {
+            log_dispatch(&audit_file, &AuditEntry::default()).unwrap();
+        }
+        let later = cached_data_identity(&audit_file).expect("handle still cached");
+        let lock = process_lock(&audit_file);
+        let cached = lock_process(&lock);
+        let appender = cached.as_ref().unwrap();
+        // The cached handle is the same open file the first append created,
+        // and it is still the file at the path.
+        assert!(crate::live_file::same_file_nofollow(&first, &audit_file).unwrap());
+        assert!(crate::live_file::same_file_nofollow(&later, &audit_file).unwrap());
+        assert!(crate::live_file::same_file_nofollow(&appender.data, &audit_file).unwrap());
+        drop(cached);
+        let rows = std::fs::read_to_string(&audit_file).unwrap();
+        assert_eq!(rows.lines().count(), 21);
+    }
+
+    #[test]
+    fn cached_audit_append_follows_removed_and_torn_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit_file = dir.path().join("audit.jsonl");
+        log_dispatch(&audit_file, &AuditEntry::default()).unwrap();
+        std::fs::remove_file(&audit_file).unwrap();
+        log_dispatch(&audit_file, &AuditEntry::default()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&audit_file)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        std::fs::write(&audit_file, b"torn").unwrap();
+        log_dispatch(&audit_file, &AuditEntry::default()).unwrap();
+        let rows = std::fs::read_to_string(&audit_file).unwrap();
+        let rows: Vec<&str> = rows.lines().collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], "torn");
+    }
+
+    /// A link planted at the leaf after the handle was cached is refused,
+    /// exactly as the first open would refuse it.
+    #[test]
+    fn cached_audit_append_refuses_a_later_symlink_leaf() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit_file = dir.path().join("audit.jsonl");
+        let target = dir.path().join("target.jsonl");
+        std::fs::write(&target, "").unwrap();
+        log_dispatch(&audit_file, &AuditEntry::default()).unwrap();
+        std::fs::remove_file(&audit_file).unwrap();
+        #[cfg(unix)]
+        let created = std::os::unix::fs::symlink(&target, &audit_file).is_ok();
+        #[cfg(windows)]
+        let created = std::os::windows::fs::symlink_file(&target, &audit_file).is_ok();
+        if !created {
+            // Hosts without symlink privilege cover leaf refusal through the
+            // uncached open tests; say so instead of passing silently.
+            eprintln!(
+                "SKIPPED cached_audit_append_refuses_a_later_symlink_leaf: \
+                 this host cannot create file symlinks"
+            );
+            return;
+        }
+        let err = log_dispatch(&audit_file, &AuditEntry::default()).unwrap_err();
+        assert!(matches!(err, AuditError::SecureFile(_)));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "");
     }
 
     #[test]

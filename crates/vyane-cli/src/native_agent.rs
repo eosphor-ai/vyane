@@ -2009,6 +2009,14 @@ mod tests {
         create_input(&spool, &input, &workdir);
         let messages = MessageComponents::open(&paths, OWNER).unwrap();
         std::fs::remove_file(paths.message_db_path()).unwrap();
+        // The resident message engine notices a deleted database at its next
+        // at-rest recheck, which runs at most once per recheck interval after
+        // the open above validated the file. Let that interval pass so the
+        // staging write is the one that observes the deletion; a write inside
+        // the interval may still land in the unlinked file by design.
+        std::thread::sleep(
+            vyane_store::DEFAULT_SECURITY_RECHECK_INTERVAL + std::time::Duration::from_millis(30),
+        );
         let store = Arc::new(SqliteAgentStore::open(paths.agent_metadata_db_path()).unwrap());
         create_run(store.as_ref(), &input, 30);
         let replacement_policy = policy(&service, &workdir);

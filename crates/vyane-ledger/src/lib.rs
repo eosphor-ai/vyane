@@ -49,8 +49,8 @@ pub mod session;
 pub use audit::{
     AuditEntry, AuditError, AuditStats, DEFAULT_OWNER_USER_ID, DeviceAuditEvent,
     DeviceAuditEventKind, MAX_SECURITY_TASK_SUMMARY_CHARS, SECURITY_SCAN_EVENT, SecurityAuditEvent,
-    SecurityFindingRecord, count_recent, get_audit_stats, log_device_event, log_device_event_named,
-    log_dispatch, log_security_event, normalize_owner_user_id, read_recent,
+    SecurityFindingRecord, count_recent, count_recent_windows, get_audit_stats, log_device_event,
+    log_device_event_named, log_dispatch, log_security_event, normalize_owner_user_id, read_recent,
 };
 pub use cost::{ModelPricing, PriceTable};
 pub use directory_lock::{
