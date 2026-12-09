@@ -11,7 +11,8 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::{Value, json};
 use vyane_harness::presence::{
-    CheckIn, Heartbeat, ListQuery, PresenceError, PresenceStore, resolve_presence_path,
+    Activity, CheckIn, CheckInOptions, Heartbeat, ListQuery, PresenceError, PresenceStore,
+    resolve_presence_path,
 };
 
 use crate::cli::{
@@ -62,8 +63,18 @@ fn run_inner(command: PresenceCommand) -> Result<Rendered, PresenceError> {
 
 fn check_in(args: PresenceCheckinArgs) -> Result<Rendered, PresenceError> {
     let now = resolve_now(args.common.now)?;
+    let activity = match args.activity.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(value) => Some(value.parse::<Activity>()?),
+    };
+    let options = CheckInOptions {
+        pid: args.pid,
+        activity,
+        activity_ts: args.activity_ts,
+        session_start: args.session_start,
+    };
     let store = open_store(args.common.path.as_deref())?;
-    let outcome = store.check_in(
+    let outcome = store.check_in_with(
         &CheckIn {
             session_id: args.session,
             label: args.label,
@@ -72,6 +83,7 @@ fn check_in(args: PresenceCheckinArgs) -> Result<Rendered, PresenceError> {
             status: args.status,
             harness: args.harness,
         },
+        &options,
         now,
     )?;
     let human = if let Some(agent) = outcome.agent.as_ref() {

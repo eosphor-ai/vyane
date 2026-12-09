@@ -574,8 +574,38 @@ vyane presence leave --session s1
 ```
 
 A card id is stored as an opaque string. The table keeps session metadata
-only: session id, label, repo, card, a one-line status, harness name, and
-timestamps. It does not accept prompts or tool outputs.
+only: session id, label, repo, card, a one-line status, harness name, an
+optional process id, a `busy`/`idle` activity marker, and timestamps. It does
+not accept prompts or tool outputs. Top-level keys and session fields that
+Vyane does not know are written back unchanged.
+
+Session hooks can report more on `checkin`, and `checkout` is an alias of
+`leave`:
+
+```sh
+vyane presence checkin --session s1 --session-start --pid 4242
+vyane presence checkin --session s1 --activity busy --activity-ts 1765000000
+vyane presence checkout --session s1
+```
+
+`--activity ""` keeps the stored activity. An activity whose `--activity-ts`
+is older than the stored one is ignored, so hooks that finish out of order do
+not rewind it; a stamp later than the check-in clock is clamped to it.
+`list --json` reports `activity`, `activity_ts`, and `pid`. A check-in or
+heartbeat whose clock is older than the stored `last_checkin` does not
+overwrite the row's metadata or move `last_checkin` backwards.
+
+Only `--session-start` opens a new session generation; it clears the previous
+pid and activity unless new ones are given. After a checkout, the session id
+stays blocked for the online window: heartbeats and plain check-ins are
+ignored even when they arrive late, and only a `--session-start` check-in
+later than the checkout brings the session back. A session-start hook that
+runs late can therefore still revive an ended session; hooks that capture the
+event time can pass it with `--now` to avoid that.
+
+Locking between Vyane and any other program that writes the same file has not
+been verified. Do not point two different presence implementations at one
+table.
 
 `list` prints `no online peers` only after a successful read of an empty
 online window. A corrupt or unreadable table exits non-zero and does not print

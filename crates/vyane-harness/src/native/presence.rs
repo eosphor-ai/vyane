@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::presence::{
-    CheckIn, CheckInOutcome, DEFAULT_HEARTBEAT_INTERVAL, HARNESS_NATIVE, Heartbeat,
+    CheckIn, CheckInOptions, CheckInOutcome, DEFAULT_HEARTBEAT_INTERVAL, HARNESS_NATIVE, Heartbeat,
     HeartbeatOutcome, LeaveOutcome, ListQuery, PresenceError, PresenceList, PresenceStore,
     validate_check_in,
 };
@@ -70,7 +70,13 @@ impl NativePresence {
 
     /// Full check-in for session start, including the opaque card and one-line status.
     pub fn on_session_start(&self, now: f64) -> Result<CheckInOutcome, PresenceError> {
-        let outcome = self.store.check_in(&self.check_in_update(), now)?;
+        let options = CheckInOptions {
+            session_start: true,
+            ..CheckInOptions::default()
+        };
+        let outcome = self
+            .store
+            .check_in_with(&self.check_in_update(), &options, now)?;
         if outcome.written {
             self.remember_beat(now);
         }
