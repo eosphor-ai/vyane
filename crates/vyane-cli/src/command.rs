@@ -38,7 +38,7 @@ use crate::daemon_client::DaemonWorkflowClient;
 use crate::output::{BroadcastJson, BroadcastRow, DurableTaskStatusJson, RunJson, TaskRow};
 use crate::task::proc::{
     IdentityCheck, SIGKILL, SIGTERM, pgid_of, process_birth_fingerprint, process_group_alive,
-    signal_group, verify_controller_identity, verify_identity,
+    signal_group, signal_verified_controller, verify_controller_identity, verify_identity,
 };
 use crate::task::store::{
     HARNESS_CONTROLLER_SCHEMA, HarnessControllerFile, JobSpec, StatusFile, TargetSnapshot,
@@ -1201,7 +1201,16 @@ async fn run_worker(config_path: Option<PathBuf>, args: WorkerArgs) -> Result<Ex
         let pid = std::process::id() as i32;
         let pgid = pgid_of(pid).unwrap_or(pid);
         match attach_detached_controller(&store, &args.id, pid, pgid) {
-            Ok(record) => Some(record.executor_epoch),
+            Ok(record) => {
+                #[cfg(not(unix))]
+                watch_durable_cancel_request(
+                    store.clone(),
+                    args.id.clone(),
+                    record.executor_epoch,
+                    cancel.clone(),
+                );
+                Some(record.executor_epoch)
+            }
             Err(error) => {
                 // Never borrow the current epoch after a failed attach. This
                 // invocation does not own an already-running controller.
@@ -2327,6 +2336,11 @@ async fn run_durable_task_cancel(
         }
     }
 
+    // Off Unix there is no SIGTERM to deliver: the durable `cancelling` state
+    // written above is the graceful request, which the worker's
+    // `watch_durable_cancel_request` turns into its cancellation token. The
+    // verified SIGKILL escalation below is exact birth-fingerprint
+    // termination there (see `signal_verified_controller`).
     signal_group(pgid, SIGTERM);
     // Do not signal the nested harness independently during the graceful
     // phase. The worker's SIGTERM handler sets the cancellation token, letting
@@ -2367,7 +2381,9 @@ async fn run_durable_task_cancel(
     .is_none()
     {
         match verify_controller_identity(pid, pgid, started_at, birth_fingerprint.as_deref()) {
-            IdentityCheck::Match => signal_group(pgid, SIGKILL),
+            IdentityCheck::Match => {
+                signal_verified_controller(pid, pgid, SIGKILL, birth_fingerprint.as_deref())
+            }
             IdentityCheck::Dead => {
                 let interrupted = interrupt_current_task(
                     store,
@@ -2580,7 +2596,10 @@ async fn cleanup_terminal_detached_processes(record: &TaskRecord, paths: &TaskPa
         }) => {
             match verify_controller_identity(*pid, *pgid, *started_at, birth_fingerprint.as_deref())
             {
-                IdentityCheck::Match => Some(*pgid),
+                IdentityCheck::Match => {
+                    signal_verified_controller(*pid, *pgid, SIGKILL, birth_fingerprint.as_deref());
+                    Some(*pgid)
+                }
                 IdentityCheck::Dead => None,
                 IdentityCheck::Mismatch(reason) if is_proven_identity_mismatch(reason) => None,
                 IdentityCheck::Mismatch(reason) => {
@@ -2595,7 +2614,6 @@ async fn cleanup_terminal_detached_processes(record: &TaskRecord, paths: &TaskPa
     };
 
     if let Some(pgid) = outer_pgid {
-        signal_group(pgid, SIGKILL);
         // A SIGSTOP'ed outer cannot reap a dead nested leader. Give its hard
         // kill a bounded chance to release/reparent that zombie before judging
         // a dead nested sentinel against a still-visible numeric PGID.
@@ -2691,7 +2709,12 @@ fn signal_nested_harness(paths: &TaskPaths, signal: i32) -> Result<()> {
         controller.birth_fingerprint.as_deref(),
     ) {
         IdentityCheck::Match => {
-            signal_group(controller.pgid, signal);
+            signal_verified_controller(
+                controller.pid,
+                controller.pgid,
+                signal,
+                controller.birth_fingerprint.as_deref(),
+            );
             Ok(())
         }
         IdentityCheck::Dead if !process_group_alive(controller.pgid) => {
@@ -2907,6 +2930,55 @@ fn worker_cancellation_token() -> Result<CancellationToken> {
     }
 
     Ok(token)
+}
+
+/// How often a detached worker without POSIX signals re-reads its durable row
+/// for a cancellation request.
+#[cfg(not(unix))]
+const DURABLE_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Graceful `task cancel` for platforms without POSIX signals.
+///
+/// Unix `task cancel` delivers SIGTERM, which [`worker_cancellation_token`]
+/// turns into a token cancellation. Windows has no equivalent signal for a
+/// detached process, so the canceller's durable `running -> cancelling`
+/// transition is the request instead: this watcher re-reads the worker's own
+/// row and cancels the token once that row is `cancelling` under the same
+/// executor epoch. The kernel then unwinds exactly as after SIGTERM, stops the
+/// harness through its Job Object, and settles the task `cancelled`.
+///
+/// The watcher never cancels for another epoch, stops at any terminal state,
+/// and ignores transient store errors (the canceller's verified escalation
+/// remains the backstop if the worker cannot observe the request).
+#[cfg(not(unix))]
+fn watch_durable_cancel_request(
+    store: SqliteTaskStore,
+    id: String,
+    executor_epoch: u64,
+    token: CancellationToken,
+) {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = token.cancelled() => return,
+                () = tokio::time::sleep(DURABLE_CANCEL_POLL_INTERVAL) => {}
+            }
+            let store = store.clone();
+            let id = id.clone();
+            let observed =
+                tokio::task::spawn_blocking(move || store.get(LOCAL_TASK_OWNER, &id)).await;
+            let Ok(Ok(Some(record))) = observed else {
+                continue;
+            };
+            if record.executor_epoch != executor_epoch || record.state.is_terminal() {
+                return;
+            }
+            if record.state == DurableTaskState::Cancelling {
+                token.cancel();
+                return;
+            }
+        }
+    });
 }
 
 async fn run_broadcast(config_path: Option<PathBuf>, args: BroadcastArgs) -> Result<ExitCode> {

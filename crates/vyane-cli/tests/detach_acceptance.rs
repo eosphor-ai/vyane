@@ -1966,3 +1966,287 @@ fn detached_task_status_exits_zero_when_persistence_succeeds() {
         .success()
         .stderr(predicate::str::contains("persistence failed").not());
 }
+
+/// Windows `task cancel` acceptance against real detached workers. Windows has
+/// no SIGTERM and no POSIX process group, so graceful cancel goes through the
+/// durable `cancelling` state and forced cleanup terminates the exact recorded
+/// worker by birth fingerprint. Every process these tests observe or clean up
+/// was started by the test itself and is identified by pid plus creation time,
+/// never by name.
+#[cfg(windows)]
+mod windows_cancel {
+    use super::*;
+
+    /// One exact process generation: a pid plus its creation time.
+    #[derive(Clone, Copy, Debug)]
+    struct Birth {
+        pid: i32,
+        start: u64,
+    }
+
+    impl Birth {
+        fn capture(pid: i32) -> Self {
+            let start = vyane_core::proc::windows_process_start_time(i64::from(pid))
+                .unwrap_or_else(|error| panic!("read creation time of pid {pid}: {error}"));
+            Self { pid, start }
+        }
+
+        /// Whether this exact generation is still running. A reused pid has a
+        /// different creation time and therefore reads as dead.
+        fn alive(self) -> bool {
+            vyane_core::proc::windows_process_start_time(i64::from(self.pid))
+                .is_ok_and(|start| start == self.start)
+        }
+
+        fn wait_dead(self, budget: Duration) -> bool {
+            let deadline = Instant::now() + budget;
+            loop {
+                if !self.alive() {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+
+    /// Terminates, by exact birth only, a worker a failed assertion left
+    /// running. A generation that already exited is never touched.
+    struct ExactCleanup(Birth);
+
+    impl Drop for ExactCleanup {
+        fn drop(&mut self) {
+            let _ = vyane_core::proc::kill_exact_process(i64::from(self.0.pid), self.0.start);
+        }
+    }
+
+    struct DetachedWorker {
+        id: String,
+        worker: Birth,
+        _cleanup: ExactCleanup,
+    }
+
+    /// Submit a detached direct-HTTP dispatch whose upstream answer is delayed
+    /// far beyond the test, then wait until its worker is running.
+    ///
+    /// stdout and stderr go to files: Windows `CreateProcess` hands every
+    /// inheritable handle of the submitting process to the detached worker, so
+    /// a captured stdout pipe would not reach EOF until the worker exits.
+    fn spawn_running_worker(
+        config_dir: &TempDir,
+        data_dir: &TempDir,
+        server: &MockServer,
+        task: &str,
+    ) -> DetachedWorker {
+        let config = write_config(config_dir, &config_for(server));
+        let stdout_path = config_dir.path().join("dispatch.stdout");
+        let stderr_path = config_dir.path().join("dispatch.stderr");
+        let status = std::process::Command::new(assert_cmd::cargo::cargo_bin("vyane"))
+            .env("VYANE_CLI_TEST_KEY", "sk-test")
+            .env("VYANE_DATA_DIR", data_dir.path())
+            .arg("--config")
+            .arg(&config)
+            .args(["dispatch", task, "--target", "review", "--detach"])
+            .stdin(std::process::Stdio::null())
+            .stdout(fs::File::create(&stdout_path).expect("create dispatch stdout"))
+            .stderr(fs::File::create(&stderr_path).expect("create dispatch stderr"))
+            .status()
+            .expect("run detached dispatch");
+        assert!(
+            status.success(),
+            "detached dispatch failed: {}",
+            fs::read_to_string(&stderr_path).unwrap_or_default()
+        );
+        let id = fs::read_to_string(&stdout_path)
+            .expect("read dispatch stdout")
+            .trim()
+            .to_string();
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = task_status_json(data_dir.path(), &id)
+                && status["state"] == "running"
+                && let Some(pid) = status["controller"]["pid"].as_i64()
+            {
+                let worker = Birth::capture(pid as i32);
+                return DetachedWorker {
+                    id,
+                    worker,
+                    _cleanup: ExactCleanup(worker),
+                };
+            }
+            assert!(
+                Instant::now() < deadline,
+                "worker never reached running; status = {:?}",
+                task_status_json(data_dir.path(), &id)
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn worker_fingerprint(data_dir: &Path, id: &str) -> String {
+        let connection = rusqlite::Connection::open(data_dir.join("tasks.sqlite3"))
+            .expect("open durable task database");
+        connection
+            .query_row(
+                "SELECT controller_birth_fingerprint FROM tasks WHERE owner = 'local' AND id = ?1",
+                rusqlite::params![id],
+                |row| row.get::<_, String>(0),
+            )
+            .expect("read worker fingerprint")
+    }
+
+    /// Overwrite the recorded worker birth fingerprint in the durable row.
+    fn set_worker_fingerprint(data_dir: &Path, id: &str, fingerprint: &str) {
+        let connection = rusqlite::Connection::open(data_dir.join("tasks.sqlite3"))
+            .expect("open durable task database");
+        let changed = connection
+            .execute(
+                "UPDATE tasks SET controller_birth_fingerprint = ?1 WHERE owner = 'local' AND id = ?2",
+                rusqlite::params![fingerprint, id],
+            )
+            .expect("update worker fingerprint");
+        assert_eq!(changed, 1, "durable row for {id} was not updated");
+    }
+
+    /// Graceful cancel: the canceller records `cancelling`, the worker observes
+    /// it, unwinds its dispatch and settles `cancelled`, then exits.
+    // Detached long-delay MockServer fixtures need independent Tokio workers so
+    // the delayed target stays schedulable while the parent CLI returns/cancels.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_settles_cancelled_and_ends_the_worker() {
+        let server = MockServer::start().await;
+        mock_openai_delayed(&server, "never delivered", Duration::from_secs(90)).await;
+        let config_dir = common::private_tempdir();
+        let data_dir = common::private_tempdir();
+        let running = spawn_running_worker(&config_dir, &data_dir, &server, "cancel on windows");
+
+        vyane()
+            .env("VYANE_DATA_DIR", data_dir.path())
+            .args(["task", "cancel", &running.id])
+            .timeout(Duration::from_secs(60))
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("cancelled"));
+
+        assert!(
+            running.worker.wait_dead(Duration::from_secs(10)),
+            "worker pid {} survived task cancel",
+            running.worker.pid
+        );
+        let status = task_status_json(data_dir.path(), &running.id).expect("terminal status");
+        assert_eq!(status["state"], "cancelled");
+        assert_eq!(status["failure_code"], "cancelled");
+        let ledger_run_id = status["ledger_run_id"]
+            .as_str()
+            .expect("ledger_run_id set after cancel finalize");
+        let records = ledger_records(data_dir.path());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["status"], "cancelled");
+        assert_eq!(records[0]["run_id"], ledger_run_id);
+    }
+
+    /// Terminal metadata while the worker still runs: cancel must terminate
+    /// that exact worker by birth fingerprint rather than report success over
+    /// a live process.
+    // Detached long-delay MockServer fixtures need independent Tokio workers so
+    // the delayed target stays schedulable while the parent CLI returns/cancels.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_metadata_cancel_terminates_the_live_worker_by_fingerprint() {
+        use vyane_task::{FailureCode, SqliteTaskStore, TaskStore as _};
+
+        let server = MockServer::start().await;
+        mock_openai_delayed(&server, "never delivered", Duration::from_secs(90)).await;
+        let config_dir = common::private_tempdir();
+        let data_dir = common::private_tempdir();
+        let running =
+            spawn_running_worker(&config_dir, &data_dir, &server, "terminalize live worker");
+
+        let store = SqliteTaskStore::open(data_dir.path().join("tasks.sqlite3"))
+            .expect("open durable task store");
+        let record = store
+            .get("local", &running.id)
+            .expect("read durable row")
+            .expect("durable row");
+        store
+            .interrupt(
+                "local",
+                &record.id,
+                record.revision,
+                record.executor_epoch,
+                FailureCode::ControlUnavailable,
+                chrono::Utc::now(),
+            )
+            .expect("simulate external terminal recovery");
+        drop(store);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            running.worker.alive(),
+            "terminal metadata alone must not stop the worker"
+        );
+
+        vyane()
+            .env("VYANE_DATA_DIR", data_dir.path())
+            .args(["task", "cancel", &running.id])
+            .timeout(Duration::from_secs(60))
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("already interrupted"));
+        assert!(
+            running.worker.wait_dead(Duration::from_secs(10)),
+            "worker pid {} survived terminal cancel cleanup",
+            running.worker.pid
+        );
+    }
+
+    /// A worker whose recorded birth fingerprint does not match the live
+    /// process is never terminated: cancel exits nonzero and the worker keeps
+    /// running. Restoring the genuine fingerprint makes the same row's cleanup
+    /// terminate exactly that worker.
+    // Detached long-delay MockServer fixtures need independent Tokio workers so
+    // the delayed target stays schedulable while the parent CLI returns/cancels.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forged_worker_fingerprint_refuses_cancel_and_kills_nothing() {
+        let server = MockServer::start().await;
+        mock_openai_delayed(&server, "never delivered", Duration::from_secs(90)).await;
+        let config_dir = common::private_tempdir();
+        let data_dir = common::private_tempdir();
+        let running = spawn_running_worker(&config_dir, &data_dir, &server, "forged identity");
+
+        let genuine = worker_fingerprint(data_dir.path(), &running.id);
+        let (prefix, start) = genuine.rsplit_once(':').expect("windows fingerprint");
+        let start: u64 = start.parse().expect("creation time");
+        let forged = format!("{prefix}:{}", start.wrapping_add(1));
+        set_worker_fingerprint(data_dir.path(), &running.id, &forged);
+
+        vyane()
+            .env("VYANE_DATA_DIR", data_dir.path())
+            .args(["task", "cancel", &running.id])
+            .timeout(Duration::from_secs(60))
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("process identity mismatch"));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            running.worker.alive(),
+            "a forged birth fingerprint must not terminate the worker"
+        );
+        let status = task_status_json(data_dir.path(), &running.id).expect("refused status");
+        assert_eq!(status["state"], "interrupted");
+        assert_eq!(status["failure_code"], "control_unavailable");
+
+        set_worker_fingerprint(data_dir.path(), &running.id, &genuine);
+        vyane()
+            .env("VYANE_DATA_DIR", data_dir.path())
+            .args(["task", "cancel", &running.id])
+            .timeout(Duration::from_secs(60))
+            .assert()
+            .success();
+        assert!(
+            running.worker.wait_dead(Duration::from_secs(10)),
+            "worker survived cancel after its genuine fingerprint was restored"
+        );
+    }
+}
