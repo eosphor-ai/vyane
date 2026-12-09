@@ -45,8 +45,13 @@ rusqlite = { workspace = true }
 rustix = { workspace = true, features = ["param"] }
 
 [dev-dependencies]
+criterion = { workspace = true }
 static_assertions = { workspace = true }
 tempfile = { workspace = true }
+
+[[bench]]
+name = "dispatch"
+harness = false
 
 [lints]
 # `unsafe_code` stays denied — the service layer never touches raw process control.

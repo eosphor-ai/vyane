@@ -14,8 +14,10 @@
 //! Append still takes the advisory exclusive `flock` on the data file after
 //! the sidecar lock. That data-file lock stays so a binary that has not
 //! upgraded yet still excludes this writer during the single-version window.
-//! Monthly rotation closes any handle on the data file before the `rename`
-//! that replaces it. The sidecar lock stays held until that rename returns.
+//! Monthly rotation closes its own handle on the data file before the
+//! `rename` that replaces it; cached append handles stay open across that
+//! rename and are reopened on the next append (see [`LiveAppender`]). The
+//! sidecar lock stays held until that rename returns.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -71,6 +73,220 @@ pub(crate) fn with_live_lock<T>(
     drop(file);
     drop(process_guard);
     result
+}
+
+/// Open handles one [`crate::JsonlLedger`] reuses across appends.
+///
+/// Closing a handle that wrote data is the expensive step on hosts whose
+/// file-system filters scan a file when its writer closes it, so the sidecar
+/// and data handles stay open between appends. They are never trusted
+/// blindly: every append takes the sidecar lock first and then checks that
+/// both handles still name the sidecar and live paths (same device and file
+/// id). A replaced or removed path is reopened before the write, exactly as
+/// the uncached writer would have opened it.
+#[cfg(any(unix, windows))]
+#[derive(Debug)]
+pub(crate) struct LiveAppender {
+    key: PathBuf,
+    sidecar: File,
+    data: File,
+}
+
+/// How many times an append reopens a sidecar that another process replaced
+/// between the open and the lock before it gives up.
+#[cfg(any(unix, windows))]
+const IDENTITY_ATTEMPTS: usize = 3;
+
+/// Append one already-terminated record line under both locks, reusing the
+/// handles held in `cache`.
+///
+/// Lock order and the critical section match [`with_live_lock`] plus the
+/// data-file `flock` taken by the uncached writer: the in-process mutex, the
+/// exclusive sidecar lock, the exclusive data-file lock, line-boundary
+/// repair, one `write_all`, then the data-file and sidecar unlocks. Any error
+/// drops the cached handles so the next append starts from fresh opens.
+#[cfg(any(unix, windows))]
+pub(crate) fn append_line_cached(
+    live: &Path,
+    cache: &Mutex<Option<LiveAppender>>,
+    line: &[u8],
+) -> Result<()> {
+    let key = canonical_live_path(live);
+    let process = process_mutex(&key);
+    let _process_guard = recover(process.lock());
+    let mut cache = match cache.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if cache.as_ref().is_some_and(|cached| cached.key != key) {
+        *cache = None;
+    }
+    let result = append_under_cache(&key, live, &mut cache, line);
+    if result.is_err() {
+        *cache = None;
+    }
+    result
+}
+
+#[cfg(any(unix, windows))]
+fn append_under_cache(
+    key: &Path,
+    live: &Path,
+    cache: &mut Option<LiveAppender>,
+    line: &[u8],
+) -> Result<()> {
+    let sidecar = sidecar_path(key);
+    for _attempt in 0..IDENTITY_ATTEMPTS {
+        let appender = match cache {
+            Some(appender) => appender,
+            None => {
+                #[cfg(test)]
+                count_open();
+                let sidecar = open_sidecar(key)?;
+                cache.insert(LiveAppender {
+                    key: key.to_path_buf(),
+                    sidecar,
+                    data: open_data(live)?,
+                })
+            }
+        };
+        acquire_file(&appender.sidecar, LiveLockWait::Block, None)?;
+        let held = HeldLock(&appender.sidecar);
+        if !same_file(&appender.sidecar, &sidecar).map_err(lock_io)? {
+            // Another process replaced or removed the sidecar while this
+            // handle was cached. Its lock no longer excludes anyone.
+            held.release()?;
+            *cache = None;
+            continue;
+        }
+        if !same_file(&appender.data, live).map_err(data_io)? {
+            appender.data = open_data(live)?;
+            if !same_file(&appender.data, live).map_err(data_io)? {
+                held.release()?;
+                *cache = None;
+                continue;
+            }
+        }
+        let written = crate::jsonl::write_record_line_to(&mut appender.data, line);
+        let released = held.release();
+        written?;
+        return released;
+    }
+    Err(VyaneError::new(
+        ErrorKind::Io,
+        "live ledger lock file changed while appending",
+    ))
+}
+
+/// Unlocks the sidecar on every exit, including `?` and panic.
+#[cfg(any(unix, windows))]
+struct HeldLock<'a>(&'a File);
+
+#[cfg(any(unix, windows))]
+impl HeldLock<'_> {
+    fn release(self) -> Result<()> {
+        let result = FileExt::unlock(self.0).map_err(lock_io);
+        std::mem::forget(self);
+        result
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for HeldLock<'_> {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(self.0);
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn open_data(live: &Path) -> Result<File> {
+    #[cfg(test)]
+    count_open();
+    crate::jsonl::open_live_for_append(live).map_err(data_io)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Sidecar and data opens made by appends on this thread.
+    static APPEND_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_open() {
+    APPEND_OPENS.with(|opens| opens.set(opens.get() + 1));
+}
+
+#[cfg(any(unix, windows))]
+fn data_io(err: std::io::Error) -> VyaneError {
+    VyaneError::from(err)
+}
+
+/// Whether the open `file` is still the file `path` resolves to now.
+///
+/// A missing path is not the same file. Symlinks are followed, as the opens
+/// that created the handles follow them.
+#[cfg(any(unix, windows))]
+pub(crate) fn same_file(file: &File, path: &Path) -> std::io::Result<bool> {
+    same_file_at(file, path, true)
+}
+
+/// Whether the open `file` is still the regular file named by `path` itself.
+///
+/// A symlink or junction now at the leaf is a different file, so a caller
+/// that opened the handle without following links reopens (and refuses) it.
+#[cfg(any(unix, windows))]
+pub(crate) fn same_file_nofollow(file: &File, path: &Path) -> std::io::Result<bool> {
+    same_file_at(file, path, false)
+}
+
+#[cfg(unix)]
+fn same_file_at(file: &File, path: &Path, follow: bool) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let named = if follow {
+        fs::metadata(path)
+    } else {
+        fs::symlink_metadata(path)
+    };
+    let named = match named {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if !named.file_type().is_file() {
+        return Ok(false);
+    }
+    let open = file.metadata()?;
+    Ok(open.dev() == named.dev() && open.ino() == named.ino())
+}
+
+/// The path is opened for attributes only (no read or write access, all
+/// sharing allowed), so the probe cannot block another writer and closing it
+/// does not count as a modifying close. Without `follow`, a link at the leaf
+/// is opened as itself and so never matches the cached file.
+#[cfg(windows)]
+fn same_file_at(file: &File, path: &Path, follow: bool) -> std::io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    /// `FILE_READ_ATTRIBUTES`: enough for `GetFileInformationByHandle`.
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    /// `FILE_FLAG_OPEN_REPARSE_POINT`: open a symlink or junction itself.
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let mut options = OpenOptions::new();
+    options.access_mode(FILE_READ_ATTRIBUTES);
+    if !follow {
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let probe = match options.open(path) {
+        Ok(probe) => probe,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let identity = |handle: &File| {
+        crate::event::win_file_id::handle_id(handle).map_err(|error| match error {
+            crate::event::EventLogError::Io(io) => io,
+            other => std::io::Error::other(other.to_string()),
+        })
+    };
+    Ok(identity(file)? == identity(&probe)?)
 }
 
 impl LiveLockWait {
@@ -293,6 +509,100 @@ mod tests {
             sidecar.parent().unwrap().file_name().unwrap(),
             std::ffi::OsStr::new("history-archive")
         );
+    }
+
+    fn opens() -> usize {
+        APPEND_OPENS.with(std::cell::Cell::get)
+    }
+
+    fn lines(path: &Path) -> Vec<String> {
+        fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Regression bound for the cached appender: a hundred appends to one
+    /// unchanged ledger open the sidecar and data file once each.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn repeated_appends_reuse_the_open_handles() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let cache = Mutex::new(None);
+        let before = opens();
+        for index in 0..100 {
+            append_line_cached(&path, &cache, format!("{index}\n").as_bytes()).unwrap();
+        }
+        assert_eq!(opens() - before, 2, "sidecar and data opened once each");
+        let written = lines(&path);
+        assert_eq!(written.len(), 100);
+        assert_eq!(written[99], "99");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn cached_append_follows_a_replaced_or_removed_live_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let cache = Mutex::new(None);
+        append_line_cached(&path, &cache, b"first\n").unwrap();
+
+        // Rotation and `clean` replace the live file by rename or remove it
+        // while this process still holds the old handle.
+        let replacement = dir.path().join("replacement");
+        fs::write(&replacement, b"kept\n").unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        append_line_cached(&path, &cache, b"second\n").unwrap();
+        assert_eq!(lines(&path), ["kept", "second"]);
+
+        fs::remove_file(&path).unwrap();
+        append_line_cached(&path, &cache, b"third\n").unwrap();
+        assert_eq!(lines(&path), ["third"]);
+
+        // A torn tail written by someone else is still repaired.
+        fs::write(&path, b"torn").unwrap();
+        append_line_cached(&path, &cache, b"fourth\n").unwrap();
+        assert_eq!(lines(&path), ["torn", "fourth"]);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn cached_append_waits_on_a_replaced_sidecar() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let cache = Mutex::new(None);
+        append_line_cached(&path, &cache, b"first\n").unwrap();
+
+        // Another process replaces the sidecar and holds a lock on the new
+        // one. The cached handle names the old file, so locking it alone
+        // would not exclude that holder.
+        let sidecar = sidecar_path(&canonical_live_path(&path));
+        let fresh = dir.path().join("fresh-lock");
+        fs::write(&fresh, b"").unwrap();
+        fs::rename(&fresh, &sidecar).unwrap();
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&sidecar)
+            .unwrap();
+        holder.lock_exclusive().unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer_path = path.clone();
+        let writer = thread::spawn(move || {
+            let result = append_line_cached(&writer_path, &cache, b"second\n");
+            let _ = done_tx.send(());
+            result
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "append must wait for the lock on the current sidecar"
+        );
+        FileExt::unlock(&holder).unwrap();
+        writer.join().unwrap().unwrap();
+        assert_eq!(lines(&path), ["first", "second"]);
     }
 
     #[test]

@@ -11,14 +11,21 @@
 //!    single-version window,
 //! 4. writes one `\n` first when the file is non-empty and does not already
 //!    end in one, so a torn tail cannot stick to the new record, and
-//! 5. writes the whole line with a single `write_all`, closes the data file,
+//! 5. writes the whole line with a single `write_all`, unlocks the data file,
 //!    then releases the sidecar lock.
 //!
 //! The run ledger append and the monthly rotation share one lock beside the
 //! live file. Opening the data file in append mode makes the offset-plus-write
 //! atomic at the OS level too, so even a stray writer that bypassed the lock
 //! could not interleave a single line. The critical section is deliberately
-//! tight: lock → repair the line boundary → write → close → unlock.
+//! tight: lock → check handles → repair the line boundary → write → unlock.
+//!
+//! One `JsonlLedger` keeps its sidecar and data handles open between appends:
+//! on hosts whose file-system filters scan a file when a writer closes it,
+//! the close was most of the cost of an append. After taking the sidecar lock
+//! the append checks that both handles still name the sidecar and live paths
+//! and reopens any that a rotation, removal or replacement changed, so a
+//! record never lands in a file that is no longer the live ledger.
 //!
 //! Durability caveat: appends are **not** fsynced. The guarantee is
 //! consistency against concurrent readers and writers, not durability across
@@ -36,6 +43,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(any(unix, windows))]
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use fs4::fs_std::FileExt;
@@ -53,6 +62,10 @@ pub struct JsonlLedger {
     /// reflects that one call. Tests assert on it; production code may read it
     /// for cheap corruption monitoring.
     skipped_lines: AtomicU64,
+    /// Sidecar and data handles reused across appends; see
+    /// [`crate::live_file::LiveAppender`].
+    #[cfg(any(unix, windows))]
+    appender: Arc<Mutex<Option<crate::live_file::LiveAppender>>>,
 }
 
 impl JsonlLedger {
@@ -63,6 +76,8 @@ impl JsonlLedger {
         Self {
             path: path.into(),
             skipped_lines: AtomicU64::new(0),
+            #[cfg(any(unix, windows))]
+            appender: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -204,43 +219,77 @@ impl JsonlLedger {
 
         Ok((out, skipped))
     }
+}
 
-    /// Synchronous core of [`Ledger::append`]: serialize, lock, write one line.
-    fn append_blocking(path: &Path, record: &RunRecord) -> Result<()> {
-        // Serialize once, outside the lock, so the critical section stays tight.
-        let mut line = serde_json::to_vec(record).map_err(|e| {
-            VyaneError::with_source(ErrorKind::Io, "serialize run record for ledger", e)
-        })?;
-        line.push(b'\n');
-        crate::live_file::with_live_lock(path, crate::live_file::LiveLockWait::Block, || {
-            write_record_line(path, &line)
-        })
+/// Append on targets without a portable file identity: open, lock, write and
+/// close on every append.
+#[cfg(not(any(unix, windows)))]
+fn append_uncached(path: &Path, line: &[u8]) -> Result<()> {
+    crate::live_file::with_live_lock(path, crate::live_file::LiveLockWait::Block, || {
+        let mut file = open_live_for_append(path)?;
+        write_record_line_to(&mut file, line)
+    })
+}
+
+/// Open the live data file the way every append opens it.
+///
+/// `append(true)` implies write access and opens with O_APPEND, so every
+/// write lands at EOF. Read access lets us see the last byte and, on Windows,
+/// satisfies LockFileEx (append-only access cannot take that lock).
+pub(crate) fn open_live_for_append(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).append(true);
+    options.open(path)
+}
+
+/// Write one record line under the data-file flock. The caller already holds
+/// the sidecar lock.
+///
+/// Keep the advisory exclusive flock on the data file so a binary that has
+/// not taken the sidecar lock yet still excludes this writer during the
+/// single-version window. The flock is released before this returns, which
+/// is before the sidecar lock is released, including on error and panic.
+pub(crate) fn write_record_line_to(file: &mut File, line: &[u8]) -> Result<()> {
+    file.lock_exclusive()?;
+    let mut held = DataLock(Some(file));
+    let written = (|| {
+        let file = held.file();
+        if missing_trailing_newline(file)? {
+            file.write_all(b"\n")?;
+        }
+        file.write_all(line).and_then(|()| file.flush())
+    })();
+    let unlocked = held.release();
+    written?;
+    unlocked?;
+    Ok(())
+}
+
+/// Releases the data-file flock on every exit, including `?` and panic. The
+/// handle stays cached and open, so dropping it would not release the lock.
+struct DataLock<'a>(Option<&'a mut File>);
+
+impl DataLock<'_> {
+    fn file(&mut self) -> &mut File {
+        self.0
+            .as_deref_mut()
+            .unwrap_or_else(|| unreachable!("data lock used after release"))
+    }
+
+    fn release(mut self) -> std::io::Result<()> {
+        match self.0.take() {
+            Some(file) => FileExt::unlock(file),
+            None => Ok(()),
+        }
     }
 }
 
-/// Write one record under the sidecar lock and the data-file flock.
-///
-/// The data file is closed before this returns, which is before the sidecar
-/// lock is released.
-fn write_record_line(path: &Path, line: &[u8]) -> Result<()> {
-    // `append(true)` implies write access and opens with O_APPEND, so every
-    // write lands at EOF. Read access lets us see the last byte and, on
-    // Windows, satisfies LockFileEx (append-only access cannot take that lock).
-    let mut options = OpenOptions::new();
-    options.create(true).read(true).append(true);
-    let mut file = options.open(path)?;
-
-    // Keep the advisory exclusive flock on the data file so a binary that has
-    // not taken the sidecar lock yet still excludes this writer during the
-    // single-version window. The run ledger append and the monthly rotation
-    // share one lock beside the live file.
-    file.lock_exclusive()?;
-    if missing_trailing_newline(&mut file)? {
-        file.write_all(b"\n")?;
+impl Drop for DataLock<'_> {
+    fn drop(&mut self) {
+        if let Some(file) = self.0.take() {
+            let _ = FileExt::unlock(file);
+        }
     }
-    file.write_all(line).and_then(|()| file.flush())?;
-    drop(file);
-    Ok(())
 }
 
 /// Whether a non-empty file does not end in `\n`.
@@ -261,12 +310,27 @@ fn missing_trailing_newline(file: &mut std::fs::File) -> std::io::Result<bool> {
 #[async_trait]
 impl Ledger for JsonlLedger {
     async fn append(&self, record: &RunRecord) -> Result<()> {
+        // Serialize once, outside the lock, so the critical section stays tight.
+        let mut line = serde_json::to_vec(record).map_err(|e| {
+            VyaneError::with_source(ErrorKind::Io, "serialize run record for ledger", e)
+        })?;
+        line.push(b'\n');
         let path = self.path.clone();
-        let record = record.clone();
+        #[cfg(any(unix, windows))]
+        let appender = Arc::clone(&self.appender);
         // File I/O is blocking; run it off the async executor.
-        tokio::task::spawn_blocking(move || Self::append_blocking(&path, &record))
-            .await
-            .map_err(|join_err| VyaneError::new(ErrorKind::Io, join_err.to_string()))?
+        tokio::task::spawn_blocking(move || {
+            #[cfg(any(unix, windows))]
+            {
+                crate::live_file::append_line_cached(&path, &appender, &line)
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                append_uncached(&path, &line)
+            }
+        })
+        .await
+        .map_err(|join_err| VyaneError::new(ErrorKind::Io, join_err.to_string()))?
     }
 
     async fn query(&self, query: RunQuery) -> Result<Vec<RunRecord>> {
