@@ -110,27 +110,9 @@ impl AgentClock for ReaderBlockingClock {
     }
 }
 
-fn digest(byte: char) -> String {
-    std::iter::repeat_n(byte, 64).collect()
-}
+use crate::common::digest;
 
-fn private_tempdir() -> TempDir {
-    let directory = tempfile::tempdir().expect("tempdir");
-    #[cfg(unix)]
-    {
-        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
-            .expect("restrict tempdir permissions");
-    }
-    #[cfg(windows)]
-    {
-        vyane_core::securefile::make_private(
-            directory.path(),
-            Some(vyane_core::securefile::PRIVATE_DIR_MODE),
-        )
-        .expect("restrict tempdir permissions");
-    }
-    directory
-}
+use crate::common::private_tempdir;
 
 struct Fixture {
     _directory: TempDir,
@@ -943,7 +925,7 @@ fn version_one_database_migrates_atomically_with_existing_truth() {
     let path = directory.path().join("agent.sqlite");
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
-        .execute_batch(include_str!("../migrations/0001_agent.sql"))
+        .execute_batch(include_str!("../../migrations/0001_agent.sql"))
         .unwrap();
     let now = Utc
         .with_ymd_and_hms(2026, 7, 13, 12, 0, 0)
@@ -1002,7 +984,7 @@ fn drifted_version_one_schema_is_rejected_without_partial_migration() {
     let path = directory.path().join("agent.sqlite");
     let connection = rusqlite::Connection::open(&path).unwrap();
     connection
-        .execute_batch(include_str!("../migrations/0001_agent.sql"))
+        .execute_batch(include_str!("../../migrations/0001_agent.sql"))
         .unwrap();
     connection
         .execute("CREATE TABLE unexpected_schema_drift (value TEXT)", [])

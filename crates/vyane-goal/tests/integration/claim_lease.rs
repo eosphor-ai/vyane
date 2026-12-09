@@ -1,7 +1,7 @@
 //! Behavior contract for queue claim/lease (P1-A) and real
 //! acceptance-criteria verification before completion (P1-B).
 
-mod common;
+use crate::common;
 use std::sync::Barrier;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -566,7 +566,7 @@ fn waiver_and_completion_commit_atomically() {
 
 // --- schema v1 -> v2 migration ---------------------------------------------
 
-const MIGRATION_0001: &str = include_str!("../migrations/0001_goals.sql");
+const MIGRATION_0001: &str = include_str!("../../migrations/0001_goals.sql");
 
 #[test]
 fn v1_database_upgrades_in_place_and_supports_claims() {
@@ -1314,14 +1314,22 @@ fn two_child_processes_claiming_the_same_goal_have_one_winner() {
 
     let exe = std::env::current_exe().expect("resolve test executable");
     let mut first = std::process::Command::new(&exe)
-        .args(["--exact", "goal_claim_child_process_helper", "--nocapture"])
+        .args([
+            "--exact",
+            "claim_lease::goal_claim_child_process_helper",
+            "--nocapture",
+        ])
         .env(CLAIM_CHILD_MODE_ENV, "claim")
         .env(CLAIM_CHILD_DB_ENV, &path)
         .env(CLAIM_CHILD_WORKER_ENV, "child-a")
         .spawn()
         .expect("spawn first child");
     let mut second = std::process::Command::new(&exe)
-        .args(["--exact", "goal_claim_child_process_helper", "--nocapture"])
+        .args([
+            "--exact",
+            "claim_lease::goal_claim_child_process_helper",
+            "--nocapture",
+        ])
         .env(CLAIM_CHILD_MODE_ENV, "claim")
         .env(CLAIM_CHILD_DB_ENV, &path)
         .env(CLAIM_CHILD_WORKER_ENV, "child-b")

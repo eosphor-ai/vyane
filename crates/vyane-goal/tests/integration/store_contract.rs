@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 use chrono::{DateTime, TimeDelta, Utc};
 use rusqlite::Connection;
 use sha2::{Digest as _, Sha256};
@@ -52,7 +52,7 @@ fn wal_sidecars_are_private_with_umask_022_in_a_public_directory() {
                 "-c",
                 concat!(
                     "umask 022; exec \"$1\" --exact ",
-                    "wal_sidecars_are_private_with_umask_022_in_a_public_directory --nocapture"
+                    "store_contract::wal_sidecars_are_private_with_umask_022_in_a_public_directory --nocapture"
                 ),
                 "sh",
             ])

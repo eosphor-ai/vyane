@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-mod common;
+use crate::common;
 use std::process::Command;
 use std::sync::{Arc, Barrier, Mutex};
 
@@ -1918,7 +1918,11 @@ fn concurrent_child_processes_claim_once() {
         let path = path.clone();
         std::thread::spawn(move || {
             Command::new(executable)
-                .args(["--exact", "contract_child_process", "--nocapture"])
+                .args([
+                    "--exact",
+                    "store_contract::contract_child_process",
+                    "--nocapture",
+                ])
                 .env(CHILD_ENV, "1")
                 .env(CHILD_DB_ENV, path)
                 .output()
@@ -2940,7 +2944,7 @@ fn create_v1_database(path: &std::path::Path, with_message: bool) -> Option<(New
 
     let mut connection = Connection::open(path).unwrap();
     connection
-        .execute_batch(include_str!("../migrations/0001_messages.sql"))
+        .execute_batch(include_str!("../../migrations/0001_messages.sql"))
         .unwrap();
     let result = if with_message {
         let request = message("legacy", "legacy-body", "worker-a");

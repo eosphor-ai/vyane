@@ -5921,16 +5921,7 @@ mod tests {
 
     const LOCK_PROBE_DATABASE: &str = "VYANE_AGENT_LOCK_PROBE_DATABASE";
 
-    fn private_tempdir() -> tempfile::TempDir {
-        let directory = tempfile::tempdir().expect("tempdir");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
-                .expect("restrict tempdir permissions");
-        }
-        directory
-    }
+    use crate::test_support::private_tempdir;
 
     #[test]
     fn first_creation_closes_candidates_before_atomic_publication() {
@@ -6118,19 +6109,11 @@ mod windows_securefile_tests {
     use std::path::Path;
     use std::process::Command;
 
-    use vyane_core::securefile::{PrivateProblem, SecureTarget, make_private, private_problem};
+    use vyane_core::securefile::{PrivateProblem, SecureTarget, private_problem};
 
     use super::*;
 
-    fn private_tempdir() -> tempfile::TempDir {
-        let directory = tempfile::tempdir().expect("tempdir");
-        make_private(
-            directory.path(),
-            Some(vyane_core::securefile::PRIVATE_DIR_MODE),
-        )
-        .expect("restrict tempdir permissions");
-        directory
-    }
+    use crate::test_support::private_tempdir;
 
     fn grant_everyone_read(path: &Path, inheritable: bool) {
         let permission = if inheritable {
@@ -6304,22 +6287,7 @@ mod lock_key_tests {
 
     use super::*;
 
-    fn private_tempdir() -> tempfile::TempDir {
-        let directory = tempfile::tempdir().expect("tempdir");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
-                .expect("restrict tempdir permissions");
-        }
-        #[cfg(windows)]
-        vyane_core::securefile::make_private(
-            directory.path(),
-            Some(vyane_core::securefile::PRIVATE_DIR_MODE),
-        )
-        .expect("restrict tempdir permissions");
-        directory
-    }
+    use crate::test_support::private_tempdir;
 
     #[test]
     fn lock_key_is_stable_before_and_after_database_creation() {

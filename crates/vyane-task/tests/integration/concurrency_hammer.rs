@@ -11,7 +11,7 @@
 //! Default runtime is a few seconds for CI; raise `VYANE_STORE_HAMMER_MS` for
 //! longer probes.
 
-mod common;
+use crate::common;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs;

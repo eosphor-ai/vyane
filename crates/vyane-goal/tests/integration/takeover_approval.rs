@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-mod common;
+use crate::common;
 use std::time::Duration;
 
 use chrono::{TimeZone as _, Utc};

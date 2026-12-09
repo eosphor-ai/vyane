@@ -14,9 +14,7 @@ use vyane_agent::{
 use vyane_broker::{AgentEventProjector, BrokerScope};
 use vyane_ledger::{EventCategory, EventLog, EventRecord, EventSource};
 
-fn digest(byte: char) -> String {
-    std::iter::repeat_n(byte, 64).collect()
-}
+use crate::common::digest;
 
 fn add_root(store: &dyn AgentStore, owner: &str, suffix: &str, include_canaries: bool) {
     let logical_session_id = include_canaries.then(|| "LOGICAL_SESSION_MUST_NOT_REACH_LOG".into());
