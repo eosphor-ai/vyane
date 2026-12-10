@@ -581,8 +581,14 @@ claim full configuration-lifecycle or cross-implementation parity.
 A provider with an empty or whitespace-only `base_url` (no endpoint override)
 or a profile with an empty `model` is accepted when the target is a CLI
 harness: the CLI then uses its own sign-in, endpoint and default model. The
-stored `base_url` is not trimmed. A direct-HTTP target on such a provider, or
-a `provider/model` failover leg on an empty or whitespace-only `base_url`, is
+stored `base_url` is not trimmed. Claude Code and the Codex CLI, including
+`codex app-server`, do not inject that value, and Cursor CLI, Grok Build, and
+agy do not refuse the run because of it. An `env_inject` rule that copies
+`base_url` skips that same empty or whitespace-only value. A value that is
+only spaces, tabs, or newlines counts. A URL that still has a host after
+surrounding spaces remains an override and is left unchanged. A direct-HTTP
+target on such a provider, or a `provider/model` failover leg on an empty or
+whitespace-only `base_url`, is
 reported as `profile_unresolvable` for that profile; the report `status` is
 then `partial` and the command still exits 0. Resolving that direct-HTTP
 target fails before a request is sent. The check is static: `agy`

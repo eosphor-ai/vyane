@@ -579,12 +579,32 @@ pub struct AuthMaterial {
     pub secret: Secret,
 }
 
+/// Whether `base_url` overrides the endpoint a harness or client would use.
+///
+/// An empty string and a whitespace-only string, including one that is only
+/// a tab or a newline, are not overrides. A URL that still has a host after
+/// surrounding spaces is an override. This does not trim or rewrite the
+/// stored value.
+#[must_use]
+pub fn base_url_is_endpoint_override(base_url: &str) -> bool {
+    !base_url.trim().is_empty()
+}
+
 /// A reachable endpoint: base URL plus optional credential.
 #[derive(Debug, Clone)]
 pub struct Endpoint {
     pub base_url: String,
     /// `None` = the harness authenticates natively (its own login/subscription).
     pub auth: Option<AuthMaterial>,
+}
+
+impl Endpoint {
+    /// Whether [`Self::base_url`] overrides the endpoint a harness or client
+    /// would use. See [`base_url_is_endpoint_override`].
+    #[must_use]
+    pub fn has_base_url_override(&self) -> bool {
+        base_url_is_endpoint_override(&self.base_url)
+    }
 }
 
 /// Everything the kernel needs to execute against one target:
@@ -603,6 +623,33 @@ pub struct BoundTarget {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_url_override_ignores_whitespace_only_values() {
+        for blank in ["", "   ", "\t", "\n", " \t\n ", "\r\n"] {
+            assert!(
+                !base_url_is_endpoint_override(blank),
+                "{blank:?} is not an endpoint override"
+            );
+            let endpoint = Endpoint {
+                base_url: blank.into(),
+                auth: None,
+            };
+            assert!(!endpoint.has_base_url_override(), "{blank:?}");
+        }
+        for override_url in ["https://relay.example/v1", " https://relay.example/v1 "] {
+            assert!(
+                base_url_is_endpoint_override(override_url),
+                "{override_url:?}"
+            );
+            let endpoint = Endpoint {
+                base_url: override_url.into(),
+                auth: None,
+            };
+            assert!(endpoint.has_base_url_override(), "{override_url:?}");
+            assert_eq!(endpoint.base_url, override_url);
+        }
+    }
 
     #[test]
     fn secret_debug_is_redacted() {

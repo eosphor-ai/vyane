@@ -25,7 +25,7 @@ use std::fmt;
 use anyhow::Result;
 use serde::Serialize;
 use vyane_config::{NativePermissionCeiling, ProfilePatch, RawFailoverElement, ResolvedConfig};
-use vyane_core::{AdapterTransport, HarnessKind, Sandbox};
+use vyane_core::{AdapterTransport, HarnessKind, Sandbox, base_url_is_endpoint_override};
 use vyane_harness::sandbox::{SandboxProbe, detect_sandbox_capabilities_with};
 use vyane_harness::{SandboxCapability, detect_sandbox_capabilities};
 use vyane_protocol::validate_http_base_url;
@@ -790,7 +790,7 @@ fn static_profile_resolvability(
                         .get(provider)
                         .map_err(|_| StaticProfileFailure::Unresolvable)?;
                     if model.as_str().is_empty()
-                        || provider.base_url.trim().is_empty()
+                        || !base_url_is_endpoint_override(&provider.base_url)
                         || provider
                             .api_key_env
                             .as_deref()
@@ -835,7 +835,7 @@ fn validate_profile_target(
         Some(model) => model.as_str().is_empty() && harness.is_none(),
     };
     if model_unusable
-        || (provider.base_url.trim().is_empty() && harness.is_none())
+        || (!base_url_is_endpoint_override(&provider.base_url) && harness.is_none())
         || provider
             .api_key_env
             .as_deref()
@@ -914,10 +914,14 @@ fn validate_config_budget(config: &ResolvedConfig) -> Result<()> {
 
     for (provider_id, provider) in &config.providers.providers {
         validate_config_identifier(provider_id)?;
-        // An empty base URL means "no endpoint override": a CLI harness then
-        // uses its own sign-in and endpoint. Direct-HTTP targets on such a
-        // provider are reported unresolvable per profile instead.
-        if !provider.base_url.trim().is_empty() {
+        // An empty or whitespace-only base URL is not an endpoint override,
+        // including a value that is only a tab or a newline. Those characters
+        // are control characters, and `validate_config_endpoint` would reject
+        // them, but that check applies only to a real override. The stored
+        // string is not rewritten. Direct HTTP rejects the same blank values
+        // before a request, and the CLI harnesses do not inject them or refuse
+        // the run because of them.
+        if base_url_is_endpoint_override(&provider.base_url) {
             validate_config_endpoint(&provider.base_url)?;
         }
         if let Some(env_name) = provider.api_key_env.as_deref() {
