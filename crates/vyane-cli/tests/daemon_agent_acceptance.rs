@@ -1512,11 +1512,24 @@ async fn read_only_explicit_workdir_is_the_fake_harness_cwd() {
     let bin_dir = common::private_tempdir();
     let workdir = common::private_tempdir();
     let observed_cwd = bin_dir.path().join("observed-cwd");
+    let observed_prompt = bin_dir.path().join("observed-prompt");
     write_claude(
         &bin_dir,
         &format!(
-            "while IFS= read -r _; do :; done\n/bin/pwd > '{}'; printf '%s\\n' '{{\"result\":\"cwd observed\"}}'",
-            observed_cwd.display()
+            concat!(
+                ": > '{prompt}'\n",
+                "line=\"\"\n",
+                "while IFS= read -r line; do\n",
+                "    printf '%s\\n' \"$line\" >> '{prompt}'\n",
+                "done\n",
+                "if [ -n \"$line\" ]; then\n",
+                "    printf '%s' \"$line\" >> '{prompt}'\n",
+                "fi\n",
+                "[ -s '{prompt}' ] || {{ printf 'empty prompt on stdin\\n' >&2; exit 42; }}\n",
+                "/bin/pwd > '{cwd}'; printf '%s\\n' '{{\"result\":\"cwd observed\"}}'",
+            ),
+            prompt = observed_prompt.display(),
+            cwd = observed_cwd.display()
         ),
     );
     let config = write_config(&config_dir);
@@ -1542,6 +1555,10 @@ async fn read_only_explicit_workdir_is_the_fake_harness_cwd() {
     assert_eq!(
         fs::canonicalize(fs::read_to_string(observed_cwd).unwrap().trim()).unwrap(),
         fs::canonicalize(workdir.path()).unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(observed_prompt).unwrap(),
+        "report the working directory"
     );
     assert!(daemon.stop().status.success());
 }

@@ -96,6 +96,11 @@ pub(crate) struct RunResult {
     pub termination: Termination,
     pub stdout: String,
     pub stderr: String,
+    /// Set when writing piped prompt stdin failed on a non-zero child exit
+    /// (allowing harnesses to include it as fallback detail when stderr is
+    /// empty while still classifying the failure as `ErrorKind::HarnessFailed`).
+    /// When the child exits `0` despite a stdin write error, the runner returns
+    /// `Err(ErrorKind::Io)` directly instead of `Ok(RunResult)`.
     pub stdin_write_error: Option<String>,
     pub duration: Duration,
 }
@@ -120,6 +125,13 @@ const GROUP_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Descriptor used only by the sentinel wrapper to read its start-gate release
 /// token, keeping fd 0 free for prompt stdin delivery. Dash accepts
 /// redirections only for single-digit descriptors.
+///
+/// Note: fd 3 is intentionally kept free of `FdMapping`s and reserved for
+/// [`START_GATE_SCRIPT`] to relay fd 0 across its backgrounded `&` target
+/// launch in strict POSIX shells (such as `dash` and `busybox ash`), which
+/// redirect backgrounded stdin to `/dev/null` before evaluating explicit
+/// redirections. The script closes fd 3 in both the target and sentinel
+/// immediately.
 #[cfg(unix)]
 const SENTINEL_GATE_FD: RawFd = 4;
 /// Descriptor used only by the sentinel wrapper to return the real target's
@@ -130,8 +142,8 @@ const SENTINEL_STATUS_FD: RawFd = 9;
 /// Private proxy-to-broker transport inherited by the trusted sandbox wrapper.
 const NATIVE_NETWORK_FD: RawFd = 5;
 /// Stable descriptor inherited by the real CLI for its admitted directory.
-/// The lifecycle shell closes only descriptor 9, so this remains available to
-/// Codex/Claude and all descendants.
+/// The lifecycle shell closes only descriptors 3, 4, 6, and 9, so this remains
+/// available to Codex/Claude and all descendants.
 #[cfg(unix)]
 const PINNED_WORKDIR_FD: RawFd = 8;
 #[cfg(unix)]
@@ -163,12 +175,18 @@ const SENTINEL_STATUS_READ_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Lifecycle-controlled Unix children use `/bin/sh` as a persistent, exact
 /// process-group leader. The real CLI starts only after `Started` is published,
-/// and it never inherits the private status descriptor. Caught signals interrupt
-/// `wait(1)`, so the inner loop checks the exact child before accepting the
-/// returned status. Once the target exits, the wrapper reports that status and
-/// SIGKILLs its own group exactly once; this both reserves the numeric PGID for
-/// the generation's lifetime and prevents residual helpers from escaping normal
-/// completion.
+/// and it never inherits the private gate, relay, env, or status descriptors
+/// (fds 3, 4, 6, and 9). Because non-interactive POSIX shells without job
+/// control (`dash`, `busybox ash`) point a backgrounded `&` command's stdin at
+/// `/dev/null` before evaluating explicit redirections, the script first
+/// duplicates fd 0 onto transient fd 3, redirects the sentinel's own fd 0 to
+/// `/dev/null`, passes `<&3 3<&-` to the backgrounded target, and immediately
+/// closes fd 3 in the sentinel so only the target holds the stdin read end.
+/// Caught signals interrupt `wait(1)`, so the inner loop checks the exact child
+/// before accepting the returned status. Once the target exits, the wrapper
+/// reports that status and SIGKILLs its own group exactly once; this both
+/// reserves the numeric PGID for the generation's lifetime and prevents
+/// residual helpers from escaping normal completion.
 #[cfg(unix)]
 const START_GATE_SCRIPT: &str = r#"
 trap 'kill -KILL 0 2>/dev/null || :' EXIT
@@ -184,9 +202,10 @@ else
     . /dev/fd/6 || exit 125
 fi
 
-"$@" <&0 6>&- 9>&- &
+exec 3<&0 0</dev/null
+"$@" <&3 3<&- 6>&- 9>&- &
 vyane_target=$!
-exec 0</dev/null
+exec 3<&-
 while :; do
     wait "$vyane_target"
     vyane_status=$?
@@ -1678,8 +1697,14 @@ fn write_prompt_stdin(payload: &[u8], stdin: Option<tokio::process::ChildStdin>)
     PromptStdin(Some(handle))
 }
 
-/// [`run_capture`] that writes `stdin_payload` to the child and then closes
-/// the pipe.
+/// [`run_capture`] that writes `stdin_payload` to the child in bounded chunks
+/// and then closes the pipe.
+///
+/// Shared by every stdin-prompt harness (`claude-code`, `codex-cli`, `agy`, and
+/// Unix `grok-build`): if the child exits `0` while writing stdin fails, this
+/// returns `Err(ErrorKind::Io)`; if the child exits non-zero, it returns
+/// `Ok(RunResult)` with `stdin_write_error` populated so the harness still
+/// classifies the failure as `ErrorKind::HarnessFailed`.
 pub(crate) async fn run_capture_with_stdin(
     program: &str,
     args: &[String],
@@ -1692,7 +1717,11 @@ pub(crate) async fn run_capture_with_stdin(
 }
 
 /// [`run_capture_with_pinned`] that also writes `stdin_payload` to the child's
-/// stdin pipe and closes it once written.
+/// stdin pipe in bounded chunks and closes it once written.
+///
+/// Follows the same stdin error classification as [`run_capture_with_stdin`]:
+/// exit `0` + stdin write failure returns `Err(ErrorKind::Io)`, whereas a
+/// non-zero exit keeps `Termination::Exited(code)` with `stdin_write_error`.
 pub(crate) async fn run_capture_with_pinned_and_stdin(
     program: &str,
     args: &[String],
@@ -2028,6 +2057,12 @@ async fn run_capture_with_pinned_limit_confined(
         ));
     };
 
+    // Shared stdin error policy for all stdin-prompt harnesses (`claude-code`,
+    // `codex-cli`, `agy`, and Unix `grok-build`):
+    // - exit 0 + stdin write failure -> surface `ErrorKind::Io` immediately;
+    // - non-zero exit + stdin write failure -> return `Termination::Exited(code)`
+    //   with `stdin_write_error` so the caller classifies as `HarnessFailed`;
+    // - cancelled / timed out -> write task was aborted above.
     let stdin_write_error = if let Termination::Exited(code) = termination {
         match prompt_stdin.finish().await {
             Ok(()) => None,
@@ -2226,7 +2261,12 @@ pub(crate) async fn run_stream_capture_with_pinned(
 }
 
 /// Streaming counterpart to [`run_capture_with_stdin`]: writes
-/// `stdin_payload` to the child, closes the pipe, and streams stdout lines.
+/// `stdin_payload` to the child in bounded chunks, closes the pipe, and
+/// streams stdout lines.
+///
+/// Shared by streaming stdin-prompt harnesses (`claude-code`, `codex-cli`, and
+/// Unix `grok-build`), applying the same exit-`0` `ErrorKind::Io` vs. non-zero
+/// `HarnessFailed` (`stdin_write_error`) semantics.
 pub(crate) async fn run_stream_capture_with_stdin(
     program: &str,
     args: &[String],
@@ -2520,6 +2560,12 @@ async fn run_stream_capture_inner(
         ));
     };
 
+    // Shared stdin error policy for all stdin-prompt harnesses (`claude-code`,
+    // `codex-cli`, `agy`, and Unix `grok-build`):
+    // - exit 0 + stdin write failure -> surface `ErrorKind::Io` immediately;
+    // - non-zero exit + stdin write failure -> return `Termination::Exited(code)`
+    //   with `stdin_write_error` so the caller classifies as `HarnessFailed`;
+    // - cancelled / timed out -> write task was aborted above.
     let stdin_write_error = if let Termination::Exited(code) = termination {
         match prompt_stdin.finish().await {
             Ok(()) => None,
@@ -4384,6 +4430,190 @@ mod tests {
         assert_eq!(output, "vyane-exit:0\n");
     }
 
+    fn find_unix_shell(name: &str) -> Option<std::path::PathBuf> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let is_executable_file = |path: &std::path::Path| {
+            std::fs::metadata(path)
+                .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+        };
+        for dir in ["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"] {
+            let candidate = std::path::Path::new(dir).join(name);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join(name);
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    async fn assert_start_gate_shell_delivers_stdin_without_fd_leaks(
+        shell: &std::path::Path,
+        payload: &[u8],
+    ) {
+        const TARGET_SCRIPT: &str = r#"
+if [ -d /proc/self/fd ]; then
+    fd_dir=/proc/self/fd
+else
+    fd_dir=/dev/fd
+fi
+leaked=""
+for fd in 3 4 6 9; do
+    if [ -e "$fd_dir/$fd" ] || eval "( : <&$fd ) 2>/dev/null" || eval "( : >&$fd ) 2>/dev/null"; then
+        leaked="${leaked}${fd},"
+    fi
+done
+printf '%s' "$leaked" > "$1"
+exec cat
+"#;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let leaked_path = dir.path().join("leaked-fds");
+        let (mut status_parent, status_child) = UnixStream::pair().unwrap();
+        status_parent
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (mut gate_parent, gate_child) = UnixStream::pair().unwrap();
+        let mut env = BTreeMap::new();
+        env.insert(
+            "PATH".to_string(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string()),
+        );
+        let target_env = InheritedTargetEnv::materialize(&env).unwrap();
+
+        let mut command = Command::new(shell);
+        command
+            .arg("-c")
+            .arg(START_GATE_SCRIPT)
+            .arg("vyane-harness-start-gate")
+            .arg("/bin/sh")
+            .arg("-c")
+            .arg(TARGET_SCRIPT)
+            .arg("vyane-gate-target")
+            .arg(&leaked_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        install_process_group(
+            &mut command,
+            Some(gate_child.into()),
+            Some(status_child.into()),
+            None,
+            Some(target_env.source),
+            None,
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+
+        let mut child = command.spawn().unwrap();
+        drop(command);
+
+        gate_parent.write_all(b"vyane-start\n").unwrap();
+        drop(gate_parent);
+
+        let prompt_stdin = write_prompt_stdin(payload, child.stdin.take());
+        let stdout_buf = Arc::new(Mutex::new(Vec::new()));
+        let stderr_buf = Arc::new(Mutex::new(Vec::new()));
+        let drain_out = spawn_drain(
+            child.stdout.take(),
+            Arc::clone(&stdout_buf),
+            UNBOUNDED_CAPTURE,
+        );
+        let drain_err = spawn_drain(
+            child.stderr.take(),
+            Arc::clone(&stderr_buf),
+            UNBOUNDED_CAPTURE,
+        );
+
+        let _ = tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("start gate sentinel timed out")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), drain_out)
+            .await
+            .expect("stdout drain timed out")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), drain_err)
+            .await
+            .expect("stderr drain timed out")
+            .unwrap();
+
+        let shell_label = shell.display().to_string();
+        prompt_stdin
+            .finish()
+            .await
+            .unwrap_or_else(|err| panic!("stdin write failed under {shell_label}: {err}"));
+        let exit_code = read_sentinel_exit(&mut status_parent, &shell_label).unwrap();
+        let stderr = captured_string(&stderr_buf).await;
+        let stdout = stdout_buf.lock().await.clone();
+        assert_eq!(
+            exit_code, 0,
+            "unexpected target exit under {shell_label}; stderr={stderr:?}"
+        );
+        assert!(
+            stderr.is_empty(),
+            "unexpected target stderr under {shell_label}: {stderr:?}"
+        );
+        assert_eq!(
+            stdout.as_slice(),
+            payload,
+            "target stdin mismatch under {shell_label} (expected {} bytes, got {} bytes)",
+            payload.len(),
+            stdout.len()
+        );
+        let leaked = std::fs::read_to_string(&leaked_path).unwrap();
+        assert!(
+            leaked.is_empty(),
+            "start gate leaked descriptors {leaked:?} to target under {shell_label}"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_gate_script_delivers_stdin_without_leaking_fds_across_shells() {
+        let small_multiline =
+            b"--flag \"quoted\" 'single'\nline two\n\nlast line without trailing newline";
+        let large_multiline = "line payload: alpha beta gamma 0123456789abcdef\n".repeat(3_000);
+        assert!(large_multiline.len() > 128 * 1024);
+
+        let payloads: [&[u8]; 2] = [small_multiline, large_multiline.as_bytes()];
+
+        for payload in payloads {
+            assert_start_gate_shell_delivers_stdin_without_fd_leaks(
+                std::path::Path::new("/bin/sh"),
+                payload,
+            )
+            .await;
+        }
+
+        for shell_name in ["dash", "bash"] {
+            match find_unix_shell(shell_name) {
+                Some(shell_path) => {
+                    for payload in payloads {
+                        assert_start_gate_shell_delivers_stdin_without_fd_leaks(
+                            &shell_path,
+                            payload,
+                        )
+                        .await;
+                    }
+                }
+                None => {
+                    eprintln!(
+                        "skipping start-gate stdin test for `{shell_name}`: shell not found on host"
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn sentinel_kills_its_group_when_status_reader_disappears() {
         let reporter = HarnessLifecycleReporter::new(|_| Ok(()));
@@ -4575,7 +4805,8 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        install_process_group(&mut command, None, None, None, None, None, Vec::new()).unwrap();
+        install_process_group(&mut command, None, None, None, None, None, None, Vec::new())
+            .unwrap();
         let mut child = command.spawn().unwrap();
         let pgid = child.id().unwrap() as i32;
         let mut residual_cleanup = ResidualGroupCleanup(Some(pgid));
@@ -4629,7 +4860,8 @@ mod tests {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        install_process_group(&mut command, None, None, None, None, None, Vec::new()).unwrap();
+        install_process_group(&mut command, None, None, None, None, None, None, Vec::new())
+            .unwrap();
         let mut child = command.spawn().unwrap();
         let pgid = child.id().unwrap() as i32;
         let (reporter, events) = recording_reporter();

@@ -151,7 +151,21 @@ fn write_success_fake_claude(dir: &TempDir) -> std::path::PathBuf {
     let bin = dir.path().join("claude");
     fs::write(
         &bin,
-        "#!/bin/sh\nset -eu\nwhile IFS= read -r _; do :; done\nprintf '%s\\n' inherited > inherited-marker\nprintf '%s\\n' '{\"result\":\"detached pinned\",\"session_id\":\"native-new\"}'\n",
+        concat!(
+            "#!/bin/sh\n",
+            "set -eu\n",
+            ": > received-prompt\n",
+            "line=\"\"\n",
+            "while IFS= read -r line; do\n",
+            "    printf '%s\\n' \"$line\" >> received-prompt\n",
+            "done\n",
+            "if [ -n \"$line\" ]; then\n",
+            "    printf '%s' \"$line\" >> received-prompt\n",
+            "fi\n",
+            "[ -s received-prompt ] || { printf 'empty prompt on stdin\\n' >&2; exit 42; }\n",
+            "printf '%s\\n' inherited > inherited-marker\n",
+            "printf '%s\\n' '{\"result\":\"detached pinned\",\"session_id\":\"native-new\"}'\n",
+        ),
     )
     .expect("write successful fake claude");
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))
@@ -998,6 +1012,11 @@ async fn detached_write_transfers_parent_pin_through_worker_to_harness() {
             .expect("fake harness wrote through inherited pin")
             .trim(),
         "inherited"
+    );
+    assert_eq!(
+        fs::read_to_string(workdir.path().join("received-prompt"))
+            .expect("fake harness captured prompt from gated stdin"),
+        "edit"
     );
 }
 
