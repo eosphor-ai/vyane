@@ -247,6 +247,7 @@ fn run_view_serializes_into_dispatch_result_shape_without_durable_secrets() {
         session_id: Some("CANARY_SESSION".into()),
         output_chars: Some(5),
         error: Some("CANARY_ERROR".into()),
+        effective_model: None,
         labels: std::collections::BTreeMap::from([("CANARY_LABEL".into(), "CANARY_VALUE".into())]),
     };
 
@@ -729,6 +730,7 @@ async fn diagnostics_tools_work_over_real_rmcp_duplex_and_redact_canaries() -> a
             session_id: Some("CANARY_WIRE_SESSION_ID".into()),
             output_chars: None,
             error: Some("CANARY_WIRE_TERMINAL_ERROR".into()),
+            effective_model: None,
             labels: std::collections::BTreeMap::from([(
                 "CANARY_WIRE_LABEL".into(),
                 "CANARY_WIRE_VALUE".into(),
@@ -1409,6 +1411,7 @@ async fn tool_call_with_wrong_owner_is_rejected_without_reading_other_owner_data
                 session_id: None,
                 output_chars: None,
                 error: None,
+                effective_model: None,
                 labels: std::collections::BTreeMap::new(),
             })
             .await?;

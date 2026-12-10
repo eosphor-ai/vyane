@@ -262,6 +262,8 @@ struct AttemptOk {
     /// legacy evidence today; in-place continuation remains fail-closed until
     /// an exact `NativeSessionDomain` is stored with it.
     native_session_id: Option<String>,
+    /// The model a harness reported it used, if it reported exactly one.
+    effective_model: Option<String>,
     /// For a direct-chat win, the (user, assistant) pair to append to the
     /// stored transcript so the next run replays it. `None` for harness wins —
     /// the CLI owns its own history and Vyane must not fabricate a transcript
@@ -1297,6 +1299,10 @@ impl Dispatcher {
             .map(|p| p.to_string_lossy().into_owned());
         let cost_usd = self.configured_cost_usd(&target.model, usage_total.as_ref());
 
+        let effective_model = final_outcome
+            .as_ref()
+            .ok()
+            .and_then(|ok| ok.effective_model.clone());
         let record = RunRecord {
             run_id: execution_scope.execution_id.clone(),
             owner: self.owner.clone(),
@@ -1318,6 +1324,7 @@ impl Dispatcher {
             session_id: session_id.clone(),
             output_chars,
             error: error_msg,
+            effective_model,
             labels: run_record_labels(task, last_effort),
         };
 
@@ -1787,17 +1794,19 @@ impl Dispatcher {
                 let text = outcome.text.clone();
                 let usage = outcome.usage;
                 let native_session_id = outcome.native_session_id.clone();
+                let effective_model = vyane_core::bounded_effective_model(outcome.model.clone());
                 let result: (String, Option<Usage>) = (text.clone(), usage);
                 let result_ref: std::result::Result<&(String, Option<Usage>), &VyaneError> =
                     Ok(&result);
                 let mut outcome = self
-                    .assemble_stream_record(
+                    .assemble_stream_record_with_model(
                         execution_scope,
                         task,
                         bound,
                         attempt_started_at,
                         attempt_start,
                         result_ref,
+                        effective_model,
                     )
                     .await;
                 if outcome.record.status == RunStatus::Success {
@@ -1843,6 +1852,31 @@ impl Dispatcher {
         attempt_start: Instant,
         result: std::result::Result<&(String, Option<Usage>), &VyaneError>,
     ) -> DispatchOutcome {
+        self.assemble_stream_record_with_model(
+            execution_scope,
+            task,
+            bound,
+            attempt_started_at,
+            attempt_start,
+            result,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::assemble_stream_record`] plus the model a harness reported it
+    /// used, recorded as [`RunRecord::effective_model`] on success.
+    #[allow(clippy::too_many_arguments)]
+    async fn assemble_stream_record_with_model(
+        &self,
+        execution_scope: &ExecutionScope,
+        task: &TaskSpec,
+        bound: &BoundTarget,
+        attempt_started_at: chrono::DateTime<Utc>,
+        attempt_start: Instant,
+        result: std::result::Result<&(String, Option<Usage>), &VyaneError>,
+        effective_model: Option<String>,
+    ) -> DispatchOutcome {
         let now = Utc::now();
         let duration_ms = attempt_start.elapsed().as_millis() as u64;
 
@@ -1870,6 +1904,7 @@ impl Dispatcher {
             }
         };
 
+        let effective_model = effective_model.filter(|_| status == RunStatus::Success);
         let record = RunRecord {
             run_id: execution_scope.execution_id.clone(),
             owner: self.owner.clone(),
@@ -1897,6 +1932,7 @@ impl Dispatcher {
             session_id: task.session.as_ref().map(|s| s.as_str().to_string()),
             output_chars,
             error: error_msg,
+            effective_model,
             labels: run_record_labels(task, bound.params.effort),
         };
 
@@ -2038,6 +2074,7 @@ impl Dispatcher {
                         text: out.text,
                         usage: out.usage,
                         native_session_id: None,
+                        effective_model: None,
                         transcript_delta,
                     })
                 };
@@ -2083,6 +2120,7 @@ impl Dispatcher {
                     text: out.text,
                     usage: out.usage,
                     native_session_id: out.native_session_id,
+                    effective_model: vyane_core::bounded_effective_model(out.model),
                     // Harness history is CLI-owned; the kernel never
                     // fabricates a transcript for it.
                     transcript_delta: None,

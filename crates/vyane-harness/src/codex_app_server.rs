@@ -294,6 +294,7 @@ impl CodexAppServerHarness {
                 text,
                 native_session_id: Some(thread_id),
                 usage: None,
+                model: None,
                 exit_code: 0,
                 duration: started.elapsed(),
             }),

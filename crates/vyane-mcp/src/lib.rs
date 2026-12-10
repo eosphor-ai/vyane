@@ -1489,6 +1489,16 @@ impl VyaneMcpServer {
             Ok(request) => request,
             Err(error) => return Ok(error_json(error)),
         };
+        if vyane_service::harness_backed_roundtable_participant(
+            &self.service.config().config,
+            &request.participants,
+        )
+        .is_some()
+        {
+            return Ok(error_json(SafeToolError::invalid_argument(
+                vyane_service::ROUNDTABLE_HARNESS_PARTICIPANT,
+            )));
+        }
         let executor = ServiceRoundtableExecutor::new(&self.service, cancel.clone());
         match RoundtableRunner::new(executor).run(request, cancel).await {
             Ok(outcome) => Ok(roundtable_success_json(&outcome)),
@@ -3312,6 +3322,7 @@ mod tests {
             session_id: None,
             output_chars: Some(2_000_000),
             error: None,
+            effective_model: None,
             labels: Default::default(),
         })
     }

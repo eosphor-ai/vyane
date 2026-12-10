@@ -1192,6 +1192,7 @@ impl VyaneService {
             session_id: None,
             output_chars,
             error: error_msg,
+            effective_model: None,
             labels: task.labels.clone(),
         };
 
@@ -2650,6 +2651,7 @@ mod tests {
             session_id: Some("CANARY_SESSION_ID".into()),
             output_chars: None,
             error: Some("CANARY_TERMINAL_ERROR".into()),
+            effective_model: None,
             labels: BTreeMap::from([("CANARY_LABEL".into(), "CANARY_VALUE".into())]),
         };
 
@@ -2879,6 +2881,7 @@ mod tests {
             session_id: None,
             output_chars: None,
             error: None,
+            effective_model: None,
             labels: BTreeMap::new(),
         }
     }
@@ -3024,6 +3027,7 @@ mod tests {
             session_id: Some("CANARY_SESSION".into()),
             output_chars: None,
             error: Some("CANARY_ERROR".into()),
+            effective_model: None,
             labels: BTreeMap::from([("CANARY_LABEL".into(), "CANARY_VALUE".into())]),
         };
         service.runtime().ledger.append(&record).await.unwrap();
@@ -3214,6 +3218,7 @@ mod tests {
                 text: self.reply.clone(),
                 native_session_id: self.native_id.clone(),
                 usage: None,
+                model: None,
                 exit_code: 0,
                 duration: std::time::Duration::from_millis(5),
             })
@@ -3236,6 +3241,7 @@ mod tests {
                 text: self.reply.clone(),
                 native_session_id: self.native_id.clone(),
                 usage: None,
+                model: None,
                 exit_code: 0,
                 duration: std::time::Duration::from_millis(5),
             })

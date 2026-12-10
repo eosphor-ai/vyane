@@ -52,6 +52,7 @@ fn run_record(index: usize) -> RunRecord {
         session_id: None,
         output_chars: Some(42),
         error: None,
+        effective_model: None,
         labels: BTreeMap::new(),
     }
 }

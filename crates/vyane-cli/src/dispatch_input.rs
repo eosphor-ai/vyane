@@ -161,9 +161,12 @@ impl TargetSelection {
     /// The selector string `--target` would carry for this selection.
     ///
     /// `--provider P --model M` is `P/M`; `--provider P` alone uses P's
-    /// configured `default_model`; `--provider auto` is `auto`; `--profile N`
-    /// is `profile:N`. A provider id that starts with a reserved selector
-    /// prefix uses the `target:` escape so it is never read as a profile.
+    /// configured `default_model`, or `target:P/` (the CLI harness's own
+    /// default model) when P has none and no HTTP endpoint; `--provider auto`
+    /// is `auto`; `--profile N` is `profile:N`. A provider id that starts with
+    /// a reserved selector prefix uses the `target:` escape so it is never
+    /// read as a profile. Whether `P/M` runs through a CLI harness is decided
+    /// by [`vyane_service::resolve_target_chain`].
     pub(crate) fn selector(&self, loaded: &LoadedConfig) -> Result<String> {
         match self {
             Self::Target(target) => Ok(target.clone()),
@@ -185,13 +188,18 @@ impl TargetSelection {
                     .default_model
                     .as_ref()
                     .map(|model| model.as_str().trim())
-                    .filter(|model| !model.is_empty())
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "provider `{provider}` has no default_model; pass the model with --model"
-                        )
-                    })?;
-                Ok(provider_model_selector(provider, model))
+                    .filter(|model| !model.is_empty());
+                match model {
+                    Some(model) => Ok(provider_model_selector(provider, model)),
+                    // A provider without an HTTP endpoint runs through a CLI
+                    // harness, which picks its own default model.
+                    None if vyane_service::harness_backed_provider(&loaded.config, provider) => {
+                        Ok(format!("target:{provider}/"))
+                    }
+                    None => Err(anyhow!(
+                        "provider `{provider}` has no default_model; pass the model with --model"
+                    )),
+                }
             }
         }
     }

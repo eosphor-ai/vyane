@@ -31,7 +31,7 @@ use vyane_harness::{SandboxCapability, detect_sandbox_capabilities};
 use vyane_protocol::validate_http_base_url;
 
 use crate::config::LoadedConfig;
-use crate::factory::validate_assembler_combo;
+use crate::factory::{AssemblerSupportError, validate_assembler_combo};
 use crate::routing::{RouteParams, route_task};
 
 /// Maximum prompt bytes accepted by a route preview.
@@ -557,7 +557,10 @@ pub fn check_config(loaded: &LoadedConfig) -> Result<ConfigCheckReport> {
             ProviderCheck {
                 id: id.clone(),
                 protocol: provider.protocol.to_string(),
-                has_default_model: provider.default_model.is_some(),
+                has_default_model: provider
+                    .default_model
+                    .as_ref()
+                    .is_some_and(|model| !model.as_str().trim().is_empty()),
                 credential,
             }
         })
@@ -584,6 +587,18 @@ pub fn check_config(loaded: &LoadedConfig) -> Result<ConfigCheckReport> {
                 chain_length,
                 issue: None,
             },
+            Err(StaticProfileFailure::ExplicitOnly) => {
+                partial = true;
+                ProfileCheck {
+                    name: name.clone(),
+                    status: ProfileCheckStatus::Unresolvable,
+                    chain_length: 0,
+                    issue: Some(issue(
+                        ConfigIssueCode::TargetUnsupported,
+                        EXPLICIT_ONLY_PROFILE_MESSAGE,
+                    )),
+                }
+            }
             Err(StaticProfileFailure::Unsupported) => {
                 partial = true;
                 ProfileCheck {
@@ -733,10 +748,17 @@ fn optional_native_axis(
     }
 }
 
+/// `check` issue text for a profile bound to an explicit-only CLI harness.
+/// The code stays `target_unsupported`: the default pool refuses it.
+pub const EXPLICIT_ONLY_PROFILE_MESSAGE: &str = "profile uses an explicit-only CLI harness; it runs only as a single foreground target with `vyane dispatch --allow-explicit-harness` and never through automatic routing, failover, broadcast or --detach";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StaticProfileFailure {
     Unresolvable,
     Unsupported,
+    /// The default executor pool refuses an explicit-only CLI harness; only
+    /// `vyane dispatch --allow-explicit-harness` runs it.
+    ExplicitOnly,
 }
 
 fn static_profile_resolvability(
@@ -768,7 +790,7 @@ fn static_profile_resolvability(
                         .get(provider)
                         .map_err(|_| StaticProfileFailure::Unresolvable)?;
                     if model.as_str().is_empty()
-                        || provider.base_url.is_empty()
+                        || provider.base_url.trim().is_empty()
                         || provider
                             .api_key_env
                             .as_deref()
@@ -813,7 +835,7 @@ fn validate_profile_target(
         Some(model) => model.as_str().is_empty() && harness.is_none(),
     };
     if model_unusable
-        || (provider.base_url.is_empty() && harness.is_none())
+        || (provider.base_url.trim().is_empty() && harness.is_none())
         || provider
             .api_key_env
             .as_deref()
@@ -831,7 +853,10 @@ fn validate_profile_target(
         profile.protocol.unwrap_or(provider.protocol),
         harness.as_ref(),
     )
-    .map_err(|_| StaticProfileFailure::Unsupported)
+    .map_err(|error| match error {
+        AssemblerSupportError::ExplicitOnlyHarness => StaticProfileFailure::ExplicitOnly,
+        _ => StaticProfileFailure::Unsupported,
+    })
 }
 
 fn validate_route_preview_params(loaded: &LoadedConfig, params: &RoutePreviewParams) -> Result<()> {
@@ -892,7 +917,7 @@ fn validate_config_budget(config: &ResolvedConfig) -> Result<()> {
         // An empty base URL means "no endpoint override": a CLI harness then
         // uses its own sign-in and endpoint. Direct-HTTP targets on such a
         // provider are reported unresolvable per profile instead.
-        if !provider.base_url.is_empty() {
+        if !provider.base_url.trim().is_empty() {
             validate_config_endpoint(&provider.base_url)?;
         }
         if let Some(env_name) = provider.api_key_env.as_deref() {
@@ -1349,12 +1374,80 @@ mod tests {
         assert_eq!(report.status, ConfigCheckStatus::Partial);
         assert_eq!(report.profiles.len(), 4);
         assert!(report.profiles.iter().all(|profile| {
+            // `opencode` is a known explicit-only harness: same code, with
+            // text that names the opt-in instead of a generic refusal.
+            let message = if profile.name == "opencode" {
+                EXPLICIT_ONLY_PROFILE_MESSAGE
+            } else {
+                "profile uses an unsupported execution target"
+            };
             profile.status == ProfileCheckStatus::Unresolvable
                 && profile.issue.as_ref().is_some_and(|issue| {
-                    issue.code == ConfigIssueCode::TargetUnsupported
-                        && issue.message == "profile uses an unsupported execution target"
+                    issue.code == ConfigIssueCode::TargetUnsupported && issue.message == message
                 })
         }));
+    }
+
+    #[test]
+    fn check_names_the_opt_in_for_detected_explicit_only_harness_profiles() {
+        // The shape `vyane init --detect-harnesses` writes for grok-build,
+        // cursor-cli and agy: no endpoint, no credential, empty model.
+        let mut providers = serde_json::Map::new();
+        let mut profiles = serde_json::Map::new();
+        for (harness, protocol) in [
+            ("claude-code", "anthropic_messages"),
+            ("cursor-cli", "openai_chat"),
+            ("grok-build", "openai_chat"),
+            ("agy", "openai_chat"),
+        ] {
+            providers.insert(
+                harness.into(),
+                json!({
+                    "base_url": "", "auth_style": "bearer",
+                    "protocol": protocol, "default_model": ""
+                }),
+            );
+            profiles.insert(
+                harness.into(),
+                json!({
+                    "provider": harness, "protocol": protocol,
+                    "harness": harness, "model": ""
+                }),
+            );
+        }
+        let loaded = loaded_from_json(
+            json!({ "providers": providers, "profiles": profiles }),
+            false,
+        );
+        let report = check_config(&loaded).unwrap();
+        for profile in &report.profiles {
+            if profile.name == "claude-code" {
+                assert_eq!(profile.status, ProfileCheckStatus::Resolvable);
+                continue;
+            }
+            assert_eq!(
+                profile.status,
+                ProfileCheckStatus::Unresolvable,
+                "{}",
+                profile.name
+            );
+            let issue = profile.issue.as_ref().unwrap();
+            assert_eq!(issue.code, ConfigIssueCode::TargetUnsupported);
+            assert_eq!(
+                issue.message, EXPLICIT_ONLY_PROFILE_MESSAGE,
+                "{}",
+                profile.name
+            );
+            assert!(issue.message.contains("explicit-only"));
+            assert!(issue.message.contains("--allow-explicit-harness"));
+        }
+        // An empty default model is no default model.
+        assert!(
+            report
+                .providers
+                .iter()
+                .all(|provider| !provider.has_default_model)
+        );
     }
 
     #[test]

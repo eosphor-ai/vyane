@@ -189,6 +189,7 @@ impl CursorCliHarness {
                         text: parsed.text,
                         native_session_id: parsed.native_session_id,
                         usage,
+                        model: None,
                         exit_code: code,
                         duration: result.duration,
                     })

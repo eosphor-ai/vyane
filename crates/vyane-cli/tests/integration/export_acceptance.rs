@@ -70,6 +70,7 @@ fn record(
         session_id: None,
         output_chars: None,
         error: Some("secret-error-text".into()),
+        effective_model: None,
         labels: [("hidden".into(), "not-exported".into())].into(),
     }
 }

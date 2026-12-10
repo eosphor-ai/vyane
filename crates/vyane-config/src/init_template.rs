@@ -258,6 +258,23 @@ pub fn write_starter_config(
 }
 
 fn write_profile_section(out: &mut String, name: &str, provider: &StarterProvider) {
+    let explicit_only = provider
+        .harness
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|harness| vyane_core::HarnessKind::from(harness).is_explicit_only());
+    if explicit_only {
+        // The default executor pool refuses this harness; say how to opt in.
+        out.push_str(
+            "# Explicit-only CLI harness: `vyane check` lists it as target_unsupported and a plain\n\
+             # dispatch refuses it. Run it as a single foreground target with\n",
+        );
+        let _ = writeln!(
+            out,
+            "# `vyane dispatch --profile {name} --allow-explicit-harness`. Automatic routing,\n\
+             # failover, broadcast and --detach never use it."
+        );
+    }
     let _ = writeln!(out, "[profiles.{}]", toml_key(name));
     let _ = writeln!(out, "provider = {}", toml_string(provider.id.trim()));
     let _ = writeln!(
@@ -322,6 +339,21 @@ mod tests {
         };
         let rendered = render_starter_config_toml(&spec);
         assert!(!rendered.contains("api_key_env"), "{rendered}");
+        // Each explicit-only profile carries the opt-in next to it; pool
+        // profiles do not.
+        for harness in DETECTABLE_HARNESSES {
+            let header = format!("[profiles.{harness}]");
+            let start = rendered.find(&header).unwrap();
+            let preceding = rendered[..start].rsplit("\n\n").next().unwrap_or_default();
+            let commented = preceding.contains(&format!(
+                "`vyane dispatch --profile {harness} --allow-explicit-harness`"
+            ));
+            assert_eq!(
+                commented,
+                HarnessKind::from(*harness).is_explicit_only(),
+                "{harness}:\n{rendered}"
+            );
+        }
 
         let root: RawRoot = toml::from_str(&rendered).unwrap();
         let mut layers = ConfigLayers::new();
