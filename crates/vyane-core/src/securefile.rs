@@ -703,25 +703,40 @@ pub(crate) fn is_remote(file: &File) -> Result<bool, SecureFileError> {
 }
 
 /// Whether `file` is on a network location: [`is_remote`], or its final path
-/// is UNC.
+/// is UNC. The final path is only queried when the handle is not remote.
 #[cfg(windows)]
 #[cfg_attr(not(test), expect(dead_code, reason = "primitive not wired yet"))]
 pub(crate) fn is_network_location_by_handle(file: &File) -> Result<bool, SecureFileError> {
-    let remote = is_remote(file)?;
-    let path = final_path_by_handle(file)?;
-    Ok(is_network_location(&path, remote))
+    network_location_lazily(|| is_remote(file), || final_path_by_handle(file))
 }
 
 #[cfg(windows)]
 impl PinnedDirectory {
     /// Read-only recheck of the pin before a child process is released.
     ///
-    /// The held leaf handle must have `expected` identity. Then the pinned
-    /// path is opened again without following reparse points; the object
-    /// found there must be a directory, must not carry a name-surrogate
-    /// reparse tag, and must also have `expected` identity. An identity
-    /// mismatch is [`io::ErrorKind::InvalidData`], a name surrogate has the
-    /// `ELOOP` kind, and a non-directory is [`io::ErrorKind::NotADirectory`].
+    /// The held leaf handle must have `expected` identity. Then every level
+    /// of the pinned path, from the volume root to the leaf, is opened again
+    /// without following a reparse point at that level. The object found at
+    /// each level must be a directory, must not carry a name-surrogate
+    /// reparse tag, and must have the identity of the handle held for that
+    /// level; at the leaf that is `expected`. Checking every level is what
+    /// catches a parent replaced by a link to the original parent, which a
+    /// single open of the full path would follow. An identity mismatch is
+    /// [`io::ErrorKind::InvalidData`], a name surrogate has the `ELOOP`
+    /// kind, and a non-directory is [`io::ErrorKind::NotADirectory`].
+    ///
+    /// Each level is opened by its full path, so this is a point-in-time
+    /// check: it sees a replacement that is still in place, not one made and
+    /// undone between two of its opens. The pin's sharing mode is what stops
+    /// those renames where it is enforced.
+    ///
+    /// The tag test here is [`is_name_surrogate_reparse_tag`], which is
+    /// wider than the [`is_link_reparse_tag`] test [`pin_directory`] applies
+    /// when it pins. A level carrying another name-surrogate tag (a WSL
+    /// symlink, a container or silo link) is pinned but always fails this
+    /// recheck. Nothing calls this recheck yet; the Windows working-directory
+    /// entry point that will call it is planned to apply the same wide test
+    /// when pinning, so both sides agree.
     #[cfg_attr(not(test), expect(dead_code, reason = "primitive not wired yet"))]
     pub(crate) fn verify_leaf(&self, expected: &WindowsFileId) -> Result<(), SecureFileError> {
         win::verify_pinned_leaf(self, expected)
@@ -732,18 +747,25 @@ impl PinnedDirectory {
 /// `C:\...` or `\\server\share\...` form, only when that form names the same
 /// thing.
 ///
-/// The ordinary form must survive [`std::path::absolute`] unchanged, so a
-/// trailing dot or space, a literal `.` or `..` component, or a relative
-/// drive path fails. A DOS device name or a `:` in any component also fails,
-/// because the ordinary form would reach a device or a stream. Any other
-/// verbatim prefix (`\\?\Volume{...}`, `\\.\`) and a path that is not verbatim
-/// fail with [`io::ErrorKind::InvalidInput`].
+/// The structure is checked explicitly, without trusting the Win32 path
+/// normalizer to expose a difference. A drive path must be a letter, `:`,
+/// and a root. A UNC path must have a non-empty server and share and a
+/// root (`\\?\UNC\server\share\` at least). Every name after the prefix,
+/// server and share included, must be non-empty and must not end in `.` or
+/// a space (so `.` and `..` fail too), contain a `:` or any other character
+/// Win32 file names cannot hold (`<>"/\|?*` and controls), or be a DOS
+/// device name: the ordinary form would trim, reinterpret, or redirect
+/// those. The ordinary form must then parse as that same prefix, root, and
+/// names, and survive [`std::path::absolute`] unchanged. Any other
+/// verbatim prefix (`\\?\Volume{...}`, `\\?\GLOBALROOT`, `\\.\`), whether
+/// given directly or smuggled after `\\?\UNC\`, and a path that is not
+/// verbatim fail. Every refusal is [`io::ErrorKind::InvalidInput`].
 #[cfg(windows)]
 #[cfg_attr(not(test), expect(dead_code, reason = "primitive not wired yet"))]
 pub(crate) fn ordinary_path_from_verbatim(path: &Path) -> Result<PathBuf, SecureFileError> {
     use std::ffi::OsString;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use std::path::Component;
+    use std::path::{Component, Prefix};
 
     let refuse = |why: &str| SecureFileError::Io {
         message: format!("{why}: {}", path.display()),
@@ -758,39 +780,100 @@ pub(crate) fn ordinary_path_from_verbatim(path: &Path) -> Result<PathBuf, Secure
                 .zip(&wide)
                 .all(|(want, unit)| ascii(*unit).is_some_and(|got| got.eq_ignore_ascii_case(&want)))
     };
-    let ordinary: Vec<u16> = if starts_with(r"\\?\UNC\") {
-        let mut out: Vec<u16> = r"\\".encode_utf16().collect();
-        out.extend_from_slice(&wide[8..]);
-        out
+    let separator = u16::from(b'\\');
+    // `tail` is what follows the root: `server\share\names...` for UNC,
+    // `names...` for a drive.
+    let (unc, tail) = if starts_with(r"\\?\UNC\") {
+        (true, &wide[8..])
     } else if starts_with(r"\\?\")
         && wide
             .get(4)
             .and_then(|unit| ascii(*unit))
             .is_some_and(|letter| letter.is_ascii_alphabetic())
         && wide.get(5) == Some(&u16::from(b':'))
-        && wide.get(6) == Some(&u16::from(b'\\'))
+        && wide.get(6) == Some(&separator)
     {
-        wide[4..].to_vec()
+        (false, &wide[7..])
     } else {
         return Err(refuse("not a verbatim drive or UNC path"));
     };
-    let candidate = PathBuf::from(OsString::from_wide(&ordinary));
-    for component in candidate.components() {
-        if let Component::Normal(name) = component {
-            let name = name.to_string_lossy();
-            if name.contains(':') {
-                return Err(refuse("path component contains a colon"));
-            }
-            if is_reserved_dos_name(&name) {
-                return Err(refuse("path component is a DOS device name"));
-            }
+    let mut names: Vec<&[u16]> = tail.split(|unit| *unit == separator).collect();
+    if unc && names.len() < 3 {
+        return Err(refuse("UNC path needs a server, a share, and a root"));
+    }
+    // A single empty name right after the root is the root itself
+    // (`C:\`, `\\server\share\`). Any other empty name is refused below.
+    let root_names = if unc { 2 } else { 0 };
+    if names.len() == root_names + 1 && names[root_names].is_empty() {
+        names.pop();
+    }
+    for name in &names {
+        if let Some(why) = verbatim_name_problem(name) {
+            return Err(refuse(why));
         }
+    }
+
+    let ordinary: Vec<u16> = if unc {
+        let mut out: Vec<u16> = r"\\".encode_utf16().collect();
+        out.extend_from_slice(tail);
+        out
+    } else {
+        wide[4..].to_vec()
+    };
+    let candidate = PathBuf::from(OsString::from_wide(&ordinary));
+    let mut components = candidate.components();
+    let prefix_matches = match components.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(_) => !unc,
+            Prefix::UNC(server, share) => unc && !server.is_empty() && !share.is_empty(),
+            _ => false,
+        },
+        _ => false,
+    };
+    if !prefix_matches || components.next() != Some(Component::RootDir) {
+        return Err(refuse("ordinary form does not start with the same root"));
+    }
+    let mut normal_names = 0;
+    for component in components {
+        if !matches!(component, Component::Normal(_)) {
+            return Err(refuse("ordinary form has a component that is not a name"));
+        }
+        normal_names += 1;
+    }
+    if normal_names != names.len() - root_names {
+        return Err(refuse("ordinary form has a different number of names"));
     }
     let absolute = std::path::absolute(&candidate).map_err(|err| path_io(path, err))?;
     if absolute.as_os_str() != candidate.as_os_str() {
         return Err(refuse("ordinary form does not round-trip"));
     }
     Ok(candidate)
+}
+
+/// Why one name of a verbatim path cannot appear unchanged in an ordinary
+/// path, or `None` when it can. A name ending in `.` or a space is trimmed
+/// by Win32 (and `.` and `..` are among them); a `:` reaches a stream or a
+/// drive; `<>"/\|?*` and control characters are separators, wildcards, or
+/// invalid; a DOS device name reaches the device.
+#[cfg(any(windows, test))]
+fn verbatim_name_problem(name: &[u16]) -> Option<&'static str> {
+    let Some(&last) = name.last() else {
+        return Some("empty path component");
+    };
+    if last == u16::from(b'.') || last == u16::from(b' ') {
+        return Some("path component ends in a dot or a space");
+    }
+    if name.contains(&u16::from(b':')) {
+        return Some("path component contains a colon");
+    }
+    let special = |unit: u16| unit < 0x20 || br#"<>"/\|?*"#.iter().any(|b| unit == u16::from(*b));
+    if name.iter().any(|unit| special(*unit)) {
+        return Some("path component contains a character Win32 file names cannot hold");
+    }
+    if is_reserved_dos_name(&String::from_utf16_lossy(name)) {
+        return Some("path component is a DOS device name");
+    }
+    None
 }
 
 fn path_io(path: &Path, source: io::Error) -> SecureFileError {
@@ -1198,6 +1281,21 @@ fn is_unc_path(path: &Path) -> bool {
 #[cfg(any(windows, test))]
 fn is_network_location(final_path: &Path, remote_protocol: bool) -> bool {
     remote_protocol || is_unc_path(final_path)
+}
+
+/// [`is_network_location`] with both inputs fetched on demand. A remote
+/// protocol answers the question, so the final path is not asked for: on a
+/// share that allows traversal but not listing of a parent, that query can
+/// fail even though the location is known to be remote.
+#[cfg(any(windows, test))]
+fn network_location_lazily<E>(
+    remote_protocol: impl FnOnce() -> Result<bool, E>,
+    final_path: impl FnOnce() -> Result<PathBuf, E>,
+) -> Result<bool, E> {
+    if remote_protocol()? {
+        return Ok(true);
+    }
+    Ok(is_network_location(&final_path()?, false))
 }
 
 /// Whether one path component is a DOS device name (`CON`, `NUL`, `COM1`,
@@ -2222,7 +2320,7 @@ mod win {
     const PIN_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
 
     pub(super) fn pin_directory(path: &Path) -> Result<PinnedDirectory, SecureFileError> {
-        pin_chain(path, PIN_SHARE)
+        pin_chain(path, PIN_SHARE, PIN_SHARE)
     }
 
     /// Test-only pin whose leaf handle also shares delete, so a test can
@@ -2233,10 +2331,34 @@ mod win {
     pub(super) fn pin_directory_with_unlocked_leaf(
         path: &Path,
     ) -> Result<PinnedDirectory, SecureFileError> {
-        pin_chain(path, PIN_SHARE | FILE_SHARE_DELETE)
+        pin_chain(path, PIN_SHARE | FILE_SHARE_DELETE, PIN_SHARE)
     }
 
-    fn pin_chain(path: &Path, leaf_share: u32) -> Result<PinnedDirectory, SecureFileError> {
+    /// Test-only pin that holds the chain of `opened` but reports `reported`
+    /// as its path, without locking any name. It stands for the state after
+    /// a parent lock was lost: a parent was renamed and something else took
+    /// its name, while the held handles still name the original objects.
+    /// NTFS refuses to rename a directory with open handles below it, so a
+    /// test cannot reach that state by renaming. Both paths must have the
+    /// same number of levels.
+    #[cfg(test)]
+    pub(super) fn pin_directory_reporting(
+        opened: &Path,
+        reported: &Path,
+    ) -> Result<PinnedDirectory, SecureFileError> {
+        let share = PIN_SHARE | FILE_SHARE_DELETE;
+        let mut pinned = pin_chain(opened, share, share)?;
+        let reported = std::path::absolute(reported).map_err(|err| path_io(reported, err))?;
+        assert_eq!(pin_stages(&reported).len(), pinned.files.len());
+        pinned.path = reported;
+        Ok(pinned)
+    }
+
+    fn pin_chain(
+        path: &Path,
+        leaf_share: u32,
+        ancestor_share: u32,
+    ) -> Result<PinnedDirectory, SecureFileError> {
         let absolute = std::path::absolute(path).map_err(|err| path_io(path, err))?;
         let stages = pin_stages(&absolute);
         if stages.is_empty() {
@@ -2254,7 +2376,7 @@ mod win {
             let share = if index == leaf_index {
                 leaf_share
             } else {
-                PIN_SHARE
+                ancestor_share
             };
             let opened = create_file(
                 &stage,
@@ -2267,6 +2389,12 @@ mod win {
             let file = opened.into_file();
             let (attrs, tag) =
                 attributes_and_tag(file.as_raw_handle()).map_err(|err| path_io(&stage, err))?;
+            // Only symlinks and mount points are refused here, which keeps
+            // `pin_directory` as it was. `verify_pinned_leaf` refuses every
+            // name-surrogate tag, so a level with another one (a WSL
+            // symlink, a container or silo link) pins but fails that
+            // recheck. The Windows working-directory entry point that will
+            // call the recheck is planned to use the wide test here too.
             if is_link_reparse_tag(tag) {
                 pinned.files.push(file);
                 return Err(eloop(&stage));
@@ -2424,33 +2552,47 @@ mod win {
         expected: &WindowsFileId,
     ) -> Result<(), SecureFileError> {
         let path = pinned.path();
-        let held = file_id_info(pinned.fd()?).map_err(|err| path_io(path, err))?;
-        if held != *expected {
+        let held_leaf = file_id_info(pinned.fd()?).map_err(|err| path_io(path, err))?;
+        if held_leaf != *expected {
             return Err(identity_changed(path));
         }
-        // Attribute-only access with full sharing never conflicts with the
-        // pinned handles and never takes a lock of its own.
-        let reopened = create_file(
-            path,
-            FILE_READ_ATTRIBUTES,
-            SHARE_ALL,
-            OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-        )
-        .map_err(|err| path_io(path, err))?
-        .into_file();
-        let (attrs, tag) =
-            attributes_and_tag(reopened.as_raw_handle()).map_err(|err| path_io(path, err))?;
-        if is_name_surrogate_reparse_tag(tag) {
-            return Err(eloop(path));
-        }
-        if attrs & super::FILE_ATTRIBUTE_DIRECTORY == 0 {
-            return Err(enotdir(path));
-        }
-        let found = file_id_info(&reopened).map_err(|err| path_io(path, err))?;
-        if found != *expected {
+        // `pin_chain` opened exactly these stages, in this order.
+        let stages = pin_stages(path);
+        if stages.len() != pinned.files.len() {
             return Err(identity_changed(path));
         }
+        // Root first: by the time a level is opened by its full path, every
+        // level above it has just been found to be the held, non-link
+        // directory. `FILE_FLAG_OPEN_REPARSE_POINT` only applies to the last
+        // component of each open, which is the level being checked.
+        for (stage, held) in stages.iter().zip(&pinned.files) {
+            let held_id = file_id_info(held).map_err(|err| path_io(stage, err))?;
+            // Attribute-only access with full sharing never conflicts with
+            // the pinned handles and never takes a lock of its own.
+            let reopened = create_file(
+                stage,
+                FILE_READ_ATTRIBUTES,
+                SHARE_ALL,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            )
+            .map_err(|err| path_io(stage, err))?
+            .into_file();
+            let (attrs, tag) =
+                attributes_and_tag(reopened.as_raw_handle()).map_err(|err| path_io(stage, err))?;
+            if is_name_surrogate_reparse_tag(tag) {
+                return Err(eloop(stage));
+            }
+            if attrs & super::FILE_ATTRIBUTE_DIRECTORY == 0 {
+                return Err(enotdir(stage));
+            }
+            let found = file_id_info(&reopened).map_err(|err| path_io(stage, err))?;
+            if found != held_id {
+                return Err(identity_changed(stage));
+            }
+        }
+        // The last stage is the leaf: its reopened identity equals the held
+        // leaf identity, which equals `expected`.
         Ok(())
     }
 
@@ -3297,6 +3439,73 @@ mod tests {
         }
     }
 
+    /// A remote protocol answers "network location" without asking for the
+    /// final path, so a final-path failure cannot turn a known remote
+    /// location into an error. A local handle still needs the final path, and
+    /// its failure is reported.
+    #[test]
+    fn network_location_skips_the_final_path_when_remote() {
+        let denied = || -> Result<PathBuf, &'static str> { Err("final path denied") };
+        assert_eq!(network_location_lazily(|| Ok(true), denied), Ok(true));
+        assert_eq!(
+            network_location_lazily(|| Ok(false), denied),
+            Err("final path denied")
+        );
+        assert_eq!(
+            network_location_lazily(|| Err("remote query failed"), denied),
+            Err("remote query failed")
+        );
+        let unc = || Ok::<_, &'static str>(PathBuf::from(r"\\?\UNC\server\share\dir"));
+        assert_eq!(network_location_lazily(|| Ok(false), unc), Ok(true));
+        let local = || Ok::<_, &'static str>(PathBuf::from(r"\\?\C:\dir"));
+        assert_eq!(network_location_lazily(|| Ok(false), local), Ok(false));
+    }
+
+    /// Names a verbatim path may hold but an ordinary path would trim,
+    /// reinterpret, or redirect. Platform-neutral: it works on UTF-16 units.
+    #[test]
+    fn verbatim_name_problem_table() {
+        let check = |name: &str| verbatim_name_problem(&name.encode_utf16().collect::<Vec<_>>());
+        for ok in [
+            "dir",
+            "a.b",
+            "server",
+            "share$",
+            ".hidden",
+            "name with space",
+            "目录",
+        ] {
+            assert_eq!(check(ok), None, "{ok:?}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "name.",
+            "name ",
+            "dir. ",
+            "?",
+            "a?b",
+            "a*b",
+            "a<b",
+            "a>b",
+            "a\"b",
+            "a|b",
+            "a/b",
+            "a\\b",
+            "a\u{1}b",
+            "share:stream",
+            "C:",
+            "CON",
+            "nul.txt",
+            "COM1",
+            "LPT\u{b9}",
+            "conin$",
+        ] {
+            assert!(check(bad).is_some(), "{bad:?}");
+        }
+    }
+
     /// UNC paths in both spellings are network locations; drive, device, and
     /// volume-GUID paths are not, unless the handle reported a remote protocol.
     #[test]
@@ -3488,11 +3697,14 @@ mod tests {
         let long_tail = ["a".repeat(100), "b".repeat(100), "c".repeat(100)].join(r"\");
         let long_verbatim = format!(r"\\?\C:\{long_tail}");
         let long_ordinary = format!(r"C:\{long_tail}");
-        let ok: [(&str, &str); 5] = [
+        let ok: [(&str, &str); 8] = [
             (r"\\?\C:\Users\dev\repo", r"C:\Users\dev\repo"),
             (r"\\?\C:\", r"C:\"),
             (r"\\?\d:\work", r"d:\work"),
+            (r"\\?\C:\a.b\.hidden\c d", r"C:\a.b\.hidden\c d"),
             (r"\\?\UNC\server\share\dir", r"\\server\share\dir"),
+            (r"\\?\unc\server\share$\dir", r"\\server\share$\dir"),
+            (r"\\?\UNC\server\share\", r"\\server\share\"),
             (&long_verbatim, &long_ordinary),
         ];
         for (input, want) in ok {
@@ -3518,6 +3730,61 @@ mod tests {
             let err = ordinary_path_from_verbatim(Path::new(bad)).unwrap_err();
             assert_kind(&err, std::io::ErrorKind::InvalidInput);
         }
+    }
+
+    /// Inputs that an earlier version let through because it only checked
+    /// `Component::Normal` names and relied on the `std::path::absolute`
+    /// round trip. Every one must be refused with `InvalidInput`; the
+    /// assertion lists all that were not.
+    #[cfg(windows)]
+    #[test]
+    fn windows_ordinary_path_from_verbatim_refuses_prefix_and_trailing_bypasses() {
+        let refused = [
+            // A `\\?\UNC\` tail that forms another verbatim or device prefix.
+            r"\\?\UNC\?\GLOBALROOT\Device\HarddiskVolume1\work",
+            r"\\?\UNC\?\Volume{00000000-0000-0000-0000-000000000000}\dir",
+            r"\\?\UNC\.\PhysicalDrive0",
+            r"\\?\UNC\.\C:\dir",
+            r"\\?\UNC\?\C:\dir\..\x",
+            r"\\?\UNC\?\C:\dir\name.",
+            // Server and share must be present and well formed.
+            r"\\?\UNC\server\share:stream\dir",
+            r"\\?\UNC\server",
+            r"\\?\UNC\server\",
+            r"\\?\UNC\server\share",
+            r"\\?\UNC\\share\dir",
+            r"\\?\UNC\server\\dir",
+            r"\\?\UNC\server.\share\dir",
+            r"\\?\UNC\server \share\dir",
+            r"\\?\UNC\server\share.\dir",
+            r"\\?\UNC\server\share \dir",
+            r"\\?\UNC\CON\share\dir",
+            r"\\?\UNC\server\NUL\dir",
+            r"\\?\UNC\server\share\dir.\sub",
+            // Trailing dot or space before a separator, or before a final one.
+            r"\\?\C:\dir.\sub",
+            r"\\?\C:\dir \sub",
+            r"\\?\C:\dir\name.\",
+            r"\\?\C:\dir\name \",
+            // Empty, separator-like, or wildcard components.
+            r"\\?\C:\dir\\sub",
+            r"\\?\C:\dir\a/b",
+            r"\\?\C:\dir\a?b",
+            r"\\?\C:\dir\a*b",
+        ];
+        let accepted: Vec<String> = refused
+            .iter()
+            .filter_map(
+                |input| match ordinary_path_from_verbatim(Path::new(input)) {
+                    Ok(got) => Some(format!("{input} -> Ok({})", got.display())),
+                    Err(err) if err.io_kind() != Some(std::io::ErrorKind::InvalidInput) => {
+                        Some(format!("{input} -> wrong error kind: {err}"))
+                    }
+                    Err(_) => None,
+                },
+            )
+            .collect();
+        assert!(accepted.is_empty(), "not refused:\n{}", accepted.join("\n"));
     }
 
     /// The temp volume reports a file-system name, and a local directory is
@@ -3599,7 +3866,47 @@ mod tests {
         assert_kind(&err, filesystem_loop_kind());
     }
 
-    /// The production pin keeps the leaf locked: the rename the two tests
+    /// A parent was moved to `moved_parent` and a junction to it took the
+    /// name `parent`; the held handles still name the original parent and
+    /// leaf (test-only pin). Following the junction reaches the frozen leaf,
+    /// so reopening only the full path finds nothing wrong. The recheck must
+    /// open every level without following it and refuse at the junction.
+    #[cfg(windows)]
+    #[test]
+    fn windows_verify_leaf_fails_when_a_parent_becomes_a_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        let moved = dir.path().join("moved_parent");
+        let original_leaf = moved.join("work");
+        fs::create_dir_all(&original_leaf).unwrap();
+        let parent = dir.path().join("parent");
+        create_junction(&parent, &moved);
+        let leaf = parent.join("work");
+
+        let pinned = win::pin_directory_reporting(&original_leaf, &leaf).unwrap();
+        let frozen = file_id_info(pinned.fd().unwrap()).unwrap();
+        assert_eq!(
+            file_id_info(&open_dir_following(&leaf)).unwrap(),
+            frozen,
+            "following the parent junction reaches the original leaf"
+        );
+        let err = pinned.verify_leaf(&frozen).unwrap_err();
+        assert_kind(&err, filesystem_loop_kind());
+    }
+
+    /// The same chain with no junction passes, so the refusal above comes
+    /// from the junction and not from the test-only constructor.
+    #[cfg(windows)]
+    #[test]
+    fn windows_verify_leaf_passes_on_the_reporting_pin_when_paths_agree() {
+        let dir = tempfile::tempdir().unwrap();
+        let leaf = dir.path().join("parent").join("work");
+        fs::create_dir_all(&leaf).unwrap();
+        let pinned = win::pin_directory_reporting(&leaf, &leaf).unwrap();
+        let frozen = file_id_info(pinned.fd().unwrap()).unwrap();
+        pinned.verify_leaf(&frozen).unwrap();
+    }
+
+    /// The production pin keeps the leaf locked: the rename the leaf tests
     /// above rely on is refused, so they really needed the test-only pin.
     #[cfg(windows)]
     #[test]
