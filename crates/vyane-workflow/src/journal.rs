@@ -1076,6 +1076,54 @@ mod tests {
         );
     }
 
+    /// An on-access scanner can hold a freshly published journal without
+    /// delete sharing for longer than the replace retry window. Outside the
+    /// test suite, a standalone loop of the same create, fsync, close and
+    /// rename steps saw such holds last 0.3 s to 1.2 s; inside the parallel
+    /// suite they reached past 10 s. The holder is a kernel-mode opener:
+    /// `FileProcessIdsUsingFileInformation` lists only process 0 on the
+    /// destination, never the writing process or another user process.
+    /// While the hold lasts, neither the POSIX-semantics rename nor
+    /// `MoveFileExW` can replace the name; both fail with
+    /// `ERROR_ACCESS_DENIED`. This test stands in for that holder with a
+    /// user-mode handle held for 1.5 s.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "fails today: the replace retry window is about 1 s, shorter \
+                than observed scanner holds; how long to wait is undecided"]
+    fn replace_waits_out_a_hold_longer_than_one_second() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_WRITE: u32 = 0x2;
+
+        let dir = TempDir::new().unwrap();
+        let journal_dir = dir.path().join("journals");
+        let mut journal = journal(ID_A);
+        write_journal_create_atomic(&journal_dir, &mut journal).unwrap();
+        let path = journal_path(&journal_dir, &journal.wf_run_id);
+
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            drop(hold);
+        });
+
+        journal.workflow_name = "updated after a long hold".into();
+        let result = write_journal_atomic(&journal_dir, &mut journal);
+        release.join().unwrap();
+        result.unwrap();
+        assert_eq!(
+            read_journal_for_id(&journal_dir, &journal.wf_run_id)
+                .unwrap()
+                .workflow_name,
+            "updated after a long hold"
+        );
+    }
+
     /// A reader that opens the previous journal the default Rust way (read,
     /// write and delete sharing) and keeps it open longer than any retry
     /// window must not block an update: a POSIX-semantics rename replaces a
