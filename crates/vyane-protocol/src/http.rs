@@ -106,6 +106,15 @@ fn shared_reqwest_client() -> Result<reqwest::Client> {
 
 impl HttpClient {
     pub(crate) fn new(endpoint: Endpoint, options: ClientOptions) -> Result<Self> {
+        // Whitespace-only is a missing endpoint, same as an empty string.
+        // A URL that still has a host after surrounding spaces is stored as
+        // written; the parser accepts those spaces later and this must not
+        // rewrite the configured value.
+        if endpoint.base_url.trim().is_empty() {
+            return Err(VyaneError::config(
+                "direct HTTP target has no endpoint (empty base_url)",
+            ));
+        }
         let client = shared_reqwest_client()?;
 
         Ok(Self {
@@ -824,6 +833,36 @@ mod tests {
         let url =
             join_url("https://api.example.com/v1", "/v1/chat/completions").expect("valid URL");
         assert_eq!(url.as_str(), "https://api.example.com/v1/chat/completions");
+    }
+
+    #[test]
+    fn whitespace_only_base_url_is_rejected_when_the_client_is_built() {
+        for blank in ["", " ", "\t", "\n", " \t\n "] {
+            let error = HttpClient::new(
+                Endpoint {
+                    base_url: blank.to_owned(),
+                    auth: None,
+                },
+                ClientOptions::default(),
+            )
+            .expect_err(blank);
+            assert_eq!(error.kind, ErrorKind::Config);
+            assert_eq!(
+                error.to_string(),
+                "Config: direct HTTP target has no endpoint (empty base_url)"
+            );
+        }
+
+        let padded = " https://example.com ".to_owned();
+        let client = HttpClient::new(
+            Endpoint {
+                base_url: padded.clone(),
+                auth: None,
+            },
+            ClientOptions::default(),
+        )
+        .expect("a URL with surrounding spaces is not a missing endpoint");
+        assert_eq!(client.endpoint.base_url, padded);
     }
 
     #[test]

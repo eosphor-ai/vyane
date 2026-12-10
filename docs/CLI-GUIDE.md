@@ -578,12 +578,14 @@ configuration and environment produces the same report; no retry causes an
 execution. This adds a CLI consumer of existing Rust diagnostics and does not
 claim full configuration-lifecycle or cross-implementation parity.
 
-A provider with an empty `base_url` (no endpoint override) or a profile with an
-empty `model` is accepted when the target is a CLI harness: the CLI then uses
-its own sign-in, endpoint and default model. A direct-HTTP target on such a
-provider, or a `provider/model` failover leg on an empty `base_url`, is
+A provider with an empty or whitespace-only `base_url` (no endpoint override)
+or a profile with an empty `model` is accepted when the target is a CLI
+harness: the CLI then uses its own sign-in, endpoint and default model. The
+stored `base_url` is not trimmed. A direct-HTTP target on such a provider, or
+a `provider/model` failover leg on an empty or whitespace-only `base_url`, is
 reported as `profile_unresolvable` for that profile; the report `status` is
-then `partial` and the command still exits 0. The check is static: `agy`
+then `partial` and the command still exits 0. Resolving that direct-HTTP
+target fails before a request is sent. The check is static: `agy`
 needs an explicit model, so an `agy` profile with an empty model passes here
 and fails at dispatch.
 

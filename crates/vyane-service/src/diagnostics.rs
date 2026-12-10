@@ -1999,6 +1999,65 @@ mod tests {
     }
 
     #[test]
+    fn check_config_treats_whitespace_only_base_url_as_a_missing_endpoint() {
+        for blank in ["   ", "\t", "\n", " \t "] {
+            let loaded = loaded_from_json(
+                json!({
+                    "providers": {
+                        "cli": {
+                            "base_url": blank,
+                            "auth_style": "x_api_key",
+                            "protocol": "anthropic_messages",
+                            "default_model": ""
+                        }
+                    },
+                    "profiles": {
+                        "harness": { "provider": "cli", "harness": "claude-code", "model": "" },
+                        "direct": { "provider": "cli", "model": "named-model" },
+                        "direct-leg": {
+                            "provider": "cli",
+                            "harness": "claude-code",
+                            "failover": ["cli/named-model"]
+                        }
+                    }
+                }),
+                false,
+            );
+            assert_eq!(
+                loaded.config.providers.get("cli").unwrap().base_url,
+                blank,
+                "a whitespace-only base URL is stored unchanged"
+            );
+
+            let report = check_config(&loaded).unwrap();
+            let profile = |name: &str| {
+                report
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.name == name)
+                    .unwrap()
+            };
+            assert!(report.issues.is_empty(), "{blank:?} {:?}", report.issues);
+            assert_eq!(report.status, ConfigCheckStatus::Partial);
+            assert_eq!(profile("harness").status, ProfileCheckStatus::Resolvable);
+            assert!(profile("harness").issue.is_none());
+            for name in ["direct", "direct-leg"] {
+                assert_eq!(
+                    profile(name).status,
+                    ProfileCheckStatus::Unresolvable,
+                    "{blank:?} {name}"
+                );
+                let issue = profile(name).issue.as_ref().unwrap();
+                assert_eq!(issue.code, ConfigIssueCode::ProfileUnresolvable);
+                assert_eq!(issue.message, "profile could not be resolved");
+            }
+            let wire = serde_json::to_string(&report).unwrap();
+            assert!(!wire.contains(blank), "{wire}");
+            assert!(!wire.contains("invalid endpoint"), "{wire}");
+        }
+    }
+
+    #[test]
     fn harness_probe_report_is_path_free_by_default() {
         let report = probe_harness_binaries(false);
         let names: Vec<_> = report.keys().copied().collect();
