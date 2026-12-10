@@ -2760,7 +2760,9 @@ impl TaskFailureSummary {
 /// `~/a`, `~user/a`, `C:\a`, `\a\b`, `\server\share`) and `file://` URLs,
 /// including inside quotes, JSON string values and after a `key=` or
 /// `--flag=` prefix, which is kept. A path with spaces is masked through the
-/// following words while they still look like path segments. This is not a
+/// following words while they still look like path segments. Text after the
+/// character that ends that path is masked again, so a second path in the
+/// same word does not stay visible. This is not a
 /// guarantee that no host detail survives. Control and bidirectional
 /// formatting characters become spaces, whitespace runs collapse, and the
 /// result is cut to [`TASK_FAILURE_MESSAGE_MAX_CHARS`] characters.
@@ -2785,11 +2787,15 @@ pub fn sanitize_failure_message(raw: &str) -> String {
         if open_path && is_path_continuation(word) {
             let end = word.find(PATH_TERMINATORS).unwrap_or(word.len());
             let rest = &word[end..];
-            if !rest.is_empty()
-                && let Some(last) = words.last_mut()
-            {
-                last.push_str(rest);
-                open_path = false;
+            // A terminator ends the spaced path. Whatever follows in this
+            // word can be another path (`...\notes.txt,D:\data\secret.log`),
+            // so mask `rest` instead of appending it raw.
+            if !rest.is_empty() {
+                let (masked_rest, rest_open) = mask_paths_in_word(rest);
+                if let Some(last) = words.last_mut() {
+                    last.push_str(&masked_rest);
+                }
+                open_path = rest_open;
             }
             continue;
         }
@@ -3700,6 +3706,15 @@ mod tests {
             (
                 r#"missing "C:\Program Files\Tool\bin\x.exe": gone"#,
                 r#"missing "[path]": gone"#,
+            ),
+            // A second path in the same word, after the space-containing one.
+            (
+                r"open C:\Users\John Smith\notes.txt,D:\data\secret.log failed",
+                "open [path],[path] failed",
+            ),
+            (
+                r"open C:\Users\John Smith\notes.txt, then w/o stays",
+                "open [path], then w/o stays",
             ),
             // Root-relative Windows and `~user` forms.
             (r"under \Users\u\repo here", "under [path] here"),
