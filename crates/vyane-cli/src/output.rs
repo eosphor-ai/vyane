@@ -3739,6 +3739,14 @@ mod tests {
                 r"open C:\Users\John Smith\notes.txt, then w/o stays",
                 "open [path], then w/o stays",
             ),
+            (
+                r"open C:\Users\John Smith\notes.txt, w/o stays",
+                "open [path], w/o stays",
+            ),
+            (
+                r"open C:\Users\John Smith\notes.txt,D:\data\My Secret\log failed",
+                "open [path],[path] failed",
+            ),
             // Root-relative Windows and `~user` forms.
             (r"under \Users\u\repo here", "under [path] here"),
             ("in ~alice/notes and ~/x", "in [path] and [path]"),
