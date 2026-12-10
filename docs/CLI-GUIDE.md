@@ -600,11 +600,14 @@ with the same rules the adapters use to launch it, and never runs it. With
 ```
 
 `reason` is one of `found`, `forwarding_shim` (a Windows `.cmd`/`.bat` shim
-that unwraps to a direct executable), `batch_wrapper_refused` (a Windows batch
+that unwraps to a direct executable), `vendor_launcher` (a recognized Windows
+vendor `.cmd` launcher such as Cursor CLI unwrapped directly to its bundled
+runtime and entrypoint script), `batch_wrapper_refused` (a Windows batch
 file that would hand task text to `cmd.exe`), `script_wrapper_only` (Windows:
 only a `.ps1`, `.js` or similar wrapper exists, which Vyane never launches),
 `not_executable` (POSIX: no execute bit), `not_found`, `unsupported_platform`
-or `sandbox_unavailable`. Only `found` and `forwarding_shim` are available.
+or `sandbox_unavailable`. Only `found`, `forwarding_shim`, and
+`vendor_launcher` are available.
 Output carries no filesystem path unless `--show-paths` is also given. Without
 `--probe-harnesses` the output is unchanged.
 

@@ -14,7 +14,8 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use vyane_core::binaries::{
-    IS_WINDOWS, has_path_separator, launch_argv, resolve_executable_path, which,
+    IS_WINDOWS, LaunchKind, has_path_separator, resolve_executable_path, resolve_launch_with_path,
+    which,
 };
 
 /// Named CLI harnesses and the program name each adapter launches by default.
@@ -49,6 +50,9 @@ pub enum BinaryProbeReason {
     Found,
     /// A Windows `.cmd`/`.bat` shim that unwraps to a direct executable.
     ForwardingShim,
+    /// A recognized Windows vendor `.cmd` launcher (such as Cursor CLI)
+    /// unwrapped directly to its bundled runtime executable and fixed script.
+    VendorLauncher,
     /// A Windows `.cmd`/`.bat` file that cannot be unwrapped. Launching it
     /// would hand task text to `cmd.exe`, so Vyane refuses such arguments.
     BatchWrapperRefused,
@@ -72,6 +76,7 @@ impl BinaryProbeReason {
         match self {
             Self::Found => "found",
             Self::ForwardingShim => "forwarding_shim",
+            Self::VendorLauncher => "vendor_launcher",
             Self::BatchWrapperRefused => "batch_wrapper_refused",
             Self::ScriptWrapperOnly => "script_wrapper_only",
             Self::NotExecutable => "not_executable",
@@ -84,7 +89,10 @@ impl BinaryProbeReason {
     /// Whether this outcome means the adapter can launch the binary.
     #[must_use]
     pub const fn available(self) -> bool {
-        matches!(self, Self::Found | Self::ForwardingShim)
+        matches!(
+            self,
+            Self::Found | Self::ForwardingShim | Self::VendorLauncher
+        )
     }
 }
 
@@ -172,16 +180,18 @@ pub fn probe_binary_with(bin: &str, path: Option<&OsStr>) -> BinaryProbe {
         found.to_string_lossy().into_owned(),
         PROBE_UNSAFE_ARGUMENT.to_owned(),
     ];
-    match launch_argv(&argv) {
-        Ok(launched)
-            if launched
-                .first()
-                .is_some_and(|p| !is_batch_path(Path::new(p))) =>
-        {
+    match resolve_launch_with_path(&argv, search) {
+        Ok(plan) if !is_batch_path(Path::new(&plan.program)) => {
+            let reason = match plan.kind {
+                LaunchKind::VendorLauncher => BinaryProbeReason::VendorLauncher,
+                LaunchKind::Direct | LaunchKind::ForwardingShim => {
+                    BinaryProbeReason::ForwardingShim
+                }
+            };
             BinaryProbe {
-                reason: BinaryProbeReason::ForwardingShim,
+                reason,
                 path: Some(found),
-                target: launched.first().map(PathBuf::from),
+                target: Some(PathBuf::from(plan.program)),
             }
         }
         _ => BinaryProbe::reason(BinaryProbeReason::BatchWrapperRefused, Some(found)),
@@ -490,6 +500,106 @@ mod tests {
         assert!(!probe.available());
 
         assert!(!marker.exists(), "the probe executed a candidate");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn probe_cursor_vendor_launcher_reports_vendor_launcher_without_executing() {
+        use std::path::PathBuf;
+        use std::sync::OnceLock;
+
+        const CURSOR_CMD: &str = concat!(
+            "@echo off\r\n",
+            "rem cursor-agent-promote-staged\r\n",
+            "if exist \"%~dp0versions\\promote-staged.cmd\" call \"%~dp0versions\\promote-staged.cmd\"\r\n",
+            "if errorlevel 1 exit /b 1\r\n",
+            "@echo off\n",
+            "setlocal enabledelayedexpansion\n",
+            "set \"CURSOR_INVOKED_AS=%~nx0\"\n",
+            "\n",
+            "REM Get the directory of this script\n",
+            "set \"SCRIPT_DIR=%~dp0\"\n",
+            "REM Remove trailing backslash\n",
+            "if \"%SCRIPT_DIR:~-1%\"==\"\\\" set \"SCRIPT_DIR=%SCRIPT_DIR:~0,-1%\"\n",
+            "\n",
+            "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%SCRIPT_DIR%\\cursor-agent.ps1\" %*\n",
+        );
+
+        fn compiled_stub_exe() -> &'static Path {
+            static STUB: OnceLock<PathBuf> = OnceLock::new();
+            STUB.get_or_init(|| {
+                let dir = std::env::temp_dir()
+                    .join(format!("vyane-probe-cursor-stub-{}", std::process::id()));
+                fs::create_dir_all(&dir).unwrap();
+                let src = dir.join("stub.rs");
+                fs::write(&src, "fn main() { std::process::exit(42); }\n").unwrap();
+                let exe = dir.join("stub.exe");
+                let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+                let status = std::process::Command::new(rustc)
+                    .args(["--edition", "2021", "-o"])
+                    .arg(&exe)
+                    .arg(&src)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "rustc failed to build probe stub.exe");
+                exe
+            })
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let marker = root.join("probe-executed");
+        let cmd_path = root.join("cursor-agent.cmd");
+        fs::write(&cmd_path, CURSOR_CMD).unwrap();
+        fs::write(
+            root.join("cursor-agent.ps1"),
+            format!(
+                "Set-Content -LiteralPath '{}' -Value ps1\r\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+
+        let versions = root.join("versions");
+        let old_ver = versions.join("2026.10.22-27dcf5f");
+        let latest_ver = versions.join("2026.12.04-3564be9");
+        fs::create_dir_all(&old_ver).unwrap();
+        fs::create_dir_all(&latest_ver).unwrap();
+        fs::write(
+            versions.join("promote-staged.cmd"),
+            format!("@echo promote>\"{}\"\r\n", marker.display()),
+        )
+        .unwrap();
+        fs::copy(compiled_stub_exe(), old_ver.join("node.exe")).unwrap();
+        fs::write(old_ver.join("index.js"), b"// old").unwrap();
+        let expected_node = latest_ver.join("node.exe");
+        fs::copy(compiled_stub_exe(), &expected_node).unwrap();
+        fs::write(latest_ver.join("index.js"), b"// latest").unwrap();
+
+        let path_os = OsString::from(root);
+        let probe = probe_binary_with("cursor-agent", Some(&path_os));
+        assert_eq!(probe.reason, BinaryProbeReason::VendorLauncher);
+        assert_eq!(probe.reason.as_str(), "vendor_launcher");
+        assert!(probe.available());
+        assert_eq!(probe.path.as_deref(), Some(cmd_path.as_path()));
+        assert_eq!(
+            probe
+                .target
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_ascii_lowercase()),
+            Some(expected_node.to_string_lossy().to_ascii_lowercase())
+        );
+        assert!(
+            !marker.exists(),
+            "probe must not execute launcher or node.exe"
+        );
+
+        // Modifying the `.cmd` template falls back safely to `batch_wrapper_refused`.
+        fs::write(&cmd_path, format!("{CURSOR_CMD}echo extra\r\n")).unwrap();
+        let refused = probe_binary_with("cursor-agent", Some(&path_os));
+        assert_eq!(refused.reason, BinaryProbeReason::BatchWrapperRefused);
+        assert!(!refused.available());
+        assert!(!marker.exists());
     }
 
     #[cfg(not(target_os = "linux"))]

@@ -2012,7 +2012,10 @@ mod tests {
             assert!(check.path.is_none() && check.target.is_none());
             assert_eq!(
                 check.available,
-                matches!(check.reason, "found" | "forwarding_shim")
+                matches!(
+                    check.reason,
+                    "found" | "forwarding_shim" | "vendor_launcher"
+                )
             );
         }
         let wire = serde_json::to_value(&report).unwrap();

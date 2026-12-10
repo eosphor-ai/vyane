@@ -483,6 +483,96 @@ fn init_detect_harnesses_without_pool_harness_has_no_default_profile() {
     assert!(!marker(root).exists());
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_check_probe_harnesses_reports_cursor_vendor_launcher_without_paths_by_default() {
+    const CURSOR_CMD: &str = concat!(
+        "@echo off\r\n",
+        "rem cursor-agent-promote-staged\r\n",
+        "if exist \"%~dp0versions\\promote-staged.cmd\" call \"%~dp0versions\\promote-staged.cmd\"\r\n",
+        "if errorlevel 1 exit /b 1\r\n",
+        "@echo off\n",
+        "setlocal enabledelayedexpansion\n",
+        "set \"CURSOR_INVOKED_AS=%~nx0\"\n",
+        "\n",
+        "REM Get the directory of this script\n",
+        "set \"SCRIPT_DIR=%~dp0\"\n",
+        "REM Remove trailing backslash\n",
+        "if \"%SCRIPT_DIR:~-1%\"==\"\\\" set \"SCRIPT_DIR=%SCRIPT_DIR:~0,-1%\"\n",
+        "\n",
+        "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%SCRIPT_DIR%\\cursor-agent.ps1\" %*\n",
+    );
+
+    let root = common::private_tempdir();
+    let root = root.path();
+    let bin = root.join("bin");
+    let ver = bin.join("versions").join("2026.12.04-3564be9");
+    fs::create_dir_all(&ver).unwrap();
+
+    let marker = marker(root);
+    let cmd_path = bin.join("cursor-agent.cmd");
+    let node_path = ver.join("node.exe");
+    fs::write(&cmd_path, CURSOR_CMD).unwrap();
+    fs::write(
+        bin.join("versions").join("promote-staged.cmd"),
+        format!("@echo invoked>\"{}\"\r\n", marker.display()),
+    )
+    .unwrap();
+    fs::write(
+        bin.join("cursor-agent.ps1"),
+        format!(
+            "Set-Content -LiteralPath '{}' -Value invoked\r\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::write(&node_path, b"MZ-fake-cursor-node-binary").unwrap();
+    fs::write(ver.join("index.js"), b"// placeholder index.js\n").unwrap();
+
+    let config = root.join("config.toml");
+    fs::write(&config, STATIC_CONFIG).unwrap();
+    let config = config.to_str().unwrap();
+
+    let probed_text = stdout(
+        &run(
+            root,
+            &["--config", config, "check", "--json", "--probe-harnesses"],
+        ),
+        0,
+    );
+    let probed: Value = serde_json::from_str(&probed_text).unwrap();
+    assert_no_absolute_paths(&probed, root);
+    assert_eq!(
+        probed["harnesses"]["cursor-cli"],
+        json!({ "available": true, "reason": "vendor_launcher" })
+    );
+
+    let shown: Value = serde_json::from_str(&stdout(
+        &run(
+            root,
+            &[
+                "--config",
+                config,
+                "check",
+                "--json",
+                "--probe-harnesses",
+                "--show-paths",
+            ],
+        ),
+        0,
+    ))
+    .unwrap();
+    assert!(same_file(
+        shown["harnesses"]["cursor-cli"]["path"].as_str().unwrap(),
+        &cmd_path,
+    ));
+    assert!(same_file(
+        shown["harnesses"]["cursor-cli"]["target"].as_str().unwrap(),
+        &node_path,
+    ));
+    assert!(!marker.exists(), "probe must never execute Cursor launcher");
+}
+
 #[test]
 fn init_detect_harnesses_fails_without_any_usable_cli() {
     let root = common::private_tempdir();

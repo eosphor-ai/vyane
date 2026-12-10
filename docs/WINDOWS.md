@@ -242,6 +242,24 @@ CLI contracts. The platform split in source is:
   FAT/exFAT or some SMB shares.
 - `EnvPolicy` matches Windows variable names ASCII-case-insensitively. POSIX
   matching stays case-sensitive.
+- `CursorCliHarness` (still explicit-only behind `--allow-explicit-harness` and
+  excluded from default pools, `auto`, failover, and broadcast) launches Cursor
+  CLI directly without `cmd.exe` or `powershell.exe` when `cursor-agent.cmd` or
+  `agent.cmd` matches one of the two built-in Cursor launcher templates
+  line-for-line (capped at 4 KiB after CRLF/LF normalization and stripping
+  blank and `REM`/`rem` lines). `vyane_core::binaries::resolve_launch_with_path`
+  then resolves `<launcher-dir>\node.exe` + `index.js` or the unique
+  latest-date `<launcher-dir>\versions\<version>\node.exe` + `index.js`
+  (matching `cursor-agent.ps1`'s regex and `Parse-VersionString` date key, and
+  refusing ties, directories, and symlinks/junctions), prepends `<index.js>`
+  ahead of the adapter flags, and injects `CURSOR_INVOKED_AS` through
+  `EnvPolicy` (`NODE_COMPILE_CACHE` is not synthesized). Probes report
+  `reason: "vendor_launcher"` (`available: true`), keeping paths omitted unless
+  `--show-paths` is passed. `versions\promote-staged.cmd` is intentionally not
+  executed, so staged Cursor self-updates are not promoted when Vyane probes or
+  launches Cursor CLI. If a future Cursor update changes the `.cmd` launcher
+  text (or layout), template matching fails closed and probing safely falls
+  back to `batch_wrapper_refused` until the built-in template is updated.
 - `vyane liveness sandbox-orphans` reads a procfs tree. Without an explicit
   `--proc-root` on a non-Linux host, `scan_codex_sandbox_orphans` returns
   `proc_unavailable`. It does not list or stop Windows job descendants.
