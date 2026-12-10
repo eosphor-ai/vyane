@@ -2818,7 +2818,7 @@ pub fn sanitize_failure_message(raw: &str) -> String {
 /// Characters that end a path inside a word (quotes, brackets, separators).
 const PATH_TERMINATORS: &[char] = &['"', '\'', '`', ')', ']', '>', '}', ',', ';', '|'];
 /// Characters after which a path may start inside a word.
-const PATH_LEADERS: &[char] = &['"', '\'', '`', '(', '[', '<', '{', '=', ':', ','];
+const PATH_LEADERS: &[char] = &['"', '\'', '`', '(', '[', '<', '{', '=', ':', ',', ';', '|'];
 
 fn is_bidi_control(ch: char) -> bool {
     matches!(
@@ -2897,9 +2897,13 @@ const BACKSLASH: char = '\\';
 const PATH_SEPARATORS: [char; 2] = ['/', BACKSLASH];
 
 /// Whether `word` reads as the next segment of a path that contained a space.
+///
+/// Only the text before a [`PATH_TERMINATORS`] character is inspected. A
+/// `://` after that terminator belongs to the next segment
+/// (`notes.txt,file://...`) and must not hide the path prefix.
 fn is_path_continuation(word: &str) -> bool {
     let segment = &word[..word.find(PATH_TERMINATORS).unwrap_or(word.len())];
-    !word.contains("://") && segment.contains(PATH_SEPARATORS)
+    !segment.contains("://") && segment.contains(PATH_SEPARATORS)
 }
 
 #[cfg(test)]
@@ -3718,6 +3722,18 @@ mod tests {
             (
                 r"open C:\Users\John Smith\notes.txt,D:\data\secret.log failed",
                 "open [path],[path] failed",
+            ),
+            (
+                r"open C:\Users\John Smith\notes.txt,file:///home/alice/secret.log failed",
+                "open [path],[path] failed",
+            ),
+            (
+                r"open C:\Users\John Smith\notes.txt;D:\data\secret.log failed",
+                "open [path];[path] failed",
+            ),
+            (
+                r"open C:\Users\John Smith\notes.txt|D:\data\secret.log failed",
+                "open [path]|[path] failed",
             ),
             (
                 r"open C:\Users\John Smith\notes.txt, then w/o stays",
