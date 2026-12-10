@@ -603,7 +603,9 @@ with the same rules the adapters use to launch it, and never runs it. With
 that unwraps to a direct executable), `vendor_launcher` (a recognized Windows
 vendor `.cmd` launcher such as Cursor CLI unwrapped directly to its bundled
 runtime and entrypoint script), `batch_wrapper_refused` (a Windows batch
-file that would hand task text to `cmd.exe`), `script_wrapper_only` (Windows:
+file that cannot be unwrapped—including a vendor `.cmd` launcher whose
+installation directory cannot resolve a unique valid runtime target—and would
+otherwise hand task text to `cmd.exe`), `script_wrapper_only` (Windows:
 only a `.ps1`, `.js` or similar wrapper exists, which Vyane never launches),
 `not_executable` (POSIX: no execute bit), `not_found`, `unsupported_platform`
 or `sandbox_unavailable`. Only `found`, `forwarding_shim`, and

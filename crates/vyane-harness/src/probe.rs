@@ -7,8 +7,9 @@
 //!
 //! [`probe_harness`] and [`probe_binary`] give the same answer with a closed
 //! reason. They apply the launch rules too: on Windows a `.cmd`/`.bat` file
-//! only counts when [`vyane_core::binaries::launch_argv`] can unwrap it to a
-//! direct executable for any argument. They never execute the file they find.
+//! only counts when [`vyane_core::binaries::resolve_launch_with_path`] can
+//! unwrap it to a direct executable for any argument. They never execute the
+//! file they find.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -599,6 +600,42 @@ mod tests {
         let refused = probe_binary_with("cursor-agent", Some(&path_os));
         assert_eq!(refused.reason, BinaryProbeReason::BatchWrapperRefused);
         assert!(!refused.available());
+        assert!(!marker.exists());
+
+        // Restore valid `.cmd` template: same-day timestamped builds resolve to the
+        // unique latest `HH-MM-SS`, while an empty or tied `versions\` directory
+        // falls back safely to `batch_wrapper_refused`.
+        fs::write(&cmd_path, CURSOR_CMD).unwrap();
+        let same_day_early = versions.join("2026.12.04-08-00-00-1111111");
+        let same_day_late = versions.join("2026.12.04-19-30-15-3564BE9");
+        fs::remove_dir_all(&latest_ver).unwrap();
+        fs::create_dir_all(&same_day_early).unwrap();
+        fs::create_dir_all(&same_day_late).unwrap();
+        fs::copy(compiled_stub_exe(), same_day_early.join("node.exe")).unwrap();
+        fs::write(same_day_early.join("index.js"), b"// early").unwrap();
+        let late_node = same_day_late.join("node.exe");
+        fs::copy(compiled_stub_exe(), &late_node).unwrap();
+        fs::write(same_day_late.join("index.js"), b"// late").unwrap();
+
+        let probe_same_day = probe_binary_with("cursor-agent", Some(&path_os));
+        assert_eq!(probe_same_day.reason, BinaryProbeReason::VendorLauncher);
+        assert_eq!(
+            probe_same_day
+                .target
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_ascii_lowercase()),
+            Some(late_node.to_string_lossy().to_ascii_lowercase())
+        );
+
+        fs::remove_dir_all(&old_ver).unwrap();
+        fs::remove_dir_all(&same_day_early).unwrap();
+        fs::remove_dir_all(&same_day_late).unwrap();
+        let probe_no_valid = probe_binary_with("cursor-agent", Some(&path_os));
+        assert_eq!(
+            probe_no_valid.reason,
+            BinaryProbeReason::BatchWrapperRefused
+        );
+        assert!(!probe_no_valid.available());
         assert!(!marker.exists());
     }
 

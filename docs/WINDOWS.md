@@ -244,22 +244,35 @@ CLI contracts. The platform split in source is:
   matching stays case-sensitive.
 - `CursorCliHarness` (still explicit-only behind `--allow-explicit-harness` and
   excluded from default pools, `auto`, failover, and broadcast) launches Cursor
-  CLI directly without `cmd.exe` or `powershell.exe` when `cursor-agent.cmd` or
-  `agent.cmd` matches one of the two built-in Cursor launcher templates
-  line-for-line (capped at 4 KiB after CRLF/LF normalization and stripping
-  blank and `REM`/`rem` lines). `vyane_core::binaries::resolve_launch_with_path`
-  then resolves `<launcher-dir>\node.exe` + `index.js` or the unique
-  latest-date `<launcher-dir>\versions\<version>\node.exe` + `index.js`
-  (matching `cursor-agent.ps1`'s regex and `Parse-VersionString` date key, and
-  refusing ties, directories, and symlinks/junctions), prepends `<index.js>`
-  ahead of the adapter flags, and injects `CURSOR_INVOKED_AS` through
-  `EnvPolicy` (`NODE_COMPILE_CACHE` is not synthesized). Probes report
-  `reason: "vendor_launcher"` (`available: true`), keeping paths omitted unless
-  `--show-paths` is passed. `versions\promote-staged.cmd` is intentionally not
-  executed, so staged Cursor self-updates are not promoted when Vyane probes or
-  launches Cursor CLI. If a future Cursor update changes the `.cmd` launcher
-  text (or layout), template matching fails closed and probing safely falls
-  back to `batch_wrapper_refused` until the built-in template is updated.
+  CLI directly without `cmd.exe` or `powershell.exe` when the raw
+  `cursor-agent.cmd` or `agent.cmd` file is at most 4 KiB and, after CRLF/LF
+  normalization and stripping blank and `REM`/`rem` lines, matches one of the
+  two built-in Cursor launcher templates line-for-line. Only `CursorCliHarness`
+  (and harness binary probing) takes this `vyane_core::binaries::resolve_launch`
+  vendor-launcher path; generic `vyane_core::binaries::launch_argv` callers
+  (other CLI harnesses and `vyane-goal` `cmd:` acceptance commands) never unwrap
+  vendor launchers and retain standard unwrappable-batch rules. When matched,
+  `resolve_launch_with_path` resolves `<launcher-dir>\node.exe` + `index.js` or
+  the unique latest `<launcher-dir>\versions\<version>\node.exe` + `index.js`:
+  it matches `cursor-agent.ps1`'s version regex with ASCII case-insensitive hex
+  commit hashes, orders primarily by `Parse-VersionString`'s `YYYYMMDD` date
+  key, breaks same-day multiple-build ties by `HH-MM-SS` when every candidate at
+  the maximum date carries a `YYYY.MM.DD-HH-MM-SS-<commit>` timestamp with a
+  unique latest `HHMMSS`, skips individual `versions\` entries whose `stat`
+  fails mid-scan (for example a sibling directory removed during a concurrent
+  Cursor update), and refuses directories, disguised interpreters, and
+  symlinks/junctions. It then prepends `<index.js>` ahead of the adapter flags
+  and injects `CURSOR_INVOKED_AS` through `EnvPolicy` (`NODE_COMPILE_CACHE` is
+  not synthesized). Probes report `reason: "vendor_launcher"` (`available:
+  true`), keeping paths omitted unless `--show-paths` is passed.
+  `versions\promote-staged.cmd` is intentionally not executed, so staged Cursor
+  self-updates are not promoted when Vyane probes or launches Cursor CLI. If a
+  future Cursor update changes the `.cmd` launcher text, or if the installation
+  directory cannot resolve a unique valid target (for example an empty or
+  mid-update `versions\` tree with no complete version, indistinguishable
+  maximum-date versions without a unique `HH-MM-SS` winner, missing `node.exe` /
+  `index.js`, or a reparse point), vendor resolution fails closed and probing
+  safely reports `batch_wrapper_refused`.
 - `vyane liveness sandbox-orphans` reads a procfs tree. Without an explicit
   `--proc-root` on a non-Linux host, `scan_codex_sandbox_orphans` returns
   `proc_unavailable`. It does not list or stop Windows job descendants.

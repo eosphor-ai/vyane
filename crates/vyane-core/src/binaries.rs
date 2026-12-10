@@ -36,11 +36,13 @@
 //!   shims directly to the target executable. Multi-hop chains (`hops > 1`)
 //!   additionally require every caller argument to consist of literal
 //!   batch-safe characters with no fallback to `cmd.exe`. When generic shim
-//!   unwrapping fails on `cursor-agent.cmd` or `agent.cmd`, a strict exact-line
-//!   Cursor vendor-launcher matcher resolves the bundled `node.exe` and
-//!   `index.js` directly (plus `CURSOR_INVOKED_AS`) without `cmd.exe` or
-//!   `powershell.exe`. Other unwrappable batch files require both a batch-safe
-//!   program path and batch-safe arguments, failing closed with
+//!   unwrapping fails on `cursor-agent.cmd` or `agent.cmd`, [`resolve_launch`]
+//!   uses a strict exact-line Cursor vendor-launcher matcher to resolve the
+//!   bundled `node.exe` and `index.js` directly (plus `CURSOR_INVOKED_AS`)
+//!   without `cmd.exe` or `powershell.exe`; generic [`launch_argv`] never
+//!   returns a vendor-launcher plan because it cannot return the required
+//!   environment injections. Other unwrappable batch files require both a
+//!   batch-safe program path and batch-safe arguments, failing closed with
 //!   [`UnsafeBatchLaunchError`] otherwise.
 
 use std::collections::{HashMap, HashSet};
@@ -358,6 +360,12 @@ pub fn resolve_launch_with_path(
 /// Prepare `argv` for subprocess execution without exposing batch files to
 /// `cmd.exe` command injection.
 ///
+/// Unlike [`resolve_launch`], this generic helper never returns a
+/// [`LaunchKind::VendorLauncher`] plan (which requires companion environment
+/// injections such as `CURSOR_INVOKED_AS`); recognized vendor `.cmd` launchers
+/// keep the pre-vendor behavior and are treated like any other unwrappable
+/// batch file here.
+///
 /// On POSIX this returns `Ok(argv.to_vec())` unchanged. On Windows:
 ///
 /// 1. `argv[0]` is resolved via [`which`] (bare names) or
@@ -367,15 +375,17 @@ pub fn resolve_launch_with_path(
 ///    target plus fixed arguments. Multi-hop chains (`hops > 1`) require every
 ///    caller argument to be batch-safe, failing closed with
 ///    [`UnsafeBatchLaunchError`] with no fallback to `cmd.exe`.
-/// 4. Recognized Cursor vendor `.cmd` launchers (`cursor-agent.cmd` /
-///    `agent.cmd`) unwrap directly to their bundled `node.exe` and `index.js`.
-/// 5. Unwrappable batch files require both a batch-safe program path and
-///    batch-safe arguments, otherwise returning [`UnsafeBatchLaunchError`].
+/// 4. Unwrappable batch files (including vendor `.cmd` launchers) require both
+///    a batch-safe program path and batch-safe arguments, otherwise returning
+///    [`UnsafeBatchLaunchError`].
 pub fn launch_argv(argv: &[String]) -> Result<Vec<String>, UnsafeBatchLaunchError> {
     if !IS_WINDOWS || argv.is_empty() {
         return Ok(argv.to_vec());
     }
-    resolve_launch(argv).map(LaunchPlan::into_argv)
+    let pathext = env_pathext();
+    let env_path = std::env::var_os("PATH");
+    let env = LookupEnv::host(env_path.as_deref(), pathext.as_deref());
+    resolve_launch_inner(argv, &env, None, false).map(LaunchPlan::into_argv)
 }
 
 // ── Cross-platform testable core ─────────────────────────────────────────────
@@ -1436,10 +1446,17 @@ fn matches_cursor_cmd_template(bytes: &[u8]) -> bool {
     kept.as_slice() == CURSOR_TOP_LEVEL_TEMPLATE || kept.as_slice() == CURSOR_VERSION_DIR_TEMPLATE
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CursorVersionKey {
+    date: u32,
+    hms: Option<u32>,
+}
+
 /// Match `name` against Cursor's `.ps1` version directory regex
-/// `^\d{4}\.\d{1,2}\.\d{1,2}(-\d{2}-\d{2}-\d{2})?-[a-f0-9]+$` and return the
-/// `Parse-VersionString` date integer (`YYYYMMDD`).
-fn parse_cursor_version_key(name: &str) -> Option<u32> {
+/// `^\d{4}\.\d{1,2}\.\d{1,2}(-\d{2}-\d{2}-\d{2})?-[a-f0-9]+$` (PowerShell
+/// `-match` is ASCII-hex case-insensitive) and return the `Parse-VersionString`
+/// date integer (`YYYYMMDD`) plus the optional build timestamp (`HHMMSS`).
+fn parse_cursor_version_key(name: &str) -> Option<CursorVersionKey> {
     let (date_part, rest) = name.split_once('-')?;
     let mut date_iter = date_part.split('.');
     let year_str = date_iter.next()?;
@@ -1458,14 +1475,10 @@ fn parse_cursor_version_key(name: &str) -> Option<u32> {
         return None;
     }
 
-    let is_lower_hex = |s: &str| {
-        !s.is_empty()
-            && s.bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-    };
+    let is_ascii_hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
 
-    let valid_tail = if is_lower_hex(rest) {
-        true
+    let hms = if is_ascii_hex(rest) {
+        None
     } else {
         let mut tail_parts = rest.splitn(4, '-');
         match (
@@ -1474,61 +1487,110 @@ fn parse_cursor_version_key(name: &str) -> Option<u32> {
             tail_parts.next(),
             tail_parts.next(),
         ) {
-            (Some(hh), Some(mm), Some(ss), Some(commit)) => {
-                hh.len() == 2
+            (Some(hh), Some(mm), Some(ss), Some(commit))
+                if hh.len() == 2
                     && hh.bytes().all(|b| b.is_ascii_digit())
                     && mm.len() == 2
                     && mm.bytes().all(|b| b.is_ascii_digit())
                     && ss.len() == 2
                     && ss.bytes().all(|b| b.is_ascii_digit())
-                    && is_lower_hex(commit)
+                    && is_ascii_hex(commit) =>
+            {
+                let h: u32 = hh.parse().ok()?;
+                let m: u32 = mm.parse().ok()?;
+                let s: u32 = ss.parse().ok()?;
+                Some(
+                    h.checked_mul(10_000)?
+                        .checked_add(m.checked_mul(100)?)?
+                        .checked_add(s)?,
+                )
             }
-            _ => false,
+            _ => return None,
         }
     };
-    if !valid_tail {
-        return None;
-    }
 
     let year: u32 = year_str.parse().ok()?;
     let month: u32 = month_str.parse().ok()?;
     let day: u32 = day_str.parse().ok()?;
-    year.checked_mul(10_000)?
+    let date = year
+        .checked_mul(10_000)?
         .checked_add(month.checked_mul(100)?)?
-        .checked_add(day)
+        .checked_add(day)?;
+    Some(CursorVersionKey { date, hms })
 }
 
 /// Select the unique latest version directory name using `cursor-agent.ps1`'s
-/// regex and `Parse-VersionString` ordering, returning `None` when no directory
-/// matches or when two or more directories tie for the maximum date key.
+/// case-insensitive regex and `Parse-VersionString` date key (`YYYYMMDD`),
+/// breaking same-day ties by `HH-MM-SS` when every candidate tied at the
+/// maximum date carries a build timestamp with a unique maximum `HHMMSS`.
+/// Returns `None` when no directory matches or when two or more maximum-date
+/// candidates remain indistinguishable.
 fn select_cursor_version_name(names: &[String]) -> Option<&str> {
-    let mut best_key: Option<u32> = None;
+    let mut best_date: Option<u32> = None;
+    let mut best_hms: Option<u32> = None;
     let mut best_name: Option<&str> = None;
-    let mut tied = false;
+    let mut count_at_date: usize = 0;
+    let mut any_missing_hms = false;
+    let mut hms_tied = false;
 
     for name in names {
         let Some(key) = parse_cursor_version_key(name) else {
             continue;
         };
-        match best_key {
+        match best_date {
             None => {
-                best_key = Some(key);
+                best_date = Some(key.date);
+                best_hms = key.hms;
                 best_name = Some(name.as_str());
-                tied = false;
+                count_at_date = 1;
+                any_missing_hms = key.hms.is_none();
+                hms_tied = false;
             }
-            Some(current) if key > current => {
-                best_key = Some(key);
+            Some(current_date) if key.date > current_date => {
+                best_date = Some(key.date);
+                best_hms = key.hms;
                 best_name = Some(name.as_str());
-                tied = false;
+                count_at_date = 1;
+                any_missing_hms = key.hms.is_none();
+                hms_tied = false;
             }
-            Some(current) if key == current => {
-                tied = true;
+            Some(current_date) if key.date == current_date => {
+                count_at_date += 1;
+                match key.hms {
+                    None => {
+                        any_missing_hms = true;
+                    }
+                    Some(h) => match best_hms {
+                        None => {
+                            best_hms = Some(h);
+                            best_name = Some(name.as_str());
+                            hms_tied = false;
+                        }
+                        Some(cur_h) if h > cur_h => {
+                            best_hms = Some(h);
+                            best_name = Some(name.as_str());
+                            hms_tied = false;
+                        }
+                        Some(cur_h) if h == cur_h => {
+                            hms_tied = true;
+                        }
+                        Some(_) => {}
+                    },
+                }
             }
             Some(_) => {}
         }
     }
 
-    if tied { None } else { best_name }
+    if count_at_date == 0 {
+        None
+    } else if count_at_date == 1 {
+        best_name
+    } else if any_missing_hms || hms_tied {
+        None
+    } else {
+        best_name
+    }
 }
 
 const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
@@ -1633,6 +1695,15 @@ fn resolve_cursor_vendor_launcher(
     env: &LookupEnv<'_>,
     override_catalog: Option<&Mutex<InterpreterCatalog>>,
 ) -> Option<CursorVendorTarget> {
+    resolve_cursor_vendor_launcher_with(launcher, env, override_catalog, is_directory_like_entry)
+}
+
+fn resolve_cursor_vendor_launcher_with(
+    launcher: &Path,
+    env: &LookupEnv<'_>,
+    override_catalog: Option<&Mutex<InterpreterCatalog>>,
+    mut entry_is_dir: impl FnMut(&std::fs::DirEntry) -> Option<bool>,
+) -> Option<CursorVendorTarget> {
     let invoked_as = cursor_launcher_invoked_as(launcher, env.on_windows)?;
     let bytes = read_cursor_launcher_bytes(launcher)?;
     if !matches_cursor_cmd_template(&bytes) {
@@ -1665,8 +1736,10 @@ fn resolve_cursor_vendor_launcher(
 
             let mut dir_names = Vec::new();
             for entry in std::fs::read_dir(&versions_dir).ok()? {
-                let entry = entry.ok()?;
-                if !is_directory_like_entry(&entry)? {
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                if !entry_is_dir(&entry).unwrap_or(false) {
                     continue;
                 }
                 if let Ok(name) = entry.file_name().into_string() {
@@ -1715,6 +1788,15 @@ pub(crate) fn resolve_launch_with(
     argv: &[String],
     env: &LookupEnv<'_>,
     override_catalog: Option<&Mutex<InterpreterCatalog>>,
+) -> Result<LaunchPlan, UnsafeBatchLaunchError> {
+    resolve_launch_inner(argv, env, override_catalog, true)
+}
+
+fn resolve_launch_inner(
+    argv: &[String],
+    env: &LookupEnv<'_>,
+    override_catalog: Option<&Mutex<InterpreterCatalog>>,
+    allow_vendor_launcher: bool,
 ) -> Result<LaunchPlan, UnsafeBatchLaunchError> {
     if argv.is_empty() {
         return Ok(LaunchPlan {
@@ -1777,7 +1859,9 @@ pub(crate) fn resolve_launch_with(
         });
     }
 
-    if let Some(cursor) = resolve_cursor_vendor_launcher(Path::new(&program), env, override_catalog)
+    if allow_vendor_launcher
+        && let Some(cursor) =
+            resolve_cursor_vendor_launcher(Path::new(&program), env, override_catalog)
     {
         let mut args = Vec::with_capacity(1 + argv.len() - 1);
         args.push(cursor.index_js.to_string_lossy().into_owned());
@@ -1814,7 +1898,7 @@ fn launch_argv_with(
     if !env.on_windows || argv.is_empty() {
         return Ok(argv.to_vec());
     }
-    resolve_launch_with(argv, env, override_catalog).map(LaunchPlan::into_argv)
+    resolve_launch_inner(argv, env, override_catalog, false).map(LaunchPlan::into_argv)
 }
 
 #[cfg(test)]
@@ -2923,15 +3007,31 @@ mod tests {
         // 1. Pure regex + Parse-VersionString key and tie detection.
         assert_eq!(
             parse_cursor_version_key("2026.10.22-27dcf5f"),
-            Some(2026_1022)
+            Some(CursorVersionKey {
+                date: 2026_1022,
+                hms: None
+            })
         );
         assert_eq!(
             parse_cursor_version_key("2026.1.5-abcdef0"),
-            Some(2026_0105)
+            Some(CursorVersionKey {
+                date: 2026_0105,
+                hms: None
+            })
+        );
+        assert_eq!(
+            parse_cursor_version_key("2026.12.04-ABCDEF0"),
+            Some(CursorVersionKey {
+                date: 2026_1204,
+                hms: None
+            })
         );
         assert_eq!(
             parse_cursor_version_key("2026.12.04-09-30-15-3564be9"),
-            Some(2026_1204)
+            Some(CursorVersionKey {
+                date: 2026_1204,
+                hms: Some(9_3015)
+            })
         );
         for invalid in [
             "",
@@ -2939,7 +3039,8 @@ mod tests {
             "2026.12.04",
             "2026.12.04-",
             "2026.12.04-nothex",
-            "2026.12.04-ABCDEF0",
+            "2026.12.0\u{0664}-3564be9",
+            "2026.12.04-12-34-\u{0665}6-3564be9",
             "v2026.12.04-3564be9",
             "2026.123.04-3564be9",
             "2026.12.045-3564be9",
@@ -2980,12 +3081,12 @@ mod tests {
             Some("2026.12.04-3564be9")
         );
 
-        // Ties at the maximum date (same day, timestamp tie, or pad tie) are refused.
+        // Unresolvable ties at the maximum date (no timestamp, same timestamp, or pad tie) are refused.
         for tied in [
             s(&["2026.12.04-1111111", "2026.12.04-2222222"]),
             s(&[
                 "2026.10.01-aaaaaaa",
-                "2026.12.04-08-00-00-1111111",
+                "2026.12.04-19-00-00-1111111",
                 "2026.12.04-19-00-00-2222222",
             ]),
             s(&["2026.1.2-1111111", "2026.01.02-2222222"]),
@@ -3217,6 +3318,224 @@ mod tests {
         assert_eq!(generic_plan.kind, LaunchKind::ForwardingShim);
         assert!(generic_plan.env.is_empty());
         assert_eq!(PathBuf::from(&generic_plan.program), direct_exe);
+    }
+
+    #[test]
+    fn cursor_version_selection_ps1_parity_case_insensitive_hex_and_same_day_hms() {
+        // 1. Uppercase / mixed-case hex commit hashes match PowerShell `-match`.
+        let upper_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            upper_dir.path().join("cursor-agent.cmd"),
+            SAMPLE_CURSOR_TOP_CMD,
+        )
+        .unwrap();
+        install_cursor_version(upper_dir.path(), "2026.12.04-08-00-00-abcdef0");
+        let (latest_node, latest_index) =
+            install_cursor_version(upper_dir.path(), "2026.12.04-19-30-15-3564BE9");
+
+        let env = win_env(None, None);
+        let plan = resolve_launch_with(
+            &[
+                upper_dir
+                    .path()
+                    .join("cursor-agent.cmd")
+                    .to_string_lossy()
+                    .into_owned(),
+                "x & y".to_owned(),
+            ],
+            &env,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.kind, LaunchKind::VendorLauncher);
+        assert_eq!(PathBuf::from(&plan.program), latest_node);
+        assert_eq!(PathBuf::from(&plan.args[0]), latest_index);
+
+        // 2. Pure selection across permutations: same-day timestamped builds pick unique latest HH-MM-SS.
+        for same_day in [
+            s(&[
+                "2026.10.01-aaaaaaa",
+                "2026.12.04-08-00-00-1111111",
+                "2026.12.04-19-00-00-2222222",
+                "2026.12.04-12-30-45-ABCDEF0",
+            ]),
+            s(&[
+                "2026.12.04-19-00-00-2222222",
+                "2026.12.04-08-00-00-1111111",
+                "2026.10.01-ABCDEF0",
+            ]),
+        ] {
+            assert_eq!(
+                select_cursor_version_name(&same_day),
+                Some("2026.12.04-19-00-00-2222222"),
+                "same-day timestamped builds must pick unique latest HH-MM-SS: {same_day:?}"
+            );
+        }
+
+        // Standalone uppercase commit without timestamp is also accepted when unique on max date.
+        assert_eq!(
+            select_cursor_version_name(&s(&["2026.11.01-1111111", "2026.12.04-ABCDEF0"])),
+            Some("2026.12.04-ABCDEF0")
+        );
+
+        // 3. Indistinguishable max-date candidates (same HH-MM-SS, both legacy without HH-MM-SS,
+        //    or mixed timestamped + non-timestamped in any order) fail closed.
+        for indistinguishable in [
+            s(&["2026.12.04-19-30-15-1111111", "2026.12.04-19-30-15-2222222"]),
+            s(&["2026.12.04-1111111", "2026.12.04-ABCDEF0"]),
+            s(&[
+                "2026.12.04-08-00-00-1111111",
+                "2026.12.04-aaaaaaa",
+                "2026.12.04-19-00-00-2222222",
+            ]),
+            s(&[
+                "2026.12.04-19-00-00-2222222",
+                "2026.12.04-08-00-00-1111111",
+                "2026.12.04-aaaaaaa",
+            ]),
+            s(&[
+                "2026.12.04-aaaaaaa",
+                "2026.12.04-08-00-00-1111111",
+                "2026.12.04-19-00-00-2222222",
+            ]),
+        ] {
+            assert_eq!(
+                select_cursor_version_name(&indistinguishable),
+                None,
+                "indistinguishable max-date candidates must fail closed: {indistinguishable:?}"
+            );
+        }
+
+        // Adding a same-second tie on the filesystem fails closed.
+        install_cursor_version(upper_dir.path(), "2026.12.04-19-30-15-aaaaaaa");
+        assert!(
+            resolve_launch_with(
+                &[
+                    upper_dir
+                        .path()
+                        .join("cursor-agent.cmd")
+                        .to_string_lossy()
+                        .into_owned(),
+                    "x & y".to_owned(),
+                ],
+                &env,
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn cursor_version_scan_skips_vanished_stat_failing_entries_and_fails_closed_when_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let launcher = root.join("cursor-agent.cmd");
+        fs::write(&launcher, SAMPLE_CURSOR_TOP_CMD).unwrap();
+        let (latest_node, latest_index) = install_cursor_version(root, "2026.12.04-3564be9");
+        let vanishing_dir = root.join("versions").join("2026.12.31-deadbeef");
+        fs::create_dir_all(&vanishing_dir).unwrap();
+
+        let env = win_env(None, None);
+        let mut saw_vanishing = false;
+        let resolved = resolve_cursor_vendor_launcher_with(&launcher, &env, None, |entry| {
+            if entry.file_name() == OsStr::new("2026.12.31-deadbeef") {
+                saw_vanishing = true;
+                // Delete the directory after `read_dir` yielded the `DirEntry`
+                // and before `symlink_metadata` runs, reproducing a concurrent
+                // Cursor update deleting a sibling directory mid-scan.
+                fs::remove_dir_all(entry.path()).unwrap();
+                let real_stat = is_directory_like_entry(entry);
+                #[cfg(windows)]
+                assert_eq!(
+                    real_stat, None,
+                    "deleted entry on Windows must fail symlink_metadata"
+                );
+                #[cfg(not(windows))]
+                let _ = real_stat;
+                return None;
+            }
+            is_directory_like_entry(entry)
+        });
+
+        assert!(saw_vanishing, "read_dir must observe the transient entry");
+        let target = resolved.expect(
+            "transient stat-failing sibling entry must be skipped rather than aborting scan",
+        );
+        assert_eq!(target.node_exe, latest_node);
+        assert_eq!(target.index_js, latest_index);
+        assert_eq!(target.invoked_as, "cursor-agent.cmd");
+
+        // When every candidate fails stat (no valid version remains), resolution fails closed.
+        let none_left = resolve_cursor_vendor_launcher_with(&launcher, &env, None, |_entry| None);
+        assert!(none_left.is_none());
+    }
+
+    #[test]
+    fn launch_argv_never_unwraps_cursor_vendor_launcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cursor_cmd = root.join("cursor-agent.cmd");
+        let agent_cmd = root.join("agent.cmd");
+        fs::write(&cursor_cmd, SAMPLE_CURSOR_TOP_CMD).unwrap();
+        fs::write(&agent_cmd, SAMPLE_CURSOR_TOP_CMD).unwrap();
+        let (latest_node, _) = install_cursor_version(root, "2026.12.04-3564be9");
+
+        let env = win_env(None, None);
+        // `resolve_launch_with` still produces the vendor-launcher plan (with env) for cursor-cli.
+        let plan = resolve_launch_with(
+            &[
+                agent_cmd.to_string_lossy().into_owned(),
+                "-p".to_owned(),
+                "x & y".to_owned(),
+            ],
+            &env,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.kind, LaunchKind::VendorLauncher);
+        assert_eq!(PathBuf::from(&plan.program), latest_node);
+
+        // Generic `launch_argv_with` must keep pre-vendor behavior: refuse non-batch-safe args
+        // and keep the `.cmd` wrapper (never direct `node.exe`) when args are batch-safe.
+        for launcher in [&cursor_cmd, &agent_cmd] {
+            let launcher_str = launcher.to_string_lossy().into_owned();
+            let err = launch_argv_with(
+                &[launcher_str.clone(), "-p".to_owned(), "x & y".to_owned()],
+                &env,
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                err.message().contains("refusing to run batch file"),
+                "expected batch refusal, got: {err}"
+            );
+
+            let safe = launch_argv_with(
+                &[launcher_str.clone(), "-p".to_owned(), "hello".to_owned()],
+                &env,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                safe,
+                vec![launcher_str.clone(), "-p".to_owned(), "hello".to_owned()],
+                "generic launch_argv must not unwrap vendor launcher to node.exe"
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            let err = launch_argv(&[
+                agent_cmd.to_string_lossy().into_owned(),
+                "-p".to_owned(),
+                "x & y".to_owned(),
+            ])
+            .unwrap_err();
+            assert!(
+                err.message().contains("refusing to run batch file"),
+                "expected host launch_argv batch refusal, got: {err}"
+            );
+        }
     }
 
     #[cfg(unix)]
