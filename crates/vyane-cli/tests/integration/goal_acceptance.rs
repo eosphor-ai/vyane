@@ -184,11 +184,12 @@ fn pursuit_fixture(directory: &TempDir) -> (std::path::PathBuf, TempDir) {
     #[cfg(target_os = "linux")]
     let script = r#"#!/bin/sh
 : > "$PWD/done.txt"
-printf '%s\n' "$*" > "$PWD/last-prompt.txt"
+cat > "$PWD/last-prompt.txt"
 printf '%s\n' '{"result":"segment complete","session_id":"fresh-segment"}'
 "#;
     #[cfg(not(target_os = "linux"))]
     let script = r#"#!/bin/sh
+while IFS= read -r _; do :; done
 printf '%s\n' '{"result":"segment complete","session_id":"fresh-segment"}'
 "#;
     fs::write(&claude, script).expect("write fake claude");

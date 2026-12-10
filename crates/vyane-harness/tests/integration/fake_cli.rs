@@ -51,16 +51,19 @@ fn write_script(dir: &TempDir, name: &str, body: &str) -> PathBuf {
 }
 
 fn argv_capture_script(dir: &TempDir, name: &str, argv_file: &Path, env_file: &Path) -> PathBuf {
+    let stdin_file = argv_file.with_file_name("stdin.txt");
     let body = format!(
         r#"#!/bin/sh
 set -eu
 ARGV_FILE={argv_file}
 ENV_FILE={env_file}
+STDIN_FILE={stdin_file}
 : > "$ARGV_FILE"
 for arg in "$@"; do
   printf '%s\n' "$arg" >> "$ARGV_FILE"
 done
 env | sort > "$ENV_FILE"
+cat > "$STDIN_FILE"
 case "$0" in
   *claude*)
     printf '%s\n' '{{"result":"claude final","session_id":"claude-session","usage":{{"input_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":5,"output_tokens":7}}}}'
@@ -84,6 +87,7 @@ esac
 "#,
         argv_file = shell_quote(argv_file),
         env_file = shell_quote(env_file),
+        stdin_file = shell_quote(&stdin_file),
     );
     write_script(dir, name, &body)
 }
@@ -231,8 +235,12 @@ async fn claude_fake_cli_argv_env_and_parsing() {
 
     let argv = read_lines(&argv_file);
     assert_eq!(argv[0], "-p");
-    assert_eq!(argv[argv.len() - 2], "--");
-    assert_eq!(argv[argv.len() - 1], "answer this");
+    assert!(!argv.iter().any(|arg| arg == "--"));
+    assert!(!argv.iter().any(|arg| arg == "answer this"));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("stdin.txt")).unwrap(),
+        "answer this"
+    );
     assert!(contains_window(&argv, &["--output-format", "json"]));
     assert!(contains_window(&argv, &["--model", "claude-test-model"]));
     assert!(contains_window(
@@ -250,8 +258,8 @@ async fn claude_fake_cli_argv_env_and_parsing() {
 }
 
 /// The argv the child actually receives for a read-only run pins the
-/// permission mode, denies the mutating tools, and passes an option-shaped
-/// task only as the final positional argument behind `--`.
+/// permission mode, denies the mutating tools, and delivers an option-shaped
+/// task strictly over stdin so it never appears in argv.
 #[tokio::test]
 async fn claude_fake_cli_read_only_argv_pins_permissions_and_guards_prompt() {
     let dir = TempDir::new().unwrap();
@@ -276,9 +284,11 @@ async fn claude_fake_cli_read_only_argv_pins_permissions_and_guards_prompt() {
             "dontAsk",
             "--disallowedTools",
             "Bash,Edit,Write,NotebookEdit",
-            "--",
-            "--dangerously-skip-permissions",
         ]
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("stdin.txt")).unwrap(),
+        "--dangerously-skip-permissions"
     );
 }
 
@@ -346,8 +356,13 @@ async fn codex_fake_cli_argv_env_and_parsing() {
         &argv,
         &["-c", "model_reasoning_effort=\"low\""]
     ));
-    assert_eq!(argv[argv.len() - 2], "--");
-    assert_eq!(argv[argv.len() - 1], "-prompt starts with dash");
+    assert_eq!(argv.last().map(String::as_str), Some("-"));
+    assert!(!argv.iter().any(|arg| arg == "--"));
+    assert!(!argv.iter().any(|arg| arg == "-prompt starts with dash"));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("stdin.txt")).unwrap(),
+        "-prompt starts with dash"
+    );
 
     let child_env = fs::read_to_string(env_file).unwrap();
     assert!(child_env.contains("OPENAI_API_KEY=test-codex-child-key\n"));
@@ -375,6 +390,7 @@ async fn codex_pinned_workdir_survives_path_replacement() {
         &format!(
             r#"#!/bin/sh
 set -eu
+while IFS= read -r _; do :; done
 pwd -P > {cwd_file}
 printf '%s\n' pinned > pinned-marker
 : > {argv_file}
@@ -450,6 +466,7 @@ async fn claude_pinned_workdir_survives_symlink_replacement() {
         &format!(
             r#"#!/bin/sh
 set -eu
+while IFS= read -r _; do :; done
 printf '%s\n' pinned > pinned-marker
 : > {argv_file}
 for arg in "$@"; do printf '%s\n' "$arg" >> {argv_file}; done
@@ -488,6 +505,7 @@ async fn claude_stream_fake_cli_emits_events_and_terminal_outcome() {
         &format!(
             r#"#!/bin/sh
 set -eu
+while IFS= read -r _; do :; done
 : > {argv_file}
 for arg in "$@"; do
   printf '%s\n' "$arg" >> {argv_file}
@@ -545,6 +563,7 @@ async fn claude_stream_exit_zero_without_result_is_harness_failed() {
         "fake-claude-stream",
         r#"#!/bin/sh
 set -eu
+while IFS= read -r _; do :; done
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"partial answer"}]}}'
 "#,
     );
@@ -573,6 +592,7 @@ async fn codex_stream_fake_cli_emits_events_and_terminal_outcome() {
         &format!(
             r#"#!/bin/sh
 set -eu
+while IFS= read -r _; do :; done
 : > {argv_file}
 out=""
 prev=""
@@ -638,6 +658,7 @@ async fn claude_stream_fake_cli_emits_thinking_and_tool_result() {
         "fake-claude-stream",
         r#"#!/bin/sh
 set -eu
+while IFS= read -r _; do :; done
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"","signature":"hidden-signature"},{"type":"thinking","thinking":"look first","signature":"hidden-signature"},{"type":"text","text":"working "},{"type":"tool_use","name":"Read","input":{"path":"src/lib.rs"}}]}}'
 printf '%s\n' '{"type":"user","message":{"content":[{"type":"text","text":"the prompt"},{"type":"tool_result","name":"Read","content":"file body","is_error":false}]}}'
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}'
@@ -684,6 +705,7 @@ async fn codex_stream_fake_cli_emits_reasoning_and_tool_result() {
         "fake-codex-stream",
         r#"#!/bin/sh
 set -eu
+while IFS= read -r _; do :; done
 out=""
 prev=""
 for arg in "$@"; do
@@ -755,6 +777,7 @@ async fn claude_stream_fake_cli_resolves_tool_names_and_unknown_ids() {
         "fake-claude-tool-name",
         r#"#!/bin/sh
 set -eu
+while IFS= read -r _; do :; done
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"plan"},{"type":"text","text":"working "},{"type":"tool_use","id":"toolu_01","name":"Bash","input":{"command":"ls"}}]}}'
 printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_01","content":"listed","is_error":false}]}}'
 printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_missing","content":"nope","is_error":false}]}}'
@@ -792,6 +815,7 @@ async fn claude_stream_fake_cli_evicts_old_tool_names_without_panic() {
         "fake-claude-tool-cap",
         r#"#!/bin/sh
 set -eu
+while IFS= read -r _; do :; done
 i=0
 while [ "$i" -le 1024 ]; do
   printf '%s\n' "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"id-$i\",\"name\":\"tool-$i\",\"input\":{}}]}}"
@@ -832,6 +856,7 @@ async fn codex_stream_fake_cli_resolves_tool_names_and_unknown_ids() {
         "fake-codex-tool-name",
         r#"#!/bin/sh
 set -eu
+while IFS= read -r _; do :; done
 out=""
 prev=""
 for arg in "$@"; do
@@ -878,6 +903,7 @@ async fn codex_stream_fake_cli_evicts_old_tool_names_without_panic() {
         "fake-codex-tool-cap",
         r#"#!/bin/sh
 set -eu
+while IFS= read -r _; do :; done
 out=""
 prev=""
 for arg in "$@"; do
@@ -988,6 +1014,7 @@ async fn codex_resume_does_not_set_process_cwd_from_job_workdir() {
         &format!(
             r#"#!/bin/sh
 set -eu
+while IFS= read -r _; do :; done
 pwd > {cwd_file}
 out=""
 prev=""
@@ -1088,6 +1115,7 @@ async fn claude_exit_zero_error_envelope_is_harness_failed() {
         "fake-claude",
         r#"#!/bin/sh
 set -eu
+while IFS= read -r _; do :; done
 printf '%s\n' '{"type":"result","subtype":"error_max_turns","is_error":true,"result":"turn limit reached"}'
 exit 0
 "#,
@@ -1110,6 +1138,7 @@ async fn claude_exit_zero_without_terminal_result_is_harness_failed() {
         "fake-claude",
         r#"#!/bin/sh
 set -eu
+while IFS= read -r _; do :; done
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"partial answer"}]}}'
 exit 0
 "#,
@@ -1131,7 +1160,7 @@ async fn codex_missing_last_message_file_is_harness_failed() {
     let bin = write_script(
         &dir,
         "fake-codex",
-        "#!/bin/sh\nprintf '%s\n' '{\"type\":\"thread.started\",\"thread_id\":\"codex-thread\"}'\nexit 0\n",
+        "#!/bin/sh\nwhile IFS= read -r _; do :; done\nprintf '%s\n' '{\"type\":\"thread.started\",\"thread_id\":\"codex-thread\"}'\nexit 0\n",
     );
 
     let err = CodexCliHarness::with_binary(bin.to_string_lossy())
@@ -1424,6 +1453,7 @@ fn inherited_stdout_script(dir: &TempDir, child_pid: &Path) -> PathBuf {
     let body = format!(
         r#"#!/bin/sh
 set -eu
+while IFS= read -r _; do :; done
 printf '%s\n' '{{"result":"captured before exit"}}'
 (
   trap '' TERM

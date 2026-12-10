@@ -741,7 +741,7 @@ async fn process_agent_success_is_idempotent_and_publishes_exact_output() {
     write_claude(
         &bin_dir,
         &format!(
-            "printf x >> '{}'\nprintf '%s\\n' '{{\"result\":\"agent answer\",\"session_id\":\"ignored\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":2}}}}'",
+            "while IFS= read -r _; do :; done\nprintf x >> '{}'\nprintf '%s\\n' '{{\"result\":\"agent answer\",\"session_id\":\"ignored\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":2}}}}'",
             invocation.display()
         ),
     );
@@ -1437,7 +1437,7 @@ async fn mixed_process_and_native_lanes_run_concurrently_in_one_daemon() {
     let bin_dir = common::private_tempdir();
     write_claude(
         &bin_dir,
-        "printf '%s\\n' '{\"result\":\"process mixed answer\"}'",
+        "while IFS= read -r _; do :; done\nprintf '%s\\n' '{\"result\":\"process mixed answer\"}'",
     );
     let config = write_mixed_config(&config_dir, &server.uri());
     let workdir = data_dir.path().join("mixed-native-workdir");
@@ -1515,7 +1515,7 @@ async fn read_only_explicit_workdir_is_the_fake_harness_cwd() {
     write_claude(
         &bin_dir,
         &format!(
-            "/bin/pwd > '{}'; printf '%s\\n' '{{\"result\":\"cwd observed\"}}'",
+            "while IFS= read -r _; do :; done\n/bin/pwd > '{}'; printf '%s\\n' '{{\"result\":\"cwd observed\"}}'",
             observed_cwd.display()
         ),
     );
@@ -1553,7 +1553,7 @@ async fn exit_zero_without_terminal_result_fails_without_completion() {
     let bin_dir = common::private_tempdir();
     write_claude(
         &bin_dir,
-        "printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"content\":[]}}'",
+        "while IFS= read -r _; do :; done\nprintf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"content\":[]}}'",
     );
     let config = write_config(&config_dir);
     let mut daemon = DaemonGuard::start(data_dir.path(), &config, bin_dir.path());

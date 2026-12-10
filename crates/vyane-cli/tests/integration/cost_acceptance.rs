@@ -66,6 +66,7 @@ fn claude_dispatch_cache_subset_is_not_double_billed() {
     fs::write(
         &binary,
         r#"#!/bin/sh
+while IFS= read -r _; do :; done
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"billing answer","session_id":"billing-session","usage":{"input_tokens":10,"cache_creation_input_tokens":5,"cache_read_input_tokens":3,"output_tokens":7}}'
 "#,
     )

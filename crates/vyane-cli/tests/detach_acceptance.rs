@@ -151,7 +151,7 @@ fn write_success_fake_claude(dir: &TempDir) -> std::path::PathBuf {
     let bin = dir.path().join("claude");
     fs::write(
         &bin,
-        "#!/bin/sh\nset -eu\nprintf '%s\\n' inherited > inherited-marker\nprintf '%s\\n' '{\"result\":\"detached pinned\",\"session_id\":\"native-new\"}'\n",
+        "#!/bin/sh\nset -eu\nwhile IFS= read -r _; do :; done\nprintf '%s\\n' inherited > inherited-marker\nprintf '%s\\n' '{\"result\":\"detached pinned\",\"session_id\":\"native-new\"}'\n",
     )
     .expect("write successful fake claude");
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))
@@ -2022,7 +2022,7 @@ fn write_counting_fake_claude(dir: &TempDir, calls: &Path) -> std::path::PathBuf
 
     let bin = dir.path().join("claude");
     let script = format!(
-        "#!/bin/sh\nset -eu\nprintf x >> '{}'\nprintf '%s\\n' '{{\"result\":\"once\",\"session_id\":\"native-new\"}}'\n",
+        "#!/bin/sh\nset -eu\nwhile IFS= read -r _; do :; done\nprintf x >> '{}'\nprintf '%s\\n' '{{\"result\":\"once\",\"session_id\":\"native-new\"}}'\n",
         calls.display()
     );
     fs::write(&bin, script).expect("write counting fake claude");

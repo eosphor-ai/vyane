@@ -1359,7 +1359,9 @@ lock holder cannot suspend cancellation indefinitely. Started/Stopped updates
 are serialized so an old Stop or reused PID/PGID cannot erase a newer birth
 identity, and a new Started refuses to overwrite an unresolved controller from
 an earlier failover attempt. A lifecycle-controlled
-CLI waits behind a parent-held stdin start gate: the real executable cannot run
+CLI waits behind a parent-held start gate (a private descriptor on Unix,
+keeping child stdin free for prompt delivery, or a suspended leader on
+Windows): the real executable cannot run
 until `Started` is durably published, and parent death closes the gate without
 launching it. The controlled shell remains the exact process-group leader while
 the real CLI runs as its child. On target completion it sends the real exit code

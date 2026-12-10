@@ -8,19 +8,20 @@
 //! Discovery only reads file bytes. It does not execute file contents. A
 //! missing or unreadable file is skipped. Every named harness adapter places
 //! a bounded preamble from this module on the prompt it passes to the CLI.
-//! `claude_code`, `codex_cli`, and `cursor_cli` keep that preamble in the
-//! single positional after `--`. `kimi_code`, `opencode`, and `codebuddy`
-//! keep it in their prompt argument. `grok_build` keeps it in the stdin or
-//! prompt-file payload, never in argv. No qualifying instructions leaves
-//! that prompt unchanged.
+//! `claude_code` and `codex_cli` deliver that preamble with the task text over
+//! child stdin, never in argv. `cursor_cli` keeps that preamble in the single
+//! positional after `--`. `kimi_code`, `opencode`, and `codebuddy` keep it in
+//! their prompt argument. `grok_build` keeps it in the stdin or prompt-file
+//! payload, never in argv. No qualifying instructions leaves that prompt
+//! unchanged.
 //!
 //! Codex CLI also loads `AGENTS.md` from the working directory up to the git
 //! root, and Claude Code can import the same file through project settings,
 //! so those tools may see the instructions twice. Each resume turn includes
-//! the preamble again, so the positional prompt does not depend on earlier
-//! turns. On Windows the preamble contains newlines. If the resolved program
-//! is a batch file that cannot be unwrapped, launch refuses those arguments
-//! before spawn.
+//! the preamble again, so the prompt does not depend on earlier turns. On
+//! Windows the preamble contains newlines; for adapters that still pass the
+//! prompt in argv, an unwrappable batch file refuses those arguments before
+//! spawn.
 
 use std::collections::HashSet;
 use std::fs;
@@ -752,9 +753,12 @@ mod argv_preamble_tests {
     use vyane_core::traits::HarnessJob;
 
     use super::{ARGV_PREAMBLE_TRUNCATION_MARKER, bound_argv_preamble, collect_agents_md};
-    use crate::claude_code::{build_argv as claude_argv, build_stream_argv as claude_stream_argv};
+    use crate::claude_code::{
+        build_argv as claude_argv, build_stream_argv as claude_stream_argv,
+        delivered_prompt as claude_prompt,
+    };
     use crate::codebuddy::build_args as codebuddy_args;
-    use crate::codex_cli::build_argv as codex_argv;
+    use crate::codex_cli::{build_argv as codex_argv, delivered_prompt as codex_prompt};
     use crate::cursor_cli::{build_argv as cursor_argv, build_stream_argv as cursor_stream_argv};
     use crate::grok_build::delivered_prompt as grok_prompt;
     use crate::kimi_code::build_argv as kimi_argv;
@@ -786,7 +790,7 @@ mod argv_preamble_tests {
         std::fs::write(dir.join("AGENTS.md"), bytes).unwrap();
     }
 
-    fn claude_expected(dir: Option<&str>, prompt: &str, stream: bool) -> Vec<String> {
+    fn claude_expected(dir: Option<&str>, stream: bool) -> Vec<String> {
         let mut args = if stream {
             vec![
                 "-p".to_string(),
@@ -811,8 +815,6 @@ mod argv_preamble_tests {
             args.push("--add-dir".to_string());
             args.push(dir.to_string());
         }
-        args.push("--".to_string());
-        args.push(prompt.to_string());
         args
     }
 
@@ -820,7 +822,7 @@ mod argv_preamble_tests {
         codex_argv(job, "last-message.txt", Protocol::OpenaiResponses).unwrap()
     }
 
-    fn codex_expected(dir: Option<&str>, prompt: &str, resume: Option<&str>) -> Vec<String> {
+    fn codex_expected(dir: Option<&str>, resume: Option<&str>) -> Vec<String> {
         let mut args = vec![
             "--ask-for-approval".to_string(),
             "never".to_string(),
@@ -847,22 +849,16 @@ mod argv_preamble_tests {
         if let Some(id) = resume {
             args.push(id.to_string());
         }
-        args.push("--".to_string());
-        args.push(prompt.to_string());
+        args.push("-".to_string());
         args
     }
 
-    fn assert_prompt_is_the_only_positional(args: &[String], prompt: &str) {
-        let dash = args.iter().position(|arg| arg == "--").unwrap();
-        assert_eq!(
-            args.iter().filter(|arg| *arg == "--").count(),
-            1,
-            "{args:?}"
+    fn assert_prompt_absent_from_argv(args: &[String], prompt: &str) {
+        assert!(!args.iter().any(|arg| arg == "--"), "{args:?}");
+        assert!(
+            !args.iter().any(|arg| arg.contains("AGENTS.md")),
+            "preamble must not enter argv: {args:?}"
         );
-        assert_eq!(dash + 1, args.len() - 1, "{args:?}");
-        let positional = args.last().unwrap();
-        assert!(positional.ends_with(prompt), "{positional}");
-        assert_eq!(&args[dash + 1], positional);
         if prompt == "--help" {
             assert!(
                 !args.iter().any(|arg| arg == "--help"),
@@ -880,22 +876,19 @@ mod argv_preamble_tests {
     }
 
     #[test]
-    fn absent_or_empty_agents_md_keeps_argv_identical() {
+    fn absent_or_empty_agents_md_keeps_argv_and_stdin_prompt_unchanged() {
         for prompt in ["hello", "--help", "-p"] {
             let bare = claude_job(prompt, None);
-            assert_eq!(claude_argv(&bare), claude_expected(None, prompt, false));
-            assert_eq!(
-                claude_stream_argv(&bare),
-                claude_expected(None, prompt, true)
-            );
-            assert_eq!(
-                codex_argv_of(&codex_job(prompt, None)),
-                codex_expected(None, prompt, None)
-            );
+            assert_eq!(claude_argv(&bare), claude_expected(None, false));
+            assert_eq!(claude_stream_argv(&bare), claude_expected(None, true));
+            assert_eq!(claude_prompt(&bare), prompt);
+            let codex_bare = codex_job(prompt, None);
+            assert_eq!(codex_argv_of(&codex_bare), codex_expected(None, None));
+            assert_eq!(codex_prompt(&codex_bare), prompt);
 
             let empty_workdir = claude_job(prompt, Some(PathBuf::new()));
             let empty_args = claude_argv(&empty_workdir);
-            assert_eq!(empty_args.last().map(String::as_str), Some(prompt));
+            assert_eq!(claude_prompt(&empty_workdir), prompt);
             assert!(
                 empty_args
                     .windows(2)
@@ -908,18 +901,12 @@ mod argv_preamble_tests {
         let dir = root.path().display().to_string();
         for prompt in ["hello", "--help", "-p"] {
             let job = claude_job(prompt, Some(root.path().to_path_buf()));
-            assert_eq!(
-                claude_argv(&job),
-                claude_expected(Some(&dir), prompt, false)
-            );
-            assert_eq!(
-                claude_stream_argv(&job),
-                claude_expected(Some(&dir), prompt, true)
-            );
-            assert_eq!(
-                codex_argv_of(&codex_job(prompt, Some(root.path().to_path_buf()))),
-                codex_expected(Some(&dir), prompt, None)
-            );
+            assert_eq!(claude_argv(&job), claude_expected(Some(&dir), false));
+            assert_eq!(claude_stream_argv(&job), claude_expected(Some(&dir), true));
+            assert_eq!(claude_prompt(&job), prompt);
+            let codex = codex_job(prompt, Some(root.path().to_path_buf()));
+            assert_eq!(codex_argv_of(&codex), codex_expected(Some(&dir), None));
+            assert_eq!(codex_prompt(&codex), prompt);
         }
 
         for bytes in [b"".as_slice(), b" \n\t\n".as_slice()] {
@@ -930,24 +917,18 @@ mod argv_preamble_tests {
             assert!(super::agents_md_argv_preamble(root.path()).is_none());
             for prompt in ["--help", "-p"] {
                 let job = claude_job(prompt, Some(root.path().to_path_buf()));
-                assert_eq!(
-                    claude_argv(&job),
-                    claude_expected(Some(&dir), prompt, false)
-                );
-                assert_eq!(
-                    claude_stream_argv(&job),
-                    claude_expected(Some(&dir), prompt, true)
-                );
-                assert_eq!(
-                    codex_argv_of(&codex_job(prompt, Some(root.path().to_path_buf()))),
-                    codex_expected(Some(&dir), prompt, None)
-                );
+                assert_eq!(claude_argv(&job), claude_expected(Some(&dir), false));
+                assert_eq!(claude_stream_argv(&job), claude_expected(Some(&dir), true));
+                assert_eq!(claude_prompt(&job), prompt);
+                let codex = codex_job(prompt, Some(root.path().to_path_buf()));
+                assert_eq!(codex_argv_of(&codex), codex_expected(Some(&dir), None));
+                assert_eq!(codex_prompt(&codex), prompt);
             }
         }
     }
 
     #[test]
-    fn small_agents_md_is_prepended_after_end_of_options() {
+    fn small_agents_md_is_prepended_to_stdin_prompt_and_kept_out_of_argv() {
         let root = tempfile::tempdir().unwrap();
         let _stop = super::bind_preamble_stop(root.path());
         write_agents(root.path(), "Prefer small patches.\n规则\n".as_bytes());
@@ -963,29 +944,29 @@ mod argv_preamble_tests {
 
         let dir = root.path().display().to_string();
         for prompt in ["--help", "-p"] {
-            let positional = format!("{preamble}{prompt}");
+            let expected_prompt = format!("{preamble}{prompt}");
             let claude = claude_job(prompt, Some(root.path().to_path_buf()));
             let one_shot = claude_argv(&claude);
             let stream = claude_stream_argv(&claude);
-            assert_eq!(one_shot, claude_expected(Some(&dir), &positional, false));
-            assert_eq!(stream, claude_expected(Some(&dir), &positional, true));
-            assert_prompt_is_the_only_positional(&one_shot, prompt);
-            assert_prompt_is_the_only_positional(&stream, prompt);
+            assert_eq!(one_shot, claude_expected(Some(&dir), false));
+            assert_eq!(stream, claude_expected(Some(&dir), true));
+            assert_prompt_absent_from_argv(&one_shot, prompt);
+            assert_prompt_absent_from_argv(&stream, prompt);
+            assert_eq!(claude_prompt(&claude), expected_prompt);
 
             let codex = codex_job(prompt, Some(root.path().to_path_buf()));
             let fresh = codex_argv_of(&codex);
-            assert_eq!(fresh, codex_expected(Some(&dir), &positional, None));
-            assert_prompt_is_the_only_positional(&fresh, prompt);
+            assert_eq!(fresh, codex_expected(Some(&dir), None));
+            assert_prompt_absent_from_argv(&fresh, prompt);
+            assert_eq!(codex_prompt(&codex), expected_prompt);
 
             let mut resumed = codex;
             resumed.resume = Some("thread-9".into());
             let resume_args = codex_argv_of(&resumed);
-            assert_eq!(
-                resume_args,
-                codex_expected(None, &positional, Some("thread-9"))
-            );
+            assert_eq!(resume_args, codex_expected(None, Some("thread-9")));
             assert!(!resume_args.iter().any(|arg| arg == "-C"));
-            assert_prompt_is_the_only_positional(&resume_args, prompt);
+            assert_prompt_absent_from_argv(&resume_args, prompt);
+            assert_eq!(codex_prompt(&resumed), expected_prompt);
         }
     }
 
@@ -1004,10 +985,9 @@ mod argv_preamble_tests {
 
         for prompt in ["--help", "-p"] {
             let workdir = Some(root.path().to_path_buf());
-            let check = |args: Vec<String>| {
-                assert_prompt_is_the_only_positional(&args, prompt);
-                let positional = args.last().unwrap();
-                let preamble = positional.strip_suffix(prompt).unwrap();
+            let check = |args: Vec<String>, delivered: String| {
+                assert_prompt_absent_from_argv(&args, prompt);
+                let preamble = delivered.strip_suffix(prompt).unwrap();
                 assert!(
                     preamble.len() <= 4096,
                     "preamble is {} bytes",
@@ -1020,9 +1000,11 @@ mod argv_preamble_tests {
                 assert!(!preamble.contains(tail), "{preamble}");
                 assert!(preamble.ends_with(ARGV_PREAMBLE_TRUNCATION_MARKER));
             };
-            check(claude_argv(&claude_job(prompt, workdir.clone())));
-            check(claude_stream_argv(&claude_job(prompt, workdir.clone())));
-            check(codex_argv_of(&codex_job(prompt, workdir)));
+            let claude = claude_job(prompt, workdir.clone());
+            check(claude_argv(&claude), claude_prompt(&claude));
+            check(claude_stream_argv(&claude), claude_prompt(&claude));
+            let codex = codex_job(prompt, workdir);
+            check(codex_argv_of(&codex), codex_prompt(&codex));
         }
     }
 
@@ -1087,9 +1069,13 @@ mod argv_preamble_tests {
         assert!(!preamble.contains('\u{FFFD}'));
 
         let prompt = "--help";
-        let args = claude_argv(&claude_job(prompt, Some(child)));
-        assert_prompt_is_the_only_positional(&args, prompt);
-        let carried = args.last().unwrap().strip_suffix(prompt).unwrap();
+        let claude = claude_job(prompt, Some(child));
+        let args = claude_argv(&claude);
+        assert_prompt_absent_from_argv(&args, prompt);
+        let carried = claude_prompt(&claude)
+            .strip_suffix(prompt)
+            .unwrap()
+            .to_string();
         assert!(carried.len() <= 4096, "preamble is {} bytes", carried.len());
         assert!(carried.contains("INNER_OVERRIDE_RULE"));
     }

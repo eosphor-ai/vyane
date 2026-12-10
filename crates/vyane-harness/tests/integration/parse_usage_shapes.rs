@@ -48,6 +48,7 @@ fn write_script(dir: &TempDir, name: &str, body: &str) -> PathBuf {
 fn codex_script(events: &[&str]) -> String {
     let mut body = r#"#!/bin/sh
 set -eu
+while IFS= read -r _; do :; done
 out=""
 prev=""
 for arg in "$@"; do

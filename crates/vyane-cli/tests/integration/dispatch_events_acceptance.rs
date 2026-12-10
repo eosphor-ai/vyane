@@ -322,6 +322,7 @@ fn write_fake_claude(dir: &TempDir) {
     fs::write(
         &bin,
         r#"#!/bin/sh
+while IFS= read -r _; do :; done
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"reading"},{"type":"tool_use","name":"Read","input":{"file_path":"README.md"}}]}}'
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}'
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"harness-session","usage":{"input_tokens":1,"output_tokens":2}}'
@@ -444,6 +445,7 @@ fn write_resuming_fake_claude(dir: &TempDir) {
     fs::write(
         &bin,
         r#"#!/bin/sh
+while IFS= read -r _; do :; done
 session=fresh-session
 stream=no
 while [ "$#" -gt 0 ]; do

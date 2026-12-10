@@ -6,20 +6,19 @@
 //! claude -p --output-format json [--model M] [--effort E]
 //!        [--permission-mode dontAsk --disallowedTools Bash,Edit,Write,NotebookEdit
 //!         | --permission-mode acceptEdits | --dangerously-skip-permissions]
-//!        [--add-dir <workdir>] [--resume <session-id>] -- <prompt>
+//!        [--add-dir <workdir>] [--resume <session-id>]
 //! ```
 //!
 //! * `-p/--print` runs non-interactively and exits — the workspace-trust dialog
-//!   is skipped, so it never blocks on a prompt.
-//! * The prompt is one positional argument and always follows a `--`
-//!   end-of-options marker, so task text that starts with `-` can never be
-//!   parsed as a CLI option (for example a task reading
-//!   `--dangerously-skip-permissions`). When the working directory has
-//!   project instructions, that same argument is a bounded `AGENTS.md`
-//!   preamble followed by the task text. Claude may also import that file,
-//!   and each resume turn includes the preamble again. On Windows an
-//!   unwrappable batch shim refuses the preamble because it contains
-//!   newlines.
+//!   is skipped, so it never blocks on a prompt. When no positional prompt is
+//!   passed, `-p` reads the prompt text from stdin (`--input-format text` is
+//!   the default).
+//! * The prompt is always delivered over child stdin, never in argv, so task
+//!   text starting with `-`, containing quotes, or containing newlines never
+//!   reaches the CLI option parser or Windows batch-shim argument guards. When
+//!   the working directory has project instructions, that stdin payload starts
+//!   with a bounded `AGENTS.md` preamble followed by the task text. Claude may
+//!   also import that file, and each resume turn includes the preamble again.
 //! * `--output-format json` yields a single JSON result object we parse for the
 //!   answer text, native session id, and usage ([`crate::parse`]).
 //! * Sandbox mapping (`Sandbox` → permission flags): see [`sandbox_args`].
@@ -42,7 +41,8 @@ use crate::agent_stream::{ToolNameIndex, tool_result_event_named};
 use crate::parse::{parse_claude_json, parse_claude_stream_json};
 use crate::spawn::{
     PINNED_WORKDIR_CHILD_PATH, RunControl, RunResult, Termination, env_key_list, materialize_env,
-    parent_env_snapshot, run_capture_with_pinned, run_stream_capture_with_pinned,
+    parent_env_snapshot, run_capture_with_pinned_and_stdin,
+    run_stream_capture_with_pinned_and_stdin,
 };
 
 /// Environment variables Claude Code reads for a custom endpoint. Public Claude
@@ -150,12 +150,15 @@ impl ClaudeCodeHarness {
                         duration: result.duration,
                     })
                 } else {
+                    let tail = stderr_tail(&result.stderr);
+                    let detail = if tail.is_empty() {
+                        result.stdin_write_error.unwrap_or_default()
+                    } else {
+                        tail
+                    };
                     Err(VyaneError::new(
                         ErrorKind::HarnessFailed,
-                        format!(
-                            "claude-code exited with code {code}: {}",
-                            stderr_tail(&result.stderr)
-                        ),
+                        format!("claude-code exited with code {code}: {detail}"),
                     ))
                 }
             }
@@ -224,9 +227,8 @@ pub(crate) fn build_argv(job: &HarnessJob) -> Vec<String> {
 }
 
 fn build_argv_scoped(job: &HarnessJob, pinned_workdir: Option<&PinnedWorkdir>) -> Vec<String> {
-    // Non-interactive print mode + machine-readable output. The prompt is
-    // appended last, after `--` (see `push_prompt`). A bounded AGENTS.md
-    // preamble, when one exists, is part of that same positional.
+    // Non-interactive print mode + machine-readable output. The prompt (with
+    // any bounded AGENTS.md preamble) travels over child stdin, never in argv.
     let mut args: Vec<String> = vec!["-p".into(), "--output-format".into(), "json".into()];
 
     // Model selection (empty model id ⇒ let the CLI/endpoint decide).
@@ -264,21 +266,15 @@ fn build_argv_scoped(job: &HarnessJob, pinned_workdir: Option<&PinnedWorkdir>) -
         args.push(id.clone());
     }
 
-    push_prompt(&mut args, job);
     args
 }
 
-/// Append the prompt as the final positional argument behind a `--`
-/// end-of-options marker. `-p/--print` is a boolean flag, so without the
-/// marker a prompt starting with `-` would reach the CLI option parser.
-/// The preamble and the task stay in this one argument, so neither is a
-/// separate argv element ahead of `--`.
-fn push_prompt(args: &mut Vec<String>, job: &HarnessJob) {
-    args.push("--".into());
-    args.push(crate::agents_md::compose_prompt_with_agents_md(
-        &job.prompt,
-        job.workdir.as_deref(),
-    ));
+/// Compose the prompt payload delivered on `claude`'s stdin.
+///
+/// When the working directory has project instructions, a bounded `AGENTS.md`
+/// preamble is prepended; otherwise the task text is returned unchanged.
+pub(crate) fn delivered_prompt(job: &HarnessJob) -> String {
+    crate::agents_md::compose_prompt_with_agents_md(&job.prompt, job.workdir.as_deref())
 }
 
 /// Build argv for streaming mode: identical to [`build_argv`] but uses
@@ -330,7 +326,6 @@ fn build_stream_argv_scoped(
         args.push(id.clone());
     }
 
-    push_prompt(&mut args, job);
     args
 }
 
@@ -537,6 +532,7 @@ impl ClaudeCodeHarness {
     ) -> Result<HarnessOutcome> {
         reject_pinned_resume(&job, pinned_workdir)?;
         let argv = build_argv_scoped(&job, pinned_workdir);
+        let prompt = delivered_prompt(&job);
         let env = self.build_env(&job)?;
 
         tracing::debug!(
@@ -546,7 +542,7 @@ impl ClaudeCodeHarness {
             "spawning claude-code harness"
         );
 
-        let result = run_capture_with_pinned(
+        let result = run_capture_with_pinned_and_stdin(
             &self.bin,
             &argv,
             job.workdir.as_deref(),
@@ -554,6 +550,7 @@ impl ClaudeCodeHarness {
             &env,
             RunControl::new(cancel, job.timeout, job.harness_lifecycle_reporter.clone())
                 .with_spawn_authority(spawn_authority.cloned()),
+            prompt.as_bytes(),
         )
         .await?;
 
@@ -570,6 +567,7 @@ impl ClaudeCodeHarness {
     ) -> Result<HarnessOutcome> {
         reject_pinned_resume(&job, pinned_workdir)?;
         let argv = build_stream_argv_scoped(&job, pinned_workdir);
+        let prompt = delivered_prompt(&job);
         let env = self.build_env(&job)?;
 
         tracing::debug!(
@@ -586,7 +584,7 @@ impl ClaudeCodeHarness {
         let mut on_event = on_event;
         let mut names = ToolNameIndex::new();
 
-        let result = run_stream_capture_with_pinned(
+        let result = run_stream_capture_with_pinned_and_stdin(
             &self.bin,
             &argv,
             job.workdir.as_deref(),
@@ -599,6 +597,7 @@ impl ClaudeCodeHarness {
                     on_event(event);
                 }
             }),
+            prompt.as_bytes(),
         )
         .await?;
 
@@ -678,10 +677,9 @@ mod tests {
                 "dontAsk",
                 "--disallowedTools",
                 "Bash,Edit,Write,NotebookEdit",
-                "--",
-                "hello",
             ]
         );
+        assert!(!a.iter().any(|arg| arg == "hello"));
     }
 
     /// A read-only run must not inherit a looser default from workspace
@@ -701,33 +699,51 @@ mod tests {
         }
     }
 
-    /// `-p/--print` is a boolean flag and the prompt is positional, so the
-    /// prompt must follow a `--` end-of-options marker as the last argument.
-    /// Otherwise a task such as `--dangerously-skip-permissions` would turn
-    /// that option on, and a markdown bullet task `- fix x` would fail as an
-    /// unknown option.
+    /// The prompt travels over stdin and never enters argv, so option-shaped,
+    /// quoted, or multiline task text cannot reach the CLI option parser or
+    /// Windows batch-shim argument checks.
     #[test]
-    fn argv_prompt_follows_end_of_options_marker() {
+    fn argv_never_contains_prompt_text_for_special_or_multiline_tasks() {
+        let prompts = [
+            "--dangerously-skip-permissions",
+            "- fix x",
+            "-p",
+            "--",
+            "line 1\nline 2\r\n\"quoted\" 'single'",
+            "Reply with exactly: OK\n",
+        ];
         for build in [build_argv_scoped, build_stream_argv_scoped] {
-            for prompt in ["--dangerously-skip-permissions", "- fix x", "-p", "--"] {
+            for prompt in prompts {
                 let mut j = job(prompt);
                 j.resume = Some("session-1".into());
                 j.workdir = Some("/tmp/work".into());
                 let args = build(&j, None);
-                let (last, rest) = args.split_last().unwrap();
-                assert_eq!(last, prompt);
-                assert_eq!(rest.last().map(String::as_str), Some("--"), "{args:?}");
-                assert_eq!(
-                    rest.iter().filter(|arg| *arg == "--").count(),
-                    1,
-                    "{args:?}"
-                );
+                assert!(!args.iter().any(|arg| arg == "--"), "{args:?}");
                 assert!(
-                    !rest
+                    !args
                         .iter()
                         .any(|arg| arg == "--dangerously-skip-permissions"),
                     "{args:?}"
                 );
+                assert!(
+                    !args
+                        .iter()
+                        .any(|arg| arg.contains('\n') || arg.contains('\r')),
+                    "{args:?}"
+                );
+                if prompt != "-p" && prompt != "--" {
+                    assert!(
+                        !args.iter().any(|arg| arg == prompt || arg.contains(prompt)),
+                        "{args:?}"
+                    );
+                } else if prompt == "-p" {
+                    assert_eq!(
+                        args.iter().filter(|arg| *arg == "-p").count(),
+                        1,
+                        "{args:?}"
+                    );
+                }
+                assert_eq!(delivered_prompt(&j), prompt);
             }
         }
     }

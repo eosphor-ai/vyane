@@ -191,6 +191,7 @@ fn write_fake_streaming_claude(dir: &TempDir) -> std::path::PathBuf {
     fs::write(
         &bin,
         r#"#!/bin/sh
+while IFS= read -r _; do :; done
 printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"harness delta"}]}}'
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"harness final","session_id":"harness-session","usage":{"input_tokens":1,"output_tokens":2}}'
 "#,

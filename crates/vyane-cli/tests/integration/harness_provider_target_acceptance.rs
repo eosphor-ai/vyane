@@ -93,7 +93,7 @@ fn install_fake_claude(bin: &Path, argv: &Path) {
     fs::write(
         &program,
         format!(
-            "#!/bin/sh\n: > \"{argv}\"\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"{argv}\"; done\nprintf '%s\\n' '{envelope}'\n"
+            "#!/bin/sh\nwhile IFS= read -r _; do :; done\n: > \"{argv}\"\nfor arg in \"$@\"; do printf '%s\\n' \"$arg\" >> \"{argv}\"; done\nprintf '%s\\n' '{envelope}'\n"
         ),
     )
     .unwrap();

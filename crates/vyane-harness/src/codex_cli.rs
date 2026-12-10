@@ -7,7 +7,7 @@
 //! codex --ask-for-approval never [--model M] --sandbox <mode> [-c ...]
 //!       [-c model_reasoning_effort="E"]
 //!       exec --json -o <last-message-file> --skip-git-repo-check
-//!       --ignore-user-config -C <workdir> -- <prompt>
+//!       --ignore-user-config [-C <workdir>] -
 //! ```
 //!
 //! Resume shape:
@@ -15,7 +15,7 @@
 //! ```text
 //! codex --ask-for-approval never [--model M] --sandbox <mode> [-c ...]
 //!       exec resume --json -o <last-message-file> --skip-git-repo-check
-//!       --ignore-user-config <session-id> -- <prompt>
+//!       --ignore-user-config <session-id> -
 //! ```
 //!
 //! * `--json` emits JSONL events (parsed for session id + usage); `-o/--output-
@@ -31,13 +31,13 @@
 //!   at process spawn would make argv and runtime behavior disagree.
 //! * `--ask-for-approval never` keeps non-interactive runs headless without
 //!   granting more filesystem access than the selected sandbox.
-//! * The prompt is one positional argument after `--`. When the working
-//!   directory has project instructions, that argument is a bounded
-//!   `AGENTS.md` preamble followed by the task text. Codex also reads
-//!   `AGENTS.md` up to the git root, so the instructions can appear twice,
-//!   and each resume turn includes the preamble again. On Windows an
-//!   unwrappable batch shim refuses the preamble because it contains
-//!   newlines.
+//! * The trailing `-` tells `codex exec` and `codex exec resume` to read the
+//!   prompt from child stdin, so task text (including newlines, quotes, and
+//!   leading `-`) never appears in argv. When the working directory has
+//!   project instructions, that stdin payload starts with a bounded `AGENTS.md`
+//!   preamble followed by the task text. Codex also reads `AGENTS.md` up to
+//!   the git root, so the instructions can appear twice, and each resume turn
+//!   includes the preamble again.
 //! * Custom endpoint: defined **inline** via `-c model_providers.<name>.*`
 //!   config overrides (base URL / wire API / key-env name) plus
 //!   `-c model_provider=<name>` to select it — never by writing the user's
@@ -58,7 +58,8 @@ use crate::agent_stream::{ToolNameIndex, tool_result_event_named};
 use crate::parse::{combine_codex, parse_codex_events};
 use crate::spawn::{
     PINNED_WORKDIR_CHILD_PATH, RunControl, RunResult, Termination, env_key_list, materialize_env,
-    parent_env_snapshot, run_capture_with_pinned, run_stream_capture_with_pinned,
+    parent_env_snapshot, run_capture_with_pinned_and_stdin,
+    run_stream_capture_with_pinned_and_stdin,
 };
 
 /// The Codex binary name (resolved via `PATH` at spawn time).
@@ -286,16 +287,19 @@ fn build_argv_scoped(
         }
     }
 
-    // `--` guards a prompt that begins with `-` from being parsed as a flag.
-    // The preamble stays in the same positional: `codex exec` rejects a
-    // second prompt argument.
-    args.push("--".into());
-    args.push(crate::agents_md::compose_prompt_with_agents_md(
-        &job.prompt,
-        job.workdir.as_deref(),
-    ));
+    // `-` instructs both `codex exec` and `codex exec resume` to read the
+    // prompt (with any bounded AGENTS.md preamble) from stdin instead of argv.
+    args.push("-".into());
 
     Ok(args)
+}
+
+/// Compose the prompt payload delivered on `codex`'s stdin.
+///
+/// When the working directory has project instructions, a bounded `AGENTS.md`
+/// preamble is prepended; otherwise the task text is returned unchanged.
+pub(crate) fn delivered_prompt(job: &HarnessJob) -> String {
+    crate::agents_md::compose_prompt_with_agents_md(&job.prompt, job.workdir.as_deref())
 }
 
 /// Env-var injections for Codex from `job.endpoint`: only the API key value,
@@ -673,6 +677,7 @@ impl CodexCliHarness {
         let last_message_str = last_message_path.to_string_lossy().to_string();
 
         let argv = build_argv_scoped(&job, &last_message_str, job.protocol, pinned_workdir)?;
+        let prompt = delivered_prompt(&job);
         let resuming = job.resume.as_ref().map(|s| !s.is_empty()).unwrap_or(false);
         // On resume, Codex restores the native session cwd. Do not also set the
         // process cwd from the new job, or runtime cwd may diverge from argv.
@@ -697,7 +702,7 @@ impl CodexCliHarness {
             "spawning codex-cli harness"
         );
 
-        let result = run_capture_with_pinned(
+        let result = run_capture_with_pinned_and_stdin(
             &self.bin,
             &argv,
             process_cwd,
@@ -705,53 +710,11 @@ impl CodexCliHarness {
             &env,
             RunControl::new(cancel, job.timeout, job.harness_lifecycle_reporter.clone())
                 .with_spawn_authority(spawn_authority.cloned()),
+            prompt.as_bytes(),
         )
         .await?;
 
-        match result.termination {
-            Termination::Cancelled => Err(VyaneError::cancelled()),
-            Termination::TimedOut => Err(VyaneError::new(
-                ErrorKind::Timeout,
-                "codex-cli harness timed out",
-            )),
-            Termination::Exited(code) => {
-                if code == 0 {
-                    let events = parse_codex_events(&result.stdout);
-                    // Read the authoritative final answer from the -o file.
-                    // A zero exit without it is a harness failure, not an empty
-                    // successful answer.
-                    let last = tokio::fs::read_to_string(last_message_path.as_path())
-                        .await
-                        .map_err(|e| {
-                            VyaneError::with_source(
-                                ErrorKind::HarnessFailed,
-                                format!(
-                                    "codex-cli exited successfully but expected last-message file `{}` was not readable: {e}",
-                                    last_message_path.display()
-                                ),
-                                e,
-                            )
-                        })?;
-                    let parsed = combine_codex(&last, events);
-                    Ok(HarnessOutcome {
-                        text: parsed.text,
-                        native_session_id: parsed.native_session_id,
-                        usage: parsed.usage,
-                        model: None,
-                        exit_code: code,
-                        duration: result.duration,
-                    })
-                } else {
-                    Err(VyaneError::new(
-                        ErrorKind::HarnessFailed,
-                        format!(
-                            "codex-cli exited with code {code}: {}",
-                            stderr_tail(&result.stderr)
-                        ),
-                    ))
-                }
-            }
-        }
+        self.classify_result(result, &last_message_path).await
     }
 
     async fn run_stream_with_context(
@@ -768,6 +731,7 @@ impl CodexCliHarness {
         let last_message_str = last_message_path.to_string_lossy().to_string();
 
         let argv = build_argv_scoped(&job, &last_message_str, job.protocol, pinned_workdir)?;
+        let prompt = delivered_prompt(&job);
         let resuming = job.resume.as_ref().map(|s| !s.is_empty()).unwrap_or(false);
         let process_cwd = if resuming {
             None
@@ -795,7 +759,7 @@ impl CodexCliHarness {
         let mut on_event = on_event;
         let mut names = ToolNameIndex::new();
 
-        let result = run_stream_capture_with_pinned(
+        let result = run_stream_capture_with_pinned_and_stdin(
             &self.bin,
             &argv,
             process_cwd,
@@ -808,6 +772,7 @@ impl CodexCliHarness {
                     on_event(event);
                 }
             }),
+            prompt.as_bytes(),
         )
         .await?;
 
@@ -868,12 +833,15 @@ impl CodexCliHarness {
                         duration: result.duration,
                     })
                 } else {
+                    let tail = stderr_tail(&result.stderr);
+                    let detail = if tail.is_empty() {
+                        result.stdin_write_error.unwrap_or_default()
+                    } else {
+                        tail
+                    };
                     Err(VyaneError::new(
                         ErrorKind::HarnessFailed,
-                        format!(
-                            "codex-cli exited with code {code}: {}",
-                            stderr_tail(&result.stderr)
-                        ),
+                        format!("codex-cli exited with code {code}: {detail}"),
                     ))
                 }
             }
@@ -998,10 +966,40 @@ mod tests {
         assert!(a.iter().any(|x| x == "--json"));
         assert!(a.iter().any(|x| x == "--skip-git-repo-check"));
         assert!(a.iter().any(|x| x == "--ignore-user-config"));
-        // Prompt is last, guarded by `--`.
-        assert_eq!(a[a.len() - 2], "--");
-        assert_eq!(a[a.len() - 1], "hi");
+        // Trailing `-` reads the prompt from stdin; prompt text stays out of argv.
+        assert_eq!(a.last().map(String::as_str), Some("-"));
+        assert!(!a.iter().any(|x| x == "--"));
+        assert!(!a.iter().any(|x| x == "hi"));
         assert!(!a.iter().any(|x| x == "resume"));
+    }
+
+    #[test]
+    fn argv_never_contains_prompt_text_for_fresh_or_resumed_runs() {
+        let prompts = [
+            "--dangerously-bypass-approvals-and-sandbox",
+            "- fix x",
+            "line 1\nline 2\r\n\"quoted\" 'single'",
+            "Reply with exactly: OK\n",
+        ];
+        for resume in [None, Some("thread-77")] {
+            for prompt in prompts {
+                let mut j = job(prompt);
+                j.resume = resume.map(str::to_string);
+                j.workdir = Some("/tmp/proj".into());
+                let a = build_argv(&j, "/tmp/lm.txt", Protocol::OpenaiResponses).unwrap();
+                assert_eq!(a.last().map(String::as_str), Some("-"), "{a:?}");
+                assert!(!a.iter().any(|arg| arg == "--"), "{a:?}");
+                assert!(
+                    !a.iter().any(|arg| arg == prompt || arg.contains(prompt)),
+                    "{a:?}"
+                );
+                assert!(
+                    !a.iter().any(|arg| arg.contains('\n') || arg.contains('\r')),
+                    "{a:?}"
+                );
+                assert_eq!(delivered_prompt(&j), prompt);
+            }
+        }
     }
 
     #[test]

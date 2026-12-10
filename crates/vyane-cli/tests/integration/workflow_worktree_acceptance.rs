@@ -114,6 +114,7 @@ impl Fixture {
         fs::write(
             &claude,
             r#"#!/bin/sh
+while IFS= read -r _; do :; done
 printf 'agent output\n' > "$PWD/agent-$$.txt"
 printf '%s\n' '{"result":"wrote a file","session_id":"worktree-acceptance"}'
 "#,
