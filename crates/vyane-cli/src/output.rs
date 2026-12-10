@@ -2821,7 +2821,14 @@ const PATH_TERMINATORS: &[char] = &['"', '\'', '`', ')', ']', '>', '}', ',', ';'
 const PATH_LEADERS: &[char] = &['"', '\'', '`', '(', '[', '<', '{', '=', ':', ','];
 
 fn is_bidi_control(ch: char) -> bool {
-    matches!(ch, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
 }
 
 /// Mask every path that starts at the beginning of `word` or right after a
@@ -3735,8 +3742,20 @@ mod tests {
 
     #[test]
     fn failure_summary_strips_bidi_controls_and_the_error_line_is_terminal_safe() {
+        for (label, raw, expected) in [
+            ("arabic letter mark", "safe\u{061C}txt", "safe txt"),
+            ("left to right mark", "a\u{200E}b", "a b"),
+            ("right to left mark", "a\u{200F}b", "a b"),
+            ("left to right embedding", "a\u{202A}b", "a b"),
+            ("right to left override", "a\u{202E}b", "a b"),
+            ("left isolate", "a\u{2066}b", "a b"),
+            ("pop directional isolate", "a\u{2069}b", "a b"),
+        ] {
+            assert_eq!(sanitize_failure_message(raw), expected, "{label}");
+        }
+
         let text = sanitize_failure_message("safe\u{202E}txt.exe \u{2066}x\u{2069} \u{200F}y");
-        for bidi in ['\u{202E}', '\u{2066}', '\u{2069}', '\u{200F}'] {
+        for bidi in ['\u{202E}', '\u{2066}', '\u{2069}', '\u{200F}', '\u{061C}'] {
             assert!(!text.contains(bidi), "{text:?}");
         }
         assert_eq!(text, "safe txt.exe x y");

@@ -159,7 +159,7 @@ model in `modelUsage`, or the `system`/`init` event in stream mode; `agy`'s
 `init.model`), the run record carries it as the additive `effective_model`
 field and `vyane history` shows `provider/(harness default: <model>)`. Nothing
 is recorded when the CLI reports no model or several, or when the reported id
-is longer than 128 characters or contains whitespace or control characters.
+is longer than 128 characters or contains whitespace, a control character, or a Unicode format character.
 
 `vyane roundtable` (and MCP `vyane_roundtable`) runs every turn as a direct
 HTTP call, like `vyane collaborate`. A participant on a provider with an empty

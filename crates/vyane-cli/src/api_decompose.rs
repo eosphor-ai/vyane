@@ -778,6 +778,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn provider_hint_rejects_bidi_and_format_controls() {
+        assert!(validate_provider_hint("openai").is_ok());
+        assert!(validate_provider_hint("模型").is_ok());
+        for (label, provider) in [
+            ("arabic letter mark", "oa\u{061C}i"),
+            ("soft hyphen", "open\u{00AD}ai"),
+            ("left to right mark", "oa\u{200E}i"),
+            ("right to left override", "oa\u{202E}i"),
+            ("left isolate", "oa\u{2066}i"),
+            ("zero width space", "open\u{200B}ai"),
+            ("byte order mark", "\u{FEFF}openai"),
+        ] {
+            let error = validate_provider_hint(provider).expect_err(label);
+            assert_eq!(error.code, "invalid_provider", "{label}");
+        }
+    }
+
+    #[test]
     fn debug_redacts_every_request_and_response_dto() {
         let request = DecomposeHttpRequest {
             task: Some("CANARY_RAW_TASK".into()),
