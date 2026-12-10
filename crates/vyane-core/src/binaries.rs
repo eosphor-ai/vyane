@@ -310,7 +310,21 @@ pub fn resolve_launch(argv: &[String]) -> Result<LaunchPlan, UnsafeBatchLaunchEr
 }
 
 /// Resolve `argv` into a concrete [`LaunchPlan`] using `path` (or the process
-/// `PATH` when `path` is `None`).
+/// `PATH` when `path` is `None`), allowing recognized vendor `.cmd` launchers.
+///
+/// See [`resolve_launch_with_options`] for the step-by-step resolution rules
+/// and to disable vendor-launcher unwrapping for callers that do not inject
+/// companion environment variables.
+pub fn resolve_launch_with_path(
+    argv: &[String],
+    path: Option<&OsStr>,
+) -> Result<LaunchPlan, UnsafeBatchLaunchError> {
+    resolve_launch_with_options(argv, path, true)
+}
+
+/// Resolve `argv` into a concrete [`LaunchPlan`] using `path` (or the process
+/// `PATH` when `path` is `None`), unwrapping recognized vendor `.cmd` launchers
+/// only when `allow_vendor_launcher` is `true`.
 ///
 /// On POSIX this returns `argv` untouched with [`LaunchKind::Direct`] and an
 /// empty `env`. On Windows:
@@ -319,16 +333,19 @@ pub fn resolve_launch(argv: &[String]) -> Result<LaunchPlan, UnsafeBatchLaunchEr
 ///    [`resolve_executable_path`] (paths with separators).
 /// 2. Non-batch targets return [`LaunchKind::Direct`].
 /// 3. Pure forwarding `.bat`/`.cmd` shims unwrap to [`LaunchKind::ForwardingShim`].
-/// 4. When generic shim unwrapping fails and the resolved batch filename is
-///    `cursor-agent.cmd` or `agent.cmd`, the strict Cursor vendor-launcher
-///    recognizer checks the exact `.cmd` template and directory layout and
-///    returns [`LaunchKind::VendorLauncher`] (`node.exe` + `[<index.js>, ...]`
-///    + `CURSOR_INVOKED_AS`).
-/// 5. Any other unwrappable batch file requires both a batch-safe program path
-///    and batch-safe arguments, failing closed with [`UnsafeBatchLaunchError`].
-pub fn resolve_launch_with_path(
+/// 4. When `allow_vendor_launcher` is `true`, generic shim unwrapping fails,
+///    and the resolved batch filename is `cursor-agent.cmd` or `agent.cmd`, the
+///    strict Cursor vendor-launcher recognizer checks the exact `.cmd` template
+///    and directory layout and returns [`LaunchKind::VendorLauncher`]
+///    (`node.exe` + `[<index.js>, ...]` + `CURSOR_INVOKED_AS`).
+/// 5. Any other unwrappable batch file (including vendor `.cmd` launchers when
+///    `allow_vendor_launcher` is `false`) requires both a batch-safe program
+///    path and batch-safe arguments, failing closed with
+///    [`UnsafeBatchLaunchError`].
+pub fn resolve_launch_with_options(
     argv: &[String],
     path: Option<&OsStr>,
+    allow_vendor_launcher: bool,
 ) -> Result<LaunchPlan, UnsafeBatchLaunchError> {
     if argv.is_empty() {
         return Ok(LaunchPlan {
@@ -354,7 +371,7 @@ pub fn resolve_launch_with_path(
     };
     let effective_path = path.or(env_path.as_deref());
     let env = LookupEnv::host(effective_path, pathext.as_deref());
-    resolve_launch_with(argv, &env, None)
+    resolve_launch_inner(argv, &env, None, allow_vendor_launcher)
 }
 
 /// Prepare `argv` for subprocess execution without exposing batch files to
@@ -382,10 +399,7 @@ pub fn launch_argv(argv: &[String]) -> Result<Vec<String>, UnsafeBatchLaunchErro
     if !IS_WINDOWS || argv.is_empty() {
         return Ok(argv.to_vec());
     }
-    let pathext = env_pathext();
-    let env_path = std::env::var_os("PATH");
-    let env = LookupEnv::host(env_path.as_deref(), pathext.as_deref());
-    resolve_launch_inner(argv, &env, None, false).map(LaunchPlan::into_argv)
+    resolve_launch_with_options(argv, None, false).map(LaunchPlan::into_argv)
 }
 
 // ── Cross-platform testable core ─────────────────────────────────────────────
@@ -1454,8 +1468,9 @@ struct CursorVersionKey {
 
 /// Match `name` against Cursor's `.ps1` version directory regex
 /// `^\d{4}\.\d{1,2}\.\d{1,2}(-\d{2}-\d{2}-\d{2})?-[a-f0-9]+$` (PowerShell
-/// `-match` is ASCII-hex case-insensitive) and return the `Parse-VersionString`
-/// date integer (`YYYYMMDD`) plus the optional build timestamp (`HHMMSS`).
+/// `-match` is ASCII-hex case-insensitive) and extract `Parse-VersionString`'s
+/// date-only key (`YYYYMMDD`) plus the optional build timestamp (`HHMMSS`) used
+/// by Vyane as a same-day tie-breaker on top of `.ps1`'s date key.
 fn parse_cursor_version_key(name: &str) -> Option<CursorVersionKey> {
     let (date_part, rest) = name.split_once('-')?;
     let mut date_iter = date_part.split('.');
@@ -1519,10 +1534,13 @@ fn parse_cursor_version_key(name: &str) -> Option<CursorVersionKey> {
     Some(CursorVersionKey { date, hms })
 }
 
-/// Select the unique latest version directory name using `cursor-agent.ps1`'s
-/// case-insensitive regex and `Parse-VersionString` date key (`YYYYMMDD`),
-/// breaking same-day ties by `HH-MM-SS` when every candidate tied at the
-/// maximum date carries a build timestamp with a unique maximum `HHMMSS`.
+/// Select the unique latest version directory name matching `cursor-agent.ps1`'s
+/// case-insensitive version regex.
+///
+/// `cursor-agent.ps1`'s `Parse-VersionString` computes only the `YYYYMMDD` date
+/// key; on top of that primary date key, Vyane adds an `HH-MM-SS` tie-breaker
+/// that picks the newer (maximum `HHMMSS`) build when every candidate tied at
+/// the maximum date carries a build timestamp with a unique latest `HHMMSS`.
 /// Returns `None` when no directory matches or when two or more maximum-date
 /// candidates remain indistinguishable.
 fn select_cursor_version_name(names: &[String]) -> Option<&str> {
@@ -1615,7 +1633,10 @@ fn has_windows_reparse_point(_meta: &std::fs::Metadata) -> bool {
 fn is_directory_like_entry(entry: &std::fs::DirEntry) -> Option<bool> {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
-    let meta = std::fs::symlink_metadata(entry.path()).ok()?;
+    // `DirEntry::metadata()` on Windows reads the cached `WIN32_FIND_DATAW`
+    // from `FindFirstFileW`/`FindNextFileW` without traversing symlinks or
+    // issuing a separate `stat` syscall, avoiding the enumeration-to-stat race.
+    let meta = entry.metadata().ok()?;
     Some(meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0)
 }
 
@@ -1736,10 +1757,8 @@ fn resolve_cursor_vendor_launcher_with(
 
             let mut dir_names = Vec::new();
             for entry in std::fs::read_dir(&versions_dir).ok()? {
-                let Ok(entry) = entry else {
-                    continue;
-                };
-                if !entry_is_dir(&entry).unwrap_or(false) {
+                let entry = entry.ok()?;
+                if !entry_is_dir(&entry)? {
                     continue;
                 }
                 if let Ok(name) = entry.file_name().into_string() {
@@ -1784,7 +1803,8 @@ fn resolve_cursor_vendor_launcher_with(
     })
 }
 
-pub(crate) fn resolve_launch_with(
+#[cfg(test)]
+fn resolve_launch_with(
     argv: &[String],
     env: &LookupEnv<'_>,
     override_catalog: Option<&Mutex<InterpreterCatalog>>,
@@ -3321,8 +3341,10 @@ mod tests {
     }
 
     #[test]
-    fn cursor_version_selection_ps1_parity_case_insensitive_hex_and_same_day_hms() {
-        // 1. Uppercase / mixed-case hex commit hashes match PowerShell `-match`.
+    fn cursor_version_selection_adds_newer_hms_tiebreak_over_ps1_date_key() {
+        // 1. Uppercase / mixed-case hex commit hashes match PowerShell `-match`,
+        //    and same-day builds add a newer-build (`HHMMSS` max) tie-breaker on
+        //    top of `cursor-agent.ps1`'s date-only `YYYYMMDD` key.
         let upper_dir = tempfile::tempdir().unwrap();
         fs::write(
             upper_dir.path().join("cursor-agent.cmd"),
@@ -3426,48 +3448,83 @@ mod tests {
     }
 
     #[test]
-    fn cursor_version_scan_skips_vanished_stat_failing_entries_and_fails_closed_when_empty() {
+    fn cursor_version_scan_uses_enumerated_metadata_without_downgrading_to_older_version() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let launcher = root.join("cursor-agent.cmd");
         fs::write(&launcher, SAMPLE_CURSOR_TOP_CMD).unwrap();
+        install_cursor_version(root, "2026.10.22-27dcf5f");
         let (latest_node, latest_index) = install_cursor_version(root, "2026.12.04-3564be9");
-        let vanishing_dir = root.join("versions").join("2026.12.31-deadbeef");
-        fs::create_dir_all(&vanishing_dir).unwrap();
-
         let env = win_env(None, None);
-        let mut saw_vanishing = false;
-        let resolved = resolve_cursor_vendor_launcher_with(&launcher, &env, None, |entry| {
+
+        // 1. On Windows, `DirEntry::metadata()` comes from enumeration data
+        //    (`WIN32_FIND_DATAW`) without a second `stat`: an older sibling
+        //    removed right after `read_dir` yields it still classifies cleanly
+        //    and does not block selecting the valid newer version.
+        #[cfg(windows)]
+        {
+            let mut saw_older = false;
+            let resolved = resolve_cursor_vendor_launcher_with(&launcher, &env, None, |entry| {
+                if entry.file_name() == OsStr::new("2026.10.22-27dcf5f") {
+                    saw_older = true;
+                    fs::remove_dir_all(entry.path()).unwrap();
+                    let classified = is_directory_like_entry(entry);
+                    assert_eq!(
+                        classified,
+                        Some(true),
+                        "Windows DirEntry::metadata() must classify deleted entry from enumeration data"
+                    );
+                    return classified;
+                }
+                is_directory_like_entry(entry)
+            });
+            assert!(saw_older);
+            let target = resolved.expect("older sibling deleted mid-scan must not block latest");
+            assert_eq!(target.node_exe, latest_node);
+            assert_eq!(target.index_js, latest_index);
+            assert_eq!(target.invoked_as, "cursor-agent.cmd");
+        }
+        #[cfg(not(windows))]
+        let _ = (&latest_node, &latest_index);
+
+        // 2. On Windows, if the newest enumerated version directory disappears
+        //    right after `read_dir` yields it, `DirEntry::metadata()` still
+        //    includes it as the maximum version candidate, so target validation
+        //    fails closed rather than silently falling back to an older version.
+        #[cfg(windows)]
+        {
+            let newest_dir = root.join("versions").join("2026.12.31-deadbeef");
+            fs::create_dir_all(&newest_dir).unwrap();
+            let mut saw_newest = false;
+            let resolved = resolve_cursor_vendor_launcher_with(&launcher, &env, None, |entry| {
+                if entry.file_name() == OsStr::new("2026.12.31-deadbeef") {
+                    saw_newest = true;
+                    fs::remove_dir_all(entry.path()).unwrap();
+                }
+                is_directory_like_entry(entry)
+            });
+            assert!(saw_newest);
+            assert!(
+                resolved.is_none(),
+                "vanished newest enumerated version must fail closed rather than downgrading"
+            );
+        }
+
+        // 3. Cross-platform: if classifying any `versions/` entry returns `None`,
+        //    resolution fails closed instead of skipping it and falling back to
+        //    an older version.
+        fs::create_dir_all(root.join("versions").join("2026.12.31-deadbeef")).unwrap();
+        let unclassified = resolve_cursor_vendor_launcher_with(&launcher, &env, None, |entry| {
             if entry.file_name() == OsStr::new("2026.12.31-deadbeef") {
-                saw_vanishing = true;
-                // Delete the directory after `read_dir` yielded the `DirEntry`
-                // and before `symlink_metadata` runs, reproducing a concurrent
-                // Cursor update deleting a sibling directory mid-scan.
-                fs::remove_dir_all(entry.path()).unwrap();
-                let real_stat = is_directory_like_entry(entry);
-                #[cfg(windows)]
-                assert_eq!(
-                    real_stat, None,
-                    "deleted entry on Windows must fail symlink_metadata"
-                );
-                #[cfg(not(windows))]
-                let _ = real_stat;
-                return None;
+                None
+            } else {
+                is_directory_like_entry(entry)
             }
-            is_directory_like_entry(entry)
         });
-
-        assert!(saw_vanishing, "read_dir must observe the transient entry");
-        let target = resolved.expect(
-            "transient stat-failing sibling entry must be skipped rather than aborting scan",
+        assert!(
+            unclassified.is_none(),
+            "unclassified versions/ entry must fail closed rather than downgrading"
         );
-        assert_eq!(target.node_exe, latest_node);
-        assert_eq!(target.index_js, latest_index);
-        assert_eq!(target.invoked_as, "cursor-agent.cmd");
-
-        // When every candidate fails stat (no valid version remains), resolution fails closed.
-        let none_left = resolve_cursor_vendor_launcher_with(&launcher, &env, None, |_entry| None);
-        assert!(none_left.is_none());
     }
 
     #[test]
@@ -3525,6 +3582,26 @@ mod tests {
 
         #[cfg(windows)]
         {
+            let path_os = OsString::from(root);
+            let allowed = resolve_launch_with_options(
+                &["agent".to_owned(), "-p".to_owned(), "x & y".to_owned()],
+                Some(&path_os),
+                true,
+            )
+            .unwrap();
+            assert_eq!(allowed.kind, LaunchKind::VendorLauncher);
+
+            let disallowed = resolve_launch_with_options(
+                &["agent".to_owned(), "-p".to_owned(), "x & y".to_owned()],
+                Some(&path_os),
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                disallowed.message().contains("refusing to run batch file"),
+                "expected resolve_launch_with_options(_, _, false) batch refusal, got: {disallowed}"
+            );
+
             let err = launch_argv(&[
                 agent_cmd.to_string_lossy().into_owned(),
                 "-p".to_owned(),

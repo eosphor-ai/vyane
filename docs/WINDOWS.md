@@ -248,23 +248,34 @@ CLI contracts. The platform split in source is:
   `cursor-agent.cmd` or `agent.cmd` file is at most 4 KiB and, after CRLF/LF
   normalization and stripping blank and `REM`/`rem` lines, matches one of the
   two built-in Cursor launcher templates line-for-line. Only `CursorCliHarness`
-  (and harness binary probing) takes this `vyane_core::binaries::resolve_launch`
-  vendor-launcher path; generic `vyane_core::binaries::launch_argv` callers
-  (other CLI harnesses and `vyane-goal` `cmd:` acceptance commands) never unwrap
-  vendor launchers and retain standard unwrappable-batch rules. When matched,
+  (and the `cursor-cli` entry in `vyane_harness::probe_harness`, or explicit
+  `vyane_harness::probe_binary_with(..., true)`) enables this
+  `vyane_core::binaries::resolve_launch` vendor-launcher path; every other CLI
+  harness (built-in adapters and `GenericCliHarness`) probes with
+  `allow_vendor_launcher = false` (reporting `available: false`,
+  `reason: "batch_wrapper_refused"` when pointed at `cursor-agent` or `agent`)
+  and, like `vyane-goal` `cmd:` acceptance commands, dispatches through generic
+  `vyane_core::binaries::launch_argv`, which never unwraps vendor launchers and
+  retains standard unwrappable-batch rules. When matched for `cursor-cli`,
   `resolve_launch_with_path` resolves `<launcher-dir>\node.exe` + `index.js` or
   the unique latest `<launcher-dir>\versions\<version>\node.exe` + `index.js`:
   it matches `cursor-agent.ps1`'s version regex with ASCII case-insensitive hex
-  commit hashes, orders primarily by `Parse-VersionString`'s `YYYYMMDD` date
-  key, breaks same-day multiple-build ties by `HH-MM-SS` when every candidate at
-  the maximum date carries a `YYYY.MM.DD-HH-MM-SS-<commit>` timestamp with a
-  unique latest `HHMMSS`, skips individual `versions\` entries whose `stat`
-  fails mid-scan (for example a sibling directory removed during a concurrent
-  Cursor update), and refuses directories, disguised interpreters, and
+  commit hashes, orders primarily by `Parse-VersionString`'s date-only
+  `YYYYMMDD` key, adds an `HH-MM-SS` tie-breaker on top of `ps1`'s date key to
+  pick the newer (maximum `HHMMSS`) build when every candidate at the maximum
+  date carries a `YYYY.MM.DD-HH-MM-SS-<commit>` timestamp with a unique latest
+  `HHMMSS`, classifies `versions\` entries on Windows via `DirEntry::metadata()`
+  from directory enumeration data without an extra per-entry `stat` syscall
+  (failing closed if directory iteration or metadata classification fails, or if
+  the enumerated latest version directory disappears before target validation,
+  rather than skipping it and falling back to an older version; if a concurrent
+  update removes a newer directory before enumeration sees it, only the versions
+  still present during enumeration can be considered, which could select an
+  older complete version), and refuses directories, disguised interpreters, and
   symlinks/junctions. It then prepends `<index.js>` ahead of the adapter flags
   and injects `CURSOR_INVOKED_AS` through `EnvPolicy` (`NODE_COMPILE_CACHE` is
-  not synthesized). Probes report `reason: "vendor_launcher"` (`available:
-  true`), keeping paths omitted unless `--show-paths` is passed.
+  not synthesized). `cursor-cli` probes report `reason: "vendor_launcher"`
+  (`available: true`), keeping paths omitted unless `--show-paths` is passed.
   `versions\promote-staged.cmd` is intentionally not executed, so staged Cursor
   self-updates are not promoted when Vyane probes or launches Cursor CLI. If a
   future Cursor update changes the `.cmd` launcher text, or if the installation

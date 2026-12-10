@@ -65,7 +65,7 @@ pub use attachments::{
 pub use binaries::{
     LaunchKind, LaunchPlan, UnsafeBatchLaunchError, cmd_shim_target, has_path_separator,
     is_executable_file, launch_argv, resolve_executable_path, resolve_launch,
-    resolve_launch_with_path, which,
+    resolve_launch_with_options, resolve_launch_with_path, which,
 };
 pub use chat::{ChatMessage, ChatOutcome, ChatRequest, Role, StreamEvent};
 pub use cost::{ModelTokenRate, estimate_configured_cost};

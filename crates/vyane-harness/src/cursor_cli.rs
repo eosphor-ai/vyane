@@ -503,27 +503,8 @@ impl Harness for CursorCliHarness {
     }
 
     async fn available(&self) -> bool {
-        #[cfg(windows)]
-        {
-            let bin = self.bin.clone();
-            let search_path = self.parent_env.as_ref().map(|entries| {
-                entries
-                    .iter()
-                    .rev()
-                    .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
-                    .map(|(_, value)| std::ffi::OsString::from(value))
-                    .unwrap_or_default()
-            });
-            tokio::task::spawn_blocking(move || {
-                crate::probe::probe_binary_with(&bin, search_path.as_deref()).available()
-            })
+        crate::probe::binary_available_with_parent_env(&self.bin, self.parent_env.as_deref(), true)
             .await
-            .unwrap_or(false)
-        }
-        #[cfg(not(windows))]
-        {
-            crate::probe::binary_available(&self.bin).await
-        }
     }
 
     async fn run(&self, job: HarnessJob, cancel: CancellationToken) -> Result<HarnessOutcome> {

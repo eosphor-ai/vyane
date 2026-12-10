@@ -5,18 +5,19 @@
 //! if the name is a path, check that path directly) via
 //! [`vyane_core::binaries`] without spawning it.
 //!
-//! [`probe_harness`] and [`probe_binary`] give the same answer with a closed
-//! reason. They apply the launch rules too: on Windows a `.cmd`/`.bat` file
-//! only counts when [`vyane_core::binaries::resolve_launch_with_path`] can
-//! unwrap it to a direct executable for any argument. They never execute the
-//! file they find.
+//! [`probe_harness`] and [`probe_binary`] give the same answer as
+//! [`vyane_core::Harness::available`] with a closed reason. They apply the
+//! launch rules too: on Windows a `.cmd`/`.bat` file only counts when
+//! [`vyane_core::binaries::resolve_launch_with_options`] can unwrap it to a
+//! direct executable for any argument (with vendor `.cmd` launcher unwrapping
+//! enabled only for `cursor-cli`). They never execute the file they find.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use vyane_core::binaries::{
-    IS_WINDOWS, LaunchKind, has_path_separator, resolve_executable_path, resolve_launch_with_path,
-    which,
+    IS_WINDOWS, LaunchKind, has_path_separator, resolve_executable_path,
+    resolve_launch_with_options, which,
 };
 
 /// Named CLI harnesses and the program name each adapter launches by default.
@@ -128,11 +129,15 @@ impl BinaryProbe {
 /// `PATH`, or `None` for an unknown name. Runs no subprocess.
 #[must_use]
 pub fn probe_harness(harness: &str) -> Option<BinaryProbe> {
-    let (_, bin) = PROBED_HARNESS_BINARIES
+    probe_harness_with(harness, None)
+}
+
+fn probe_harness_with(harness: &str, path: Option<&OsStr>) -> Option<BinaryProbe> {
+    let &(name, bin) = PROBED_HARNESS_BINARIES
         .iter()
         .find(|(name, _)| *name == harness)?;
-    let probe = probe_binary(bin);
-    if harness == "agy" {
+    let probe = probe_binary_with(bin, path, name == "cursor-cli");
+    if name == "agy" {
         // Mirrors `AgyHarness::available`: Linux only, and bubblewrap must exist.
         if !cfg!(target_os = "linux") {
             return Some(BinaryProbe {
@@ -141,7 +146,7 @@ pub fn probe_harness(harness: &str) -> Option<BinaryProbe> {
                 ..probe
             });
         }
-        if probe.available() && !probe_binary("bwrap").available() {
+        if probe.available() && !probe_binary_with("bwrap", path, false).available() {
             return Some(BinaryProbe {
                 reason: BinaryProbeReason::SandboxUnavailable,
                 ..probe
@@ -151,17 +156,25 @@ pub fn probe_harness(harness: &str) -> Option<BinaryProbe> {
     Some(probe)
 }
 
-/// Probe `bin` on the process `PATH`. See [`probe_binary_with`].
+/// Probe `bin` on the process `PATH` without vendor-launcher unwrapping.
+/// See [`probe_binary_with`].
 #[must_use]
 pub fn probe_binary(bin: &str) -> BinaryProbe {
-    probe_binary_with(bin, None)
+    probe_binary_with(bin, None, false)
 }
 
 /// Probe `bin` on `path` (or the process `PATH` when `None`) with the lookup
-/// and launch rules of [`vyane_core::binaries`]. Runs no subprocess: it only
-/// inspects files and, for Windows batch files, parses them.
+/// and launch rules of [`vyane_core::binaries`]. Only callers whose dispatch
+/// path unwraps recognized vendor `.cmd` launchers and injects their companion
+/// environment variables (currently `cursor-cli`) pass
+/// `allow_vendor_launcher = true`. Runs no subprocess: it only inspects files
+/// and, for Windows batch files, parses them.
 #[must_use]
-pub fn probe_binary_with(bin: &str, path: Option<&OsStr>) -> BinaryProbe {
+pub fn probe_binary_with(
+    bin: &str,
+    path: Option<&OsStr>,
+    allow_vendor_launcher: bool,
+) -> BinaryProbe {
     if bin.is_empty() {
         return BinaryProbe::reason(BinaryProbeReason::NotFound, None);
     }
@@ -181,7 +194,7 @@ pub fn probe_binary_with(bin: &str, path: Option<&OsStr>) -> BinaryProbe {
         found.to_string_lossy().into_owned(),
         PROBE_UNSAFE_ARGUMENT.to_owned(),
     ];
-    match resolve_launch_with_path(&argv, search) {
+    match resolve_launch_with_options(&argv, search, allow_vendor_launcher) {
         Ok(plan) if !is_batch_path(Path::new(&plan.program)) => {
             let reason = match plan.kind {
                 LaunchKind::VendorLauncher => BinaryProbeReason::VendorLauncher,
@@ -251,29 +264,39 @@ fn search_dirs(search: Option<&OsStr>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Whether `bin` is present and executable on this machine.
-///
-/// * If `bin` contains a path separator, that path is resolved via
-///   [`vyane_core::binaries::resolve_executable_path`].
-/// * Otherwise `PATH` is searched via [`vyane_core::binaries::which`] (on
-///   Windows enforcing launchable `PATHEXT` extensions and never returning
-///   implicit current-directory hits).
+/// Whether `bin` is present and directly launchable on this machine under
+/// standard non-vendor harness launch rules.
 ///
 /// Runs no subprocess. Returns quickly; async only so it fits the trait's
 /// `async fn available`.
 pub(crate) async fn binary_available(bin: &str) -> bool {
-    let bin = bin.to_string();
-    // Filesystem checks are cheap and blocking; run them on a blocking thread so
-    // we never stall the async runtime, and so the API stays `async`.
-    tokio::task::spawn_blocking(move || resolve_executable(&bin).is_some())
-        .await
-        .unwrap_or(false)
+    binary_available_with_parent_env(bin, None, false).await
 }
 
-/// Resolve `bin` to an executable path using the process `PATH`, or `None` if
-/// not found.
-pub(crate) fn resolve_executable(bin: &str) -> Option<PathBuf> {
-    resolve_executable_with(bin, None)
+/// Whether `bin` is present and launchable using `parent_env`'s `PATH` (or the
+/// process `PATH` when `parent_env` is `None`), enabling vendor `.cmd` launcher
+/// unwrapping only when `allow_vendor_launcher` is `true`.
+pub(crate) async fn binary_available_with_parent_env(
+    bin: &str,
+    parent_env: Option<&[(String, String)]>,
+    allow_vendor_launcher: bool,
+) -> bool {
+    let bin = bin.to_string();
+    let search_path = parent_env.map(|entries| {
+        entries
+            .iter()
+            .rev()
+            .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            .map(|(_, value)| OsString::from(value))
+            .unwrap_or_default()
+    });
+    // Filesystem checks are cheap and blocking; run them on a blocking thread so
+    // we never stall the async runtime, and so the API stays `async`.
+    tokio::task::spawn_blocking(move || {
+        probe_binary_with(&bin, search_path.as_deref(), allow_vendor_launcher).available()
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Resolve `bin` to an executable path using `path` (or the process `PATH`
@@ -422,12 +445,12 @@ mod tests {
     fn probe_reports_not_found_for_missing_names() {
         let dir = tempfile::tempdir().unwrap();
         let path_os = OsString::from(dir.path());
-        let probe = probe_binary_with("vyane-probe-missing", Some(&path_os));
+        let probe = probe_binary_with("vyane-probe-missing", Some(&path_os), false);
         assert_eq!(probe.reason, BinaryProbeReason::NotFound);
         assert!(!probe.available());
         assert_eq!(probe.path, None);
         assert_eq!(
-            probe_binary_with("", Some(&path_os)).reason,
+            probe_binary_with("", Some(&path_os), false).reason,
             BinaryProbeReason::NotFound
         );
     }
@@ -443,13 +466,13 @@ mod tests {
         fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
         let path_os = OsString::from(dir.path());
 
-        let probe = probe_binary_with("probe-tool", Some(&path_os));
+        let probe = probe_binary_with("probe-tool", Some(&path_os), false);
         assert_eq!(probe.reason, BinaryProbeReason::NotExecutable);
         assert_eq!(probe.path.as_deref(), Some(script.as_path()));
         assert!(!probe.available());
 
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-        let probe = probe_binary_with("probe-tool", Some(&path_os));
+        let probe = probe_binary_with("probe-tool", Some(&path_os), false);
         assert_eq!(probe.reason, BinaryProbeReason::Found);
         assert_eq!(probe.path.as_deref(), Some(script.as_path()));
         assert!(probe.available());
@@ -464,7 +487,7 @@ mod tests {
 
         let exe = dir.path().join("direct-tool.exe");
         fs::write(&exe, b"not a real program").unwrap();
-        let probe = probe_binary_with("direct-tool", Some(&path_os));
+        let probe = probe_binary_with("direct-tool", Some(&path_os), false);
         assert_eq!(probe.reason, BinaryProbeReason::Found);
         assert_eq!(probe.path.as_deref(), Some(exe.as_path()));
 
@@ -472,7 +495,7 @@ mod tests {
         fs::write(&real, b"not a real program either").unwrap();
         let shim = dir.path().join("shim-tool.cmd");
         fs::write(&shim, "@\"%~dp0real-tool.exe\" %*\r\n").unwrap();
-        let probe = probe_binary_with("shim-tool", Some(&path_os));
+        let probe = probe_binary_with("shim-tool", Some(&path_os), false);
         assert_eq!(probe.reason, BinaryProbeReason::ForwardingShim);
         assert!(probe.available());
         assert_eq!(probe.path.as_deref(), Some(shim.as_path()));
@@ -489,13 +512,13 @@ mod tests {
             format!("@echo off\r\necho ran>\"{}\"\r\n", marker.display()),
         )
         .unwrap();
-        let probe = probe_binary_with("batch-tool", Some(&path_os));
+        let probe = probe_binary_with("batch-tool", Some(&path_os), false);
         assert_eq!(probe.reason, BinaryProbeReason::BatchWrapperRefused);
         assert!(!probe.available());
 
         let ps1 = dir.path().join("script-tool.ps1");
         fs::write(&ps1, "Write-Output ran\r\n").unwrap();
-        let probe = probe_binary_with("script-tool", Some(&path_os));
+        let probe = probe_binary_with("script-tool", Some(&path_os), false);
         assert_eq!(probe.reason, BinaryProbeReason::ScriptWrapperOnly);
         assert_eq!(probe.path.as_deref(), Some(ps1.as_path()));
         assert!(!probe.available());
@@ -578,7 +601,7 @@ mod tests {
         fs::write(latest_ver.join("index.js"), b"// latest").unwrap();
 
         let path_os = OsString::from(root);
-        let probe = probe_binary_with("cursor-agent", Some(&path_os));
+        let probe = probe_binary_with("cursor-agent", Some(&path_os), true);
         assert_eq!(probe.reason, BinaryProbeReason::VendorLauncher);
         assert_eq!(probe.reason.as_str(), "vendor_launcher");
         assert!(probe.available());
@@ -590,6 +613,28 @@ mod tests {
                 .map(|p| p.to_string_lossy().to_ascii_lowercase()),
             Some(expected_node.to_string_lossy().to_ascii_lowercase())
         );
+        let cursor_harness_probe = probe_harness_with("cursor-cli", Some(&path_os)).unwrap();
+        assert_eq!(cursor_harness_probe, probe);
+
+        // Non-cursor probes (generic / other harnesses) must refuse Cursor vendor
+        // launchers with `batch_wrapper_refused` because their dispatch path uses
+        // `launch_argv` without vendor unwrapping or `CURSOR_INVOKED_AS`.
+        let agent_cmd_path = root.join("agent.cmd");
+        fs::write(&agent_cmd_path, CURSOR_CMD).unwrap();
+        for (name, expected_path) in [
+            ("cursor-agent", cmd_path.as_path()),
+            ("agent", agent_cmd_path.as_path()),
+        ] {
+            let generic_probe = probe_binary_with(name, Some(&path_os), false);
+            assert_eq!(
+                generic_probe.reason,
+                BinaryProbeReason::BatchWrapperRefused,
+                "non-cursor probe for {name} must refuse vendor launcher"
+            );
+            assert!(!generic_probe.available());
+            assert_eq!(generic_probe.path.as_deref(), Some(expected_path));
+            assert_eq!(generic_probe.target, None);
+        }
         assert!(
             !marker.exists(),
             "probe must not execute launcher or node.exe"
@@ -597,7 +642,7 @@ mod tests {
 
         // Modifying the `.cmd` template falls back safely to `batch_wrapper_refused`.
         fs::write(&cmd_path, format!("{CURSOR_CMD}echo extra\r\n")).unwrap();
-        let refused = probe_binary_with("cursor-agent", Some(&path_os));
+        let refused = probe_binary_with("cursor-agent", Some(&path_os), true);
         assert_eq!(refused.reason, BinaryProbeReason::BatchWrapperRefused);
         assert!(!refused.available());
         assert!(!marker.exists());
@@ -617,7 +662,7 @@ mod tests {
         fs::copy(compiled_stub_exe(), &late_node).unwrap();
         fs::write(same_day_late.join("index.js"), b"// late").unwrap();
 
-        let probe_same_day = probe_binary_with("cursor-agent", Some(&path_os));
+        let probe_same_day = probe_binary_with("cursor-agent", Some(&path_os), true);
         assert_eq!(probe_same_day.reason, BinaryProbeReason::VendorLauncher);
         assert_eq!(
             probe_same_day
@@ -630,13 +675,129 @@ mod tests {
         fs::remove_dir_all(&old_ver).unwrap();
         fs::remove_dir_all(&same_day_early).unwrap();
         fs::remove_dir_all(&same_day_late).unwrap();
-        let probe_no_valid = probe_binary_with("cursor-agent", Some(&path_os));
+        let probe_no_valid = probe_binary_with("cursor-agent", Some(&path_os), true);
         assert_eq!(
             probe_no_valid.reason,
             BinaryProbeReason::BatchWrapperRefused
         );
         assert!(!probe_no_valid.available());
         assert!(!marker.exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn non_cursor_harnesses_report_cursor_vendor_launcher_unavailable() {
+        use vyane_core::traits::Harness;
+
+        const CURSOR_CMD: &str = concat!(
+            "@echo off\r\n",
+            "rem cursor-agent-promote-staged\r\n",
+            "if exist \"%~dp0versions\\promote-staged.cmd\" call \"%~dp0versions\\promote-staged.cmd\"\r\n",
+            "if errorlevel 1 exit /b 1\r\n",
+            "@echo off\n",
+            "setlocal enabledelayedexpansion\n",
+            "set \"CURSOR_INVOKED_AS=%~nx0\"\n",
+            "set \"SCRIPT_DIR=%~dp0\"\n",
+            "if \"%SCRIPT_DIR:~-1%\"==\"\\\" set \"SCRIPT_DIR=%SCRIPT_DIR:~0,-1%\"\n",
+            "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%SCRIPT_DIR%\\cursor-agent.ps1\" %*\n",
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cursor_cmd = root.join("cursor-agent.cmd");
+        let agent_cmd = root.join("agent.cmd");
+        fs::write(&cursor_cmd, CURSOR_CMD).unwrap();
+        fs::write(&agent_cmd, CURSOR_CMD).unwrap();
+        let ver = root.join("versions").join("2026.12.04-3564be9");
+        fs::create_dir_all(&ver).unwrap();
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        let where_exe = Path::new(&system_root).join("System32").join("where.exe");
+        fs::copy(&where_exe, ver.join("node.exe")).unwrap();
+        fs::write(ver.join("index.js"), b"// fake cursor entrypoint\n").unwrap();
+
+        let parent = vec![("PATH".to_owned(), root.display().to_string())];
+        let path_os = OsString::from(root);
+
+        for bin in [
+            "cursor-agent",
+            "agent",
+            cursor_cmd.to_str().unwrap(),
+            agent_cmd.to_str().unwrap(),
+        ] {
+            let cursor =
+                crate::CursorCliHarness::with_binary_and_parent_env_for_tests(bin, parent.clone());
+            assert!(
+                cursor.available().await,
+                "CursorCliHarness must report available for {bin}"
+            );
+            assert_eq!(
+                probe_binary_with(bin, Some(&path_os), true).reason,
+                BinaryProbeReason::VendorLauncher
+            );
+
+            let generic = crate::GenericCliHarness::new("generic-cursor", bin)
+                .with_parent_env_for_tests(parent.clone());
+            assert!(
+                !generic.available().await,
+                "GenericCliHarness must report unavailable for {bin}"
+            );
+            let claude =
+                crate::ClaudeCodeHarness::with_binary_and_parent_env_for_tests(bin, parent.clone());
+            assert!(
+                !claude.available().await,
+                "ClaudeCodeHarness must report unavailable for {bin}"
+            );
+            let codebuddy =
+                crate::CodebuddyHarness::with_binary_and_parent_env_for_tests(bin, parent.clone());
+            assert!(
+                !codebuddy.available().await,
+                "CodebuddyHarness must report unavailable for {bin}"
+            );
+            let grok =
+                crate::GrokBuildHarness::with_binary_and_parent_env_for_tests(bin, parent.clone());
+            assert!(
+                !grok.available().await,
+                "GrokBuildHarness must report unavailable for {bin}"
+            );
+            let kimi =
+                crate::KimiCodeHarness::with_binary_and_parent_env_for_tests(bin, parent.clone());
+            assert!(
+                !kimi.available().await,
+                "KimiCodeHarness must report unavailable for {bin}"
+            );
+            let opencode =
+                crate::OpencodeHarness::with_binary_and_parent_env_for_tests(bin, parent.clone());
+            assert!(
+                !opencode.available().await,
+                "OpencodeHarness must report unavailable for {bin}"
+            );
+            let non_cursor_probe = probe_binary_with(bin, Some(&path_os), false);
+            assert_eq!(
+                non_cursor_probe.reason,
+                BinaryProbeReason::BatchWrapperRefused
+            );
+            assert!(!non_cursor_probe.available());
+        }
+
+        for explicit_cmd in [&cursor_cmd, &agent_cmd] {
+            let cmd_str = explicit_cmd.to_string_lossy().into_owned();
+            assert!(
+                !crate::CodexCliHarness::with_binary(&cmd_str)
+                    .available()
+                    .await,
+                "CodexCliHarness must report unavailable for {cmd_str}"
+            );
+            assert!(
+                !crate::CodexAppServerHarness::with_command(&cmd_str, ["app-server"])
+                    .available()
+                    .await,
+                "CodexAppServerHarness must report unavailable for {cmd_str}"
+            );
+            assert_eq!(
+                probe_binary(&cmd_str).reason,
+                BinaryProbeReason::BatchWrapperRefused
+            );
+        }
     }
 
     #[cfg(not(target_os = "linux"))]
