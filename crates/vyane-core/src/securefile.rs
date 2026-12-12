@@ -39,6 +39,14 @@
 //!   `..` are literal directory names, so they are opened as themselves.
 //!   `GetFullPathNameW` has already removed them from an ordinary path.
 //!
+//! Crate-internal Windows primitives for pinning a working directory (not yet
+//! called by any consumer): `file_id_info` (`FileIdInfo`), `final_path_by_handle`
+//! (`GetFinalPathNameByHandleW`), `volume_fs_name`
+//! (`GetVolumeInformationByHandleW`), `is_remote` (`FileRemoteProtocolInfo`),
+//! `ordinary_path_from_verbatim`, and [`PinnedDirectory`]'s `verify_leaf`
+//! recheck. The name-surrogate, UNC, file-system, and DOS-device decisions
+//! they use are pure functions and run on every platform's tests.
+//!
 //! `O_APPEND` without `O_TRUNC` uses `FILE_APPEND_DATA` and not
 //! `FILE_WRITE_DATA`, so writes land at end of file. `O_APPEND` together with
 //! `O_TRUNC` truncates and then leaves a writable handle: a Rust [`File`] has
@@ -655,6 +663,219 @@ pub fn pin_directory(path: impl AsRef<Path>) -> Result<PinnedDirectory, SecureFi
     }
 }
 
+// Windows primitives for pinning a mutable working directory. They are
+// building blocks only: nothing in the crate calls them yet, so non-test
+// builds expect the dead-code lint.
+
+/// Volume serial number and 128-bit file ID of `file`
+/// (`GetFileInformationByHandleEx(FileIdInfo)`).
+#[cfg(windows)]
+#[cfg_attr(not(test), expect(dead_code, reason = "primitive not wired yet"))]
+pub(crate) fn file_id_info(file: &File) -> Result<WindowsFileId, SecureFileError> {
+    win::file_id_info(file).map_err(SecureFileError::from)
+}
+
+/// `GetFinalPathNameByHandleW(FILE_NAME_NORMALIZED | VOLUME_NAME_DOS)`.
+///
+/// The result is the verbatim (`\\?\`) form with links resolved, 8.3 short
+/// names expanded, and on-disk letter case. A volume without a drive letter
+/// fails here rather than returning a `\\?\Volume{...}` path.
+#[cfg(windows)]
+#[cfg_attr(not(test), expect(dead_code, reason = "primitive not wired yet"))]
+pub(crate) fn final_path_by_handle(file: &File) -> Result<PathBuf, SecureFileError> {
+    win::final_path_by_handle(file).map_err(SecureFileError::from)
+}
+
+/// File-system name of the volume holding `file`
+/// (`GetVolumeInformationByHandleW`), for example `NTFS` or `ReFS`.
+#[cfg(windows)]
+#[cfg_attr(not(test), expect(dead_code, reason = "primitive not wired yet"))]
+pub(crate) fn volume_fs_name(file: &File) -> Result<String, SecureFileError> {
+    win::volume_fs_name(file).map_err(SecureFileError::from)
+}
+
+/// Whether `file` is reached over a remote protocol
+/// (`GetFileInformationByHandleEx(FileRemoteProtocolInfo)` succeeds).
+#[cfg(windows)]
+#[cfg_attr(not(test), expect(dead_code, reason = "primitive not wired yet"))]
+pub(crate) fn is_remote(file: &File) -> Result<bool, SecureFileError> {
+    win::is_remote(file).map_err(SecureFileError::from)
+}
+
+/// Whether `file` is on a network location: [`is_remote`], or its final path
+/// is UNC. The final path is only queried when the handle is not remote.
+#[cfg(windows)]
+#[cfg_attr(not(test), expect(dead_code, reason = "primitive not wired yet"))]
+pub(crate) fn is_network_location_by_handle(file: &File) -> Result<bool, SecureFileError> {
+    network_location_lazily(|| is_remote(file), || final_path_by_handle(file))
+}
+
+#[cfg(windows)]
+impl PinnedDirectory {
+    /// Read-only recheck of the pin before a child process is released.
+    ///
+    /// The held leaf handle must have `expected` identity. Then every level
+    /// of the pinned path, from the volume root to the leaf, is opened again
+    /// without following a reparse point at that level. The object found at
+    /// each level must be a directory, must not carry a name-surrogate
+    /// reparse tag, and must have the identity of the handle held for that
+    /// level; at the leaf that is `expected`. Checking every level is what
+    /// catches a parent replaced by a link to the original parent, which a
+    /// single open of the full path would follow. An identity mismatch is
+    /// [`io::ErrorKind::InvalidData`], a name surrogate has the `ELOOP`
+    /// kind, and a non-directory is [`io::ErrorKind::NotADirectory`].
+    ///
+    /// Each level is opened by its full path, so this is a point-in-time
+    /// check: it sees a replacement that is still in place, not one made and
+    /// undone between two of its opens. The pin's sharing mode is what stops
+    /// those renames where it is enforced.
+    ///
+    /// The tag test here is [`is_name_surrogate_reparse_tag`], which is
+    /// wider than the [`is_link_reparse_tag`] test [`pin_directory`] applies
+    /// when it pins. A level carrying another name-surrogate tag (a WSL
+    /// symlink, a container or silo link) is pinned but always fails this
+    /// recheck. Nothing calls this recheck yet; the Windows working-directory
+    /// entry point that will call it is planned to apply the same wide test
+    /// when pinning, so both sides agree.
+    #[cfg_attr(not(test), expect(dead_code, reason = "primitive not wired yet"))]
+    pub(crate) fn verify_leaf(&self, expected: &WindowsFileId) -> Result<(), SecureFileError> {
+        win::verify_pinned_leaf(self, expected)
+    }
+}
+
+/// Turn a `\\?\C:\...` or `\\?\UNC\server\share\...` path into the ordinary
+/// `C:\...` or `\\server\share\...` form, only when that form names the same
+/// thing.
+///
+/// The structure is checked explicitly, without trusting the Win32 path
+/// normalizer to expose a difference. A drive path must be a letter, `:`,
+/// and a root. A UNC path must have a non-empty server and share and a
+/// root (`\\?\UNC\server\share\` at least). Every name after the prefix,
+/// server and share included, must be non-empty and must not end in `.` or
+/// a space (so `.` and `..` fail too), contain a `:` or any other character
+/// Win32 file names cannot hold (`<>"/\|?*` and controls), or be a DOS
+/// device name: the ordinary form would trim, reinterpret, or redirect
+/// those. The ordinary form must then parse as that same prefix, root, and
+/// names, and survive [`std::path::absolute`] unchanged. Any other
+/// verbatim prefix (`\\?\Volume{...}`, `\\?\GLOBALROOT`, `\\.\`), whether
+/// given directly or smuggled after `\\?\UNC\`, and a path that is not
+/// verbatim fail. Every refusal is [`io::ErrorKind::InvalidInput`].
+#[cfg(windows)]
+#[cfg_attr(not(test), expect(dead_code, reason = "primitive not wired yet"))]
+pub(crate) fn ordinary_path_from_verbatim(path: &Path) -> Result<PathBuf, SecureFileError> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Component, Prefix};
+
+    let refuse = |why: &str| SecureFileError::Io {
+        message: format!("{why}: {}", path.display()),
+        source: io::Error::new(io::ErrorKind::InvalidInput, why.to_owned()),
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let ascii = |unit: u16| u8::try_from(unit).ok();
+    let starts_with = |prefix: &str| {
+        wide.len() >= prefix.len()
+            && prefix
+                .bytes()
+                .zip(&wide)
+                .all(|(want, unit)| ascii(*unit).is_some_and(|got| got.eq_ignore_ascii_case(&want)))
+    };
+    let separator = u16::from(b'\\');
+    // `tail` is what follows the root: `server\share\names...` for UNC,
+    // `names...` for a drive.
+    let (unc, tail) = if starts_with(r"\\?\UNC\") {
+        (true, &wide[8..])
+    } else if starts_with(r"\\?\")
+        && wide
+            .get(4)
+            .and_then(|unit| ascii(*unit))
+            .is_some_and(|letter| letter.is_ascii_alphabetic())
+        && wide.get(5) == Some(&u16::from(b':'))
+        && wide.get(6) == Some(&separator)
+    {
+        (false, &wide[7..])
+    } else {
+        return Err(refuse("not a verbatim drive or UNC path"));
+    };
+    let mut names: Vec<&[u16]> = tail.split(|unit| *unit == separator).collect();
+    if unc && names.len() < 3 {
+        return Err(refuse("UNC path needs a server, a share, and a root"));
+    }
+    // A single empty name right after the root is the root itself
+    // (`C:\`, `\\server\share\`). Any other empty name is refused below.
+    let root_names = if unc { 2 } else { 0 };
+    if names.len() == root_names + 1 && names[root_names].is_empty() {
+        names.pop();
+    }
+    for name in &names {
+        if let Some(why) = verbatim_name_problem(name) {
+            return Err(refuse(why));
+        }
+    }
+
+    let ordinary: Vec<u16> = if unc {
+        let mut out: Vec<u16> = r"\\".encode_utf16().collect();
+        out.extend_from_slice(tail);
+        out
+    } else {
+        wide[4..].to_vec()
+    };
+    let candidate = PathBuf::from(OsString::from_wide(&ordinary));
+    let mut components = candidate.components();
+    let prefix_matches = match components.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(_) => !unc,
+            Prefix::UNC(server, share) => unc && !server.is_empty() && !share.is_empty(),
+            _ => false,
+        },
+        _ => false,
+    };
+    if !prefix_matches || components.next() != Some(Component::RootDir) {
+        return Err(refuse("ordinary form does not start with the same root"));
+    }
+    let mut normal_names = 0;
+    for component in components {
+        if !matches!(component, Component::Normal(_)) {
+            return Err(refuse("ordinary form has a component that is not a name"));
+        }
+        normal_names += 1;
+    }
+    if normal_names != names.len() - root_names {
+        return Err(refuse("ordinary form has a different number of names"));
+    }
+    let absolute = std::path::absolute(&candidate).map_err(|err| path_io(path, err))?;
+    if absolute.as_os_str() != candidate.as_os_str() {
+        return Err(refuse("ordinary form does not round-trip"));
+    }
+    Ok(candidate)
+}
+
+/// Why one name of a verbatim path cannot appear unchanged in an ordinary
+/// path, or `None` when it can. A name ending in `.` or a space is trimmed
+/// by Win32 (and `.` and `..` are among them); a `:` reaches a stream or a
+/// drive; `<>"/\|?*` and control characters are separators, wildcards, or
+/// invalid; a DOS device name reaches the device.
+#[cfg(any(windows, test))]
+fn verbatim_name_problem(name: &[u16]) -> Option<&'static str> {
+    let Some(&last) = name.last() else {
+        return Some("empty path component");
+    };
+    if last == u16::from(b'.') || last == u16::from(b' ') {
+        return Some("path component ends in a dot or a space");
+    }
+    if name.contains(&u16::from(b':')) {
+        return Some("path component contains a colon");
+    }
+    let special = |unit: u16| unit < 0x20 || br#"<>"/\|?*"#.iter().any(|b| unit == u16::from(*b));
+    if name.iter().any(|unit| special(*unit)) {
+        return Some("path component contains a character Win32 file names cannot hold");
+    }
+    if is_reserved_dos_name(&String::from_utf16_lossy(name)) {
+        return Some("path component is a DOS device name");
+    }
+    None
+}
+
 fn path_io(path: &Path, source: io::Error) -> SecureFileError {
     let detail = source.to_string();
     SecureFileError::Io {
@@ -960,17 +1181,165 @@ fn acl_problem(
     None
 }
 
+/// Name-surrogate bit of a reparse tag (bit 29).
+///
+/// `IsReparseTagNameSurrogate` in `winnt.h` is a macro, so `windows-sys` has
+/// no symbol for it. A set bit means the reparse point names another object,
+/// the way a symlink, junction, or volume mount point does.
+#[cfg(any(windows, test))]
+const REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
+
+/// `IsReparseTagNameSurrogate`: whether `tag` redirects to another name.
+///
+/// True for `IO_REPARSE_TAG_SYMLINK`, `IO_REPARSE_TAG_MOUNT_POINT` (junctions
+/// and volume mount points), WSL symlinks, and silo global links. False for
+/// cloud-file placeholders, deduplication, compression, and `0`. This is wider
+/// than [`is_link_reparse_tag`], which only names the first two tags.
+#[cfg(any(windows, test))]
+const fn is_name_surrogate_reparse_tag(tag: u32) -> bool {
+    tag & REPARSE_TAG_NAME_SURROGATE != 0
+}
+
+/// Volume serial number and 128-bit file ID of an open file
+/// (`GetFileInformationByHandleEx(FileIdInfo)`).
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WindowsFileId {
+    /// 64-bit volume serial number.
+    pub(crate) volume_serial: u64,
+    /// `FILE_ID_128.Identifier`, the 128-bit ID in little-endian byte order.
+    pub(crate) file_id: [u8; 16],
+}
+
+#[cfg(any(windows, test))]
+impl WindowsFileId {
+    /// `(volume serial, low 64 bits of the file ID)`.
+    ///
+    /// NTFS file IDs are 64-bit references zero-extended to 128 bits. ReFS
+    /// can use the high half. A non-zero high half cannot be represented in a
+    /// 64-bit pair without collisions, so it is an
+    /// [`io::ErrorKind::Unsupported`] error rather than a truncated value.
+    #[cfg_attr(not(test), expect(dead_code, reason = "primitive not wired yet"))]
+    pub(crate) fn identity_pair(&self) -> Result<(u64, u64), SecureFileError> {
+        let (low, high) = self.file_id.split_at(8);
+        if high.iter().any(|byte| *byte != 0) {
+            return Err(SecureFileError::Io {
+                message: "file ID uses more than 64 bits; this volume cannot be identified by a 64-bit pair".to_owned(),
+                source: io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "file ID uses more than 64 bits",
+                ),
+            });
+        }
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(low);
+        Ok((self.volume_serial, u64::from_le_bytes(bytes)))
+    }
+}
+
+/// Whether a volume with this file-system name gives the full pinning
+/// guarantee: stable 64-bit file IDs and enforced sharing modes on directory
+/// handles.
+///
+/// Only NTFS qualifies. ReFS (including Dev Drive) may need 128-bit IDs; FAT
+/// and exFAT IDs are not stable across renames; anything else is unknown.
+/// A `false` answer grades a warning ("best-effort pin"). It is not a reason
+/// to refuse.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(test), expect(dead_code, reason = "primitive not wired yet"))]
+fn filesystem_gives_full_pin(filesystem_name: &str) -> bool {
+    filesystem_name.eq_ignore_ascii_case("NTFS")
+}
+
+/// Whether `path` is a UNC path: `\\?\UNC\server\share\...` or
+/// `\\server\share\...`. `\\?\C:\`, `\\.\device`, and `\\?\Volume{...}` are
+/// not UNC. This is a string check and touches nothing.
+#[cfg(any(windows, test))]
+fn is_unc_path(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let is_sep = |byte: u8| byte == b'\\' || byte == b'/';
+    if bytes.len() >= 8
+        && is_sep(bytes[0])
+        && is_sep(bytes[1])
+        && bytes[2] == b'?'
+        && is_sep(bytes[3])
+        && bytes[4..7].eq_ignore_ascii_case(b"UNC")
+        && is_sep(bytes[7])
+    {
+        return true;
+    }
+    bytes.len() > 2
+        && is_sep(bytes[0])
+        && is_sep(bytes[1])
+        && bytes[2] != b'?'
+        && bytes[2] != b'.'
+        && !is_sep(bytes[2])
+}
+
+/// One answer to "is this a network location": the handle reported a remote
+/// protocol, or the final path is UNC.
+#[cfg(any(windows, test))]
+fn is_network_location(final_path: &Path, remote_protocol: bool) -> bool {
+    remote_protocol || is_unc_path(final_path)
+}
+
+/// [`is_network_location`] with both inputs fetched on demand. A remote
+/// protocol answers the question, so the final path is not asked for: on a
+/// share that allows traversal but not listing of a parent, that query can
+/// fail even though the location is known to be remote.
+#[cfg(any(windows, test))]
+fn network_location_lazily<E>(
+    remote_protocol: impl FnOnce() -> Result<bool, E>,
+    final_path: impl FnOnce() -> Result<PathBuf, E>,
+) -> Result<bool, E> {
+    if remote_protocol()? {
+        return Ok(true);
+    }
+    Ok(is_network_location(&final_path()?, false))
+}
+
+/// Whether one path component is a DOS device name (`CON`, `NUL`, `COM1`,
+/// `LPT¹`, `CONIN$`, ...). The name before the first `.`, with trailing
+/// spaces removed, is compared case-insensitively, so `nul.txt` and `CON .x`
+/// count as well.
+#[cfg(any(windows, test))]
+fn is_reserved_dos_name(component: &str) -> bool {
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let Some(tail) = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+    else {
+        return false;
+    };
+    let mut chars = tail.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+    )
+}
+
 #[cfg(windows)]
 #[allow(
     unsafe_code,
-    reason = "Win32 CreateFile, security-descriptor, and token calls have no safe wrapper in this workspace. The private/link decision is the safe acl_problem and classify_windows_link functions."
+    reason = "Win32 CreateFile, GetFileInformationByHandle(Ex) (attribute tag, FileIdInfo, FileRemoteProtocolInfo), GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, security-descriptor, and token calls have no safe wrapper in this workspace. The private/link/surrogate decisions are the safe acl_problem, classify_windows_link, and is_name_surrogate_reparse_tag functions."
 )]
 mod win {
-    use std::ffi::OsStr;
+    use std::ffi::{OsStr, OsString};
     use std::fs::File;
     use std::io;
     use std::mem::{self, ManuallyDrop, offset_of};
-    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::os::windows::fs::MetadataExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use std::path::{Component, Path, PathBuf};
@@ -979,8 +1348,9 @@ mod win {
     use std::time::Duration;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE,
-        HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
+        ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        INVALID_HANDLE_VALUE, LocalFree, MAX_PATH,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT, SetSecurityInfo,
@@ -995,19 +1365,21 @@ mod win {
     use windows_sys::Win32::Storage::FileSystem::{
         CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
         FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, FileAttributeTagInfo, FindClose,
-        FindFirstFileW, FlushFileBuffers, GetFileInformationByHandleEx, MOVEFILE_REPLACE_EXISTING,
-        MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, READ_CONTROL, ReOpenFile, SYNCHRONIZE,
-        WIN32_FIND_DATAW, WRITE_DAC,
+        FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+        FILE_READ_DATA, FILE_REMOTE_PROTOCOL_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_WRITE_DATA, FileAttributeTagInfo, FileIdInfo,
+        FileRemoteProtocolInfo, FindClose, FindFirstFileW, FlushFileBuffers,
+        GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
+        MOVEFILE_REPLACE_EXISTING, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, READ_CONTROL,
+        ReOpenFile, SYNCHRONIZE, VOLUME_NAME_DOS, WIN32_FIND_DATAW, WRITE_DAC,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows_sys::core::PWSTR;
 
     use super::{
         AceRecord, OpenFlags, PinnedDirectory, PrivateProblem, SID_ADMINISTRATORS,
-        SID_OWNER_RIGHTS, SID_SYSTEM, SecureFileError, SecureTarget, acl_problem, eisdir, eloop,
-        enotdir, eperm, is_link_reparse_tag, path_io,
+        SID_OWNER_RIGHTS, SID_SYSTEM, SecureFileError, SecureTarget, WindowsFileId, acl_problem,
+        eisdir, eloop, enotdir, eperm, is_link_reparse_tag, is_name_surrogate_reparse_tag, path_io,
     };
 
     const S_IWRITE: u32 = 0o200;
@@ -1023,6 +1395,28 @@ mod win {
         };
         assert!(super::IO_REPARSE_TAG_SYMLINK == IO_REPARSE_TAG_SYMLINK);
         assert!(super::IO_REPARSE_TAG_MOUNT_POINT == IO_REPARSE_TAG_MOUNT_POINT);
+        {
+            use super::is_name_surrogate_reparse_tag as surrogate;
+            use windows_sys::Win32::System::SystemServices::{
+                IO_REPARSE_TAG_APPEXECLINK, IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_6,
+                IO_REPARSE_TAG_DEDUP, IO_REPARSE_TAG_GLOBAL_REPARSE, IO_REPARSE_TAG_ONEDRIVE,
+                IO_REPARSE_TAG_WCI_LINK, IO_REPARSE_TAG_WOF,
+            };
+            assert!(surrogate(IO_REPARSE_TAG_SYMLINK));
+            assert!(surrogate(IO_REPARSE_TAG_MOUNT_POINT));
+            assert!(surrogate(IO_REPARSE_TAG_WCI_LINK));
+            assert!(surrogate(IO_REPARSE_TAG_GLOBAL_REPARSE));
+            assert!(!surrogate(IO_REPARSE_TAG_CLOUD));
+            assert!(!surrogate(IO_REPARSE_TAG_CLOUD_6));
+            assert!(!surrogate(IO_REPARSE_TAG_ONEDRIVE));
+            assert!(!surrogate(IO_REPARSE_TAG_DEDUP));
+            assert!(!surrogate(IO_REPARSE_TAG_WOF));
+            assert!(!surrogate(IO_REPARSE_TAG_APPEXECLINK));
+        }
+        assert!(MAX_PATH == 260);
+        assert!(FILE_NAME_NORMALIZED == 0 && VOLUME_NAME_DOS == 0);
+        assert!(FileIdInfo == 18 && FileRemoteProtocolInfo == 13);
+        assert!(mem::size_of::<FILE_ID_INFO>() == 24);
         assert!(super::ACCESS_ALLOWED_ACE_TYPE as u32 == ACCESS_ALLOWED_ACE_TYPE);
         assert!(super::ACCESS_DENIED_ACE_TYPE as u32 == ACCESS_DENIED_ACE_TYPE);
         assert!(super::ACCESS_ALLOWED_CALLBACK_ACE_TYPE as u32 == ACCESS_ALLOWED_CALLBACK_ACE_TYPE);
@@ -1921,7 +2315,50 @@ mod win {
         stages
     }
 
+    /// Sharing mode of every pinned handle. Leaving out `FILE_SHARE_DELETE` is
+    /// what stops a rename or delete of any component.
+    const PIN_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
+
     pub(super) fn pin_directory(path: &Path) -> Result<PinnedDirectory, SecureFileError> {
+        pin_chain(path, PIN_SHARE, PIN_SHARE)
+    }
+
+    /// Test-only pin whose leaf handle also shares delete, so a test can
+    /// rename, delete, or replace the leaf while the parents stay pinned. This
+    /// is how a lost leaf lock is simulated; production code has no way to
+    /// build it.
+    #[cfg(test)]
+    pub(super) fn pin_directory_with_unlocked_leaf(
+        path: &Path,
+    ) -> Result<PinnedDirectory, SecureFileError> {
+        pin_chain(path, PIN_SHARE | FILE_SHARE_DELETE, PIN_SHARE)
+    }
+
+    /// Test-only pin that holds the chain of `opened` but reports `reported`
+    /// as its path, without locking any name. It stands for the state after
+    /// a parent lock was lost: a parent was renamed and something else took
+    /// its name, while the held handles still name the original objects.
+    /// NTFS refuses to rename a directory with open handles below it, so a
+    /// test cannot reach that state by renaming. Both paths must have the
+    /// same number of levels.
+    #[cfg(test)]
+    pub(super) fn pin_directory_reporting(
+        opened: &Path,
+        reported: &Path,
+    ) -> Result<PinnedDirectory, SecureFileError> {
+        let share = PIN_SHARE | FILE_SHARE_DELETE;
+        let mut pinned = pin_chain(opened, share, share)?;
+        let reported = std::path::absolute(reported).map_err(|err| path_io(reported, err))?;
+        assert_eq!(pin_stages(&reported).len(), pinned.files.len());
+        pinned.path = reported;
+        Ok(pinned)
+    }
+
+    fn pin_chain(
+        path: &Path,
+        leaf_share: u32,
+        ancestor_share: u32,
+    ) -> Result<PinnedDirectory, SecureFileError> {
         let absolute = std::path::absolute(path).map_err(|err| path_io(path, err))?;
         let stages = pin_stages(&absolute);
         if stages.is_empty() {
@@ -1934,11 +2371,17 @@ mod win {
             path: absolute,
             files: Vec::with_capacity(stages.len()),
         };
-        for stage in stages {
+        let leaf_index = stages.len() - 1;
+        for (index, stage) in stages.into_iter().enumerate() {
+            let share = if index == leaf_index {
+                leaf_share
+            } else {
+                ancestor_share
+            };
             let opened = create_file(
                 &stage,
                 FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                share,
                 OPEN_EXISTING,
                 FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
             )
@@ -1946,6 +2389,12 @@ mod win {
             let file = opened.into_file();
             let (attrs, tag) =
                 attributes_and_tag(file.as_raw_handle()).map_err(|err| path_io(&stage, err))?;
+            // Only symlinks and mount points are refused here, which keeps
+            // `pin_directory` as it was. `verify_pinned_leaf` refuses every
+            // name-surrogate tag, so a level with another one (a WSL
+            // symlink, a container or silo link) pins but fails that
+            // recheck. The Windows working-directory entry point that will
+            // call the recheck is planned to use the wide test here too.
             if is_link_reparse_tag(tag) {
                 pinned.files.push(file);
                 return Err(eloop(&stage));
@@ -1957,6 +2406,210 @@ mod win {
             pinned.files.push(file);
         }
         Ok(pinned)
+    }
+
+    pub(super) fn file_id_info(file: &File) -> io::Result<WindowsFileId> {
+        let mut info = FILE_ID_INFO::default();
+        // SAFETY: `file` keeps the handle open for the call. `info` is a
+        // writable FILE_ID_INFO and the size passed is its exact size.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                (&mut info as *mut FILE_ID_INFO).cast(),
+                mem::size_of::<FILE_ID_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(WindowsFileId {
+            volume_serial: info.VolumeSerialNumber,
+            file_id: info.FileId.Identifier,
+        })
+    }
+
+    /// Upper bound on the buffer, in UTF-16 units. A Win32 path is at most
+    /// 32,767 units; anything larger is treated as a failure.
+    const MAX_FINAL_PATH_UNITS: u32 = 65_536;
+
+    pub(super) fn final_path_by_handle(file: &File) -> io::Result<PathBuf> {
+        let mut capacity: u32 = 512;
+        loop {
+            let mut buffer = vec![0u16; capacity as usize];
+            // SAFETY: `file` keeps the handle open. `buffer` holds exactly
+            // `capacity` writable units, the length passed. The call writes at
+            // most that many units, NUL included.
+            let written = unsafe {
+                GetFinalPathNameByHandleW(
+                    file.as_raw_handle(),
+                    buffer.as_mut_ptr(),
+                    capacity,
+                    FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
+                )
+            };
+            if written == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if written < capacity {
+                // Success: `written` excludes the terminating NUL.
+                buffer.truncate(written as usize);
+                return Ok(PathBuf::from(OsString::from_wide(&buffer)));
+            }
+            // Too small: `written` is the size needed, NUL included. It is
+            // always larger than `capacity`; `max` keeps the loop growing.
+            let needed = written.max(capacity.saturating_add(1));
+            if needed > MAX_FINAL_PATH_UNITS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "final path name is longer than any Win32 path",
+                ));
+            }
+            capacity = needed;
+        }
+    }
+
+    pub(super) fn volume_fs_name(file: &File) -> io::Result<String> {
+        let mut name = [0u16; MAX_PATH as usize + 1];
+        // SAFETY: `file` keeps the handle open. The volume-name buffer and
+        // every scalar out-pointer are null, which the API accepts. `name`
+        // holds `name.len()` writable units, the length passed.
+        let ok = unsafe {
+            GetVolumeInformationByHandleW(
+                file.as_raw_handle(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                name.as_mut_ptr(),
+                name.len() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let len = name
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(name.len());
+        String::from_utf16(&name[..len]).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "file-system name is not Unicode",
+            )
+        })
+    }
+
+    /// The I/O manager checks the output alignment of this information class
+    /// against 8 bytes and fails a 4-byte-aligned buffer with
+    /// `ERROR_NOACCESS`, although the struct itself only needs 4.
+    #[repr(C, align(8))]
+    #[derive(Default)]
+    struct AlignedRemoteProtocolInfo(FILE_REMOTE_PROTOCOL_INFO);
+
+    pub(super) fn is_remote(file: &File) -> io::Result<bool> {
+        let mut info = AlignedRemoteProtocolInfo::default();
+        // SAFETY: `file` keeps the handle open. `info.0` is a writable,
+        // 8-byte-aligned FILE_REMOTE_PROTOCOL_INFO and the size passed is the
+        // struct's exact size.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileRemoteProtocolInfo,
+                (&mut info.0 as *mut FILE_REMOTE_PROTOCOL_INFO).cast(),
+                mem::size_of::<FILE_REMOTE_PROTOCOL_INFO>() as u32,
+            )
+        };
+        if ok != 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        // A local file system has no remote-protocol information and rejects
+        // the class. Every other failure is reported, not read as "local".
+        match err.raw_os_error() {
+            Some(code)
+                if code == ERROR_INVALID_PARAMETER as i32
+                    || code == ERROR_NOT_SUPPORTED as i32
+                    || code == ERROR_INVALID_FUNCTION as i32 =>
+            {
+                Ok(false)
+            }
+            _ => Err(err),
+        }
+    }
+
+    fn identity_changed(path: &Path) -> SecureFileError {
+        let source = io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pinned directory identity changed",
+        );
+        super::with_path(path, source, "pinned directory identity changed")
+    }
+
+    pub(super) fn verify_pinned_leaf(
+        pinned: &PinnedDirectory,
+        expected: &WindowsFileId,
+    ) -> Result<(), SecureFileError> {
+        let path = pinned.path();
+        let held_leaf = file_id_info(pinned.fd()?).map_err(|err| path_io(path, err))?;
+        if held_leaf != *expected {
+            return Err(identity_changed(path));
+        }
+        // `pin_chain` opened exactly these stages, in this order.
+        let stages = pin_stages(path);
+        if stages.len() != pinned.files.len() {
+            return Err(identity_changed(path));
+        }
+        // Root first: by the time a level is opened by its full path, every
+        // level above it has just been found to be the held, non-link
+        // directory. `FILE_FLAG_OPEN_REPARSE_POINT` only applies to the last
+        // component of each open, which is the level being checked.
+        for (stage, held) in stages.iter().zip(&pinned.files) {
+            let held_id = file_id_info(held).map_err(|err| path_io(stage, err))?;
+            // Attribute-only access with full sharing never conflicts with
+            // the pinned handles and never takes a lock of its own.
+            let reopened = create_file(
+                stage,
+                FILE_READ_ATTRIBUTES,
+                SHARE_ALL,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            )
+            .map_err(|err| path_io(stage, err))?
+            .into_file();
+            let (attrs, tag) =
+                attributes_and_tag(reopened.as_raw_handle()).map_err(|err| path_io(stage, err))?;
+            if is_name_surrogate_reparse_tag(tag) {
+                return Err(eloop(stage));
+            }
+            if attrs & super::FILE_ATTRIBUTE_DIRECTORY == 0 {
+                return Err(enotdir(stage));
+            }
+            let found = file_id_info(&reopened).map_err(|err| path_io(stage, err))?;
+            if found != held_id {
+                return Err(identity_changed(stage));
+            }
+        }
+        // The last stage is the leaf: its reopened identity equals the held
+        // leaf identity, which equals `expected`.
+        Ok(())
+    }
+
+    /// `nFileIndexHigh:nFileIndexLow` from `GetFileInformationByHandle`, the
+    /// older 64-bit file index. Tests compare it with the FileIdInfo layout.
+    #[cfg(test)]
+    pub(super) fn legacy_file_index(file: &File) -> io::Result<u64> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `file` keeps the handle open and `info` is writable.
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow))
     }
 
     #[cfg(test)]
@@ -2715,5 +3368,554 @@ mod tests {
             let err = pin_directory(&link).unwrap_err();
             assert_kind(&err, filesystem_loop_kind());
         }
+    }
+
+    /// The name-surrogate test is the documented bit 29, not a list of tags:
+    /// every link-like tag (including ones `is_link_reparse_tag` does not
+    /// name) is true, and placeholder/storage tags are false.
+    #[test]
+    fn name_surrogate_bit_covers_links_and_skips_placeholders() {
+        const IO_REPARSE_TAG_LX_SYMLINK: u32 = 0xA000_001D;
+        const IO_REPARSE_TAG_GLOBAL_REPARSE: u32 = 0xA000_0019;
+        const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+        const IO_REPARSE_TAG_CLOUD_6: u32 = 0x9000_601A;
+        const IO_REPARSE_TAG_ONEDRIVE: u32 = 0x8000_0021;
+        const IO_REPARSE_TAG_DEDUP: u32 = 0x8000_0013;
+        const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
+        for tag in [
+            IO_REPARSE_TAG_SYMLINK,
+            IO_REPARSE_TAG_MOUNT_POINT,
+            IO_REPARSE_TAG_LX_SYMLINK,
+            IO_REPARSE_TAG_GLOBAL_REPARSE,
+        ] {
+            assert!(is_name_surrogate_reparse_tag(tag), "{tag:#x}");
+        }
+        for tag in [
+            0,
+            IO_REPARSE_TAG_CLOUD,
+            IO_REPARSE_TAG_CLOUD_6,
+            IO_REPARSE_TAG_ONEDRIVE,
+            IO_REPARSE_TAG_DEDUP,
+            IO_REPARSE_TAG_APPEXECLINK,
+        ] {
+            assert!(!is_name_surrogate_reparse_tag(tag), "{tag:#x}");
+        }
+        // The two checks differ: the existing link test misses these.
+        assert!(!is_link_reparse_tag(IO_REPARSE_TAG_LX_SYMLINK));
+        assert!(!is_link_reparse_tag(IO_REPARSE_TAG_GLOBAL_REPARSE));
+    }
+
+    /// The 64-bit pair keeps the low half little-endian and refuses, rather
+    /// than truncates, an ID whose high half is in use.
+    #[test]
+    fn file_id_pair_keeps_the_low_half_and_refuses_a_wide_id() {
+        let mut file_id = [0u8; 16];
+        file_id[..8].copy_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+        let narrow = WindowsFileId {
+            volume_serial: 0xDEAD_BEEF,
+            file_id,
+        };
+        assert_eq!(
+            narrow.identity_pair().unwrap(),
+            (0xDEAD_BEEF, 0x0102_0304_0506_0708)
+        );
+        for high_byte in 8..16 {
+            let mut wide = narrow;
+            wide.file_id[high_byte] = 1;
+            let err = wide.identity_pair().unwrap_err();
+            assert_kind(&err, std::io::ErrorKind::Unsupported);
+        }
+    }
+
+    /// Only NTFS earns the full pinning guarantee; every other answer is a
+    /// "best effort" warning grade, never a refusal.
+    #[test]
+    fn filesystem_full_pin_table() {
+        for name in ["NTFS", "ntfs", "Ntfs"] {
+            assert!(filesystem_gives_full_pin(name), "{name}");
+        }
+        for name in ["ReFS", "FAT32", "FAT", "exFAT", "CSVFS", "", "NTFS "] {
+            assert!(!filesystem_gives_full_pin(name), "{name:?}");
+        }
+    }
+
+    /// A remote protocol answers "network location" without asking for the
+    /// final path, so a final-path failure cannot turn a known remote
+    /// location into an error. A local handle still needs the final path, and
+    /// its failure is reported.
+    #[test]
+    fn network_location_skips_the_final_path_when_remote() {
+        let denied = || -> Result<PathBuf, &'static str> { Err("final path denied") };
+        assert_eq!(network_location_lazily(|| Ok(true), denied), Ok(true));
+        assert_eq!(
+            network_location_lazily(|| Ok(false), denied),
+            Err("final path denied")
+        );
+        assert_eq!(
+            network_location_lazily(|| Err("remote query failed"), denied),
+            Err("remote query failed")
+        );
+        let unc = || Ok::<_, &'static str>(PathBuf::from(r"\\?\UNC\server\share\dir"));
+        assert_eq!(network_location_lazily(|| Ok(false), unc), Ok(true));
+        let local = || Ok::<_, &'static str>(PathBuf::from(r"\\?\C:\dir"));
+        assert_eq!(network_location_lazily(|| Ok(false), local), Ok(false));
+    }
+
+    /// Names a verbatim path may hold but an ordinary path would trim,
+    /// reinterpret, or redirect. Platform-neutral: it works on UTF-16 units.
+    #[test]
+    fn verbatim_name_problem_table() {
+        let check = |name: &str| verbatim_name_problem(&name.encode_utf16().collect::<Vec<_>>());
+        for ok in [
+            "dir",
+            "a.b",
+            "server",
+            "share$",
+            ".hidden",
+            "name with space",
+            "目录",
+        ] {
+            assert_eq!(check(ok), None, "{ok:?}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "name.",
+            "name ",
+            "dir. ",
+            "?",
+            "a?b",
+            "a*b",
+            "a<b",
+            "a>b",
+            "a\"b",
+            "a|b",
+            "a/b",
+            "a\\b",
+            "a\u{1}b",
+            "share:stream",
+            "C:",
+            "CON",
+            "nul.txt",
+            "COM1",
+            "LPT\u{b9}",
+            "conin$",
+        ] {
+            assert!(check(bad).is_some(), "{bad:?}");
+        }
+    }
+
+    /// UNC paths in both spellings are network locations; drive, device, and
+    /// volume-GUID paths are not, unless the handle reported a remote protocol.
+    #[test]
+    fn unc_paths_and_remote_handles_are_network_locations() {
+        for unc in [
+            r"\\?\UNC\server\share\dir",
+            r"\\?\unc\server\share",
+            r"\\server\share\dir",
+            "//server/share",
+        ] {
+            assert!(is_unc_path(Path::new(unc)), "{unc}");
+            assert!(is_network_location(Path::new(unc), false), "{unc}");
+        }
+        for local in [
+            r"\\?\C:\dir",
+            r"C:\dir",
+            r"\\.\PhysicalDrive0",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\dir",
+            r"\\?\UNC",
+            r"\\",
+            r"\dir",
+            "",
+        ] {
+            assert!(!is_unc_path(Path::new(local)), "{local}");
+            assert!(!is_network_location(Path::new(local), false), "{local}");
+        }
+        assert!(is_network_location(Path::new(r"\\?\Z:\dir"), true));
+    }
+
+    /// DOS device names are recognised with any case, extension, or trailing
+    /// space; look-alikes are not.
+    #[test]
+    fn reserved_dos_name_table() {
+        for name in [
+            "CON",
+            "con",
+            "PRN",
+            "AUX",
+            "NUL",
+            "nul.txt",
+            "CON .txt",
+            "COM1",
+            "com9",
+            "COM0",
+            "LPT1",
+            "lpt9.log",
+            "COM\u{b9}",
+            "LPT\u{b3}",
+            "CONIN$",
+            "conout$",
+        ] {
+            assert!(is_reserved_dos_name(name), "{name}");
+        }
+        for name in [
+            "CONSOLE", "COM10", "LPT", "COM", "NULL", "xCON", "repo", "", ".CON", "COM1x",
+        ] {
+            assert!(!is_reserved_dos_name(name), "{name}");
+        }
+    }
+
+    #[cfg(windows)]
+    fn open_dir_following(path: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap()
+    }
+
+    /// `mklink /J` with argv-separated paths, the helper other crates use.
+    /// The console window is suppressed.
+    #[cfg(windows)]
+    fn create_junction(link: &Path, target: &Path) {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "mklink /J failed for {}: {}",
+            link.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// The same directory opened twice has one identity; a different
+    /// directory, or a directory deleted and recreated under the same name,
+    /// has another.
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_id_is_stable_per_object_and_changes_on_recreate() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        let a = file_id_info(&open_dir_following(&first)).unwrap();
+        let b = file_id_info(&open_dir_following(&first)).unwrap();
+        assert_eq!(a, b);
+        let other = file_id_info(&open_dir_following(&second)).unwrap();
+        assert_ne!(a.file_id, other.file_id);
+        assert_eq!(a.volume_serial, other.volume_serial);
+
+        fs::remove_dir(&first).unwrap();
+        fs::create_dir(&first).unwrap();
+        let recreated = file_id_info(&open_dir_following(&first)).unwrap();
+        assert_ne!(a, recreated);
+    }
+
+    /// On NTFS the low half of the 128-bit ID is the older 64-bit file index
+    /// and the high half is zero, so the byte order in `identity_pair` is
+    /// right. Skipped on other file systems.
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_id_low_half_is_the_ntfs_file_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = open_dir_following(dir.path());
+        let fs_name = volume_fs_name(&file).unwrap();
+        if !filesystem_gives_full_pin(&fs_name) {
+            eprintln!("skipped: temp volume is {fs_name}, not NTFS");
+            return;
+        }
+        let id = file_id_info(&file).unwrap();
+        let (_serial, low) = id.identity_pair().unwrap();
+        assert_eq!(low, win::legacy_file_index(&file).unwrap());
+    }
+
+    /// A handle opened through a junction reports the target's real path, the
+    /// same path a handle opened on the target reports.
+    #[cfg(windows)]
+    #[test]
+    fn windows_final_path_resolves_a_junction_to_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        create_junction(&link, &real);
+        let via_link = final_path_by_handle(&open_dir_following(&link)).unwrap();
+        let direct = final_path_by_handle(&open_dir_following(&real)).unwrap();
+        assert_eq!(via_link, direct);
+        assert!(via_link.as_os_str().to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(via_link.file_name().unwrap(), "real");
+        let ordinary = ordinary_path_from_verbatim(&via_link).unwrap();
+        assert_eq!(ordinary.file_name().unwrap(), "real");
+    }
+
+    /// The final path uses the on-disk case and the long name, whatever
+    /// spelling opened the handle. The short-name half is skipped when the
+    /// volume does not generate 8.3 names.
+    #[cfg(windows)]
+    #[test]
+    fn windows_final_path_normalizes_case_and_short_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let mixed = dir.path().join("MixedCase");
+        fs::create_dir(&mixed).unwrap();
+        let expected = final_path_by_handle(&open_dir_following(&mixed)).unwrap();
+        assert_eq!(expected.file_name().unwrap(), "MixedCase");
+        let upper = final_path_by_handle(&open_dir_following(&dir.path().join("MIXEDCASE")));
+        assert_eq!(upper.unwrap(), expected);
+
+        let long = dir.path().join("long directory name");
+        fs::create_dir(&long).unwrap();
+        let short = dir.path().join("LONGDI~1");
+        if !short.is_dir() {
+            eprintln!("skipped: no 8.3 short name was generated on the temp volume");
+            return;
+        }
+        let via_short = final_path_by_handle(&open_dir_following(&short)).unwrap();
+        assert_eq!(via_short.file_name().unwrap(), "long directory name");
+        assert_eq!(
+            via_short,
+            final_path_by_handle(&open_dir_following(&long)).unwrap()
+        );
+    }
+
+    /// The verbatim prefix is removed only when the ordinary form round-trips
+    /// through `std::path::absolute` and names no device or stream. These are
+    /// string checks; nothing is opened.
+    #[cfg(windows)]
+    #[test]
+    fn windows_ordinary_path_from_verbatim_table() {
+        let long_tail = ["a".repeat(100), "b".repeat(100), "c".repeat(100)].join(r"\");
+        let long_verbatim = format!(r"\\?\C:\{long_tail}");
+        let long_ordinary = format!(r"C:\{long_tail}");
+        let ok: [(&str, &str); 8] = [
+            (r"\\?\C:\Users\dev\repo", r"C:\Users\dev\repo"),
+            (r"\\?\C:\", r"C:\"),
+            (r"\\?\d:\work", r"d:\work"),
+            (r"\\?\C:\a.b\.hidden\c d", r"C:\a.b\.hidden\c d"),
+            (r"\\?\UNC\server\share\dir", r"\\server\share\dir"),
+            (r"\\?\unc\server\share$\dir", r"\\server\share$\dir"),
+            (r"\\?\UNC\server\share\", r"\\server\share\"),
+            (&long_verbatim, &long_ordinary),
+        ];
+        for (input, want) in ok {
+            let got = ordinary_path_from_verbatim(Path::new(input)).unwrap();
+            assert_eq!(got.as_os_str(), want, "{input}");
+        }
+        for bad in [
+            r"\\?\C:\dir\CON",
+            r"\\?\C:\dir\nul.txt",
+            r"\\?\C:\COM1\dir",
+            r"\\?\C:\dir\name.",
+            r"\\?\C:\dir\name ",
+            r"\\?\C:\dir\..\x",
+            r"\\?\C:\dir\.\x",
+            r"\\?\C:\dir\file:stream",
+            r"\\?\C:",
+            r"\\?\C:dir",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\dir",
+            r"\\.\C:\dir",
+            r"C:\plain",
+            r"\\server\share",
+        ] {
+            let err = ordinary_path_from_verbatim(Path::new(bad)).unwrap_err();
+            assert_kind(&err, std::io::ErrorKind::InvalidInput);
+        }
+    }
+
+    /// Inputs that an earlier version let through because it only checked
+    /// `Component::Normal` names and relied on the `std::path::absolute`
+    /// round trip. Every one must be refused with `InvalidInput`; the
+    /// assertion lists all that were not.
+    #[cfg(windows)]
+    #[test]
+    fn windows_ordinary_path_from_verbatim_refuses_prefix_and_trailing_bypasses() {
+        let refused = [
+            // A `\\?\UNC\` tail that forms another verbatim or device prefix.
+            r"\\?\UNC\?\GLOBALROOT\Device\HarddiskVolume1\work",
+            r"\\?\UNC\?\Volume{00000000-0000-0000-0000-000000000000}\dir",
+            r"\\?\UNC\.\PhysicalDrive0",
+            r"\\?\UNC\.\C:\dir",
+            r"\\?\UNC\?\C:\dir\..\x",
+            r"\\?\UNC\?\C:\dir\name.",
+            // Server and share must be present and well formed.
+            r"\\?\UNC\server\share:stream\dir",
+            r"\\?\UNC\server",
+            r"\\?\UNC\server\",
+            r"\\?\UNC\server\share",
+            r"\\?\UNC\\share\dir",
+            r"\\?\UNC\server\\dir",
+            r"\\?\UNC\server.\share\dir",
+            r"\\?\UNC\server \share\dir",
+            r"\\?\UNC\server\share.\dir",
+            r"\\?\UNC\server\share \dir",
+            r"\\?\UNC\CON\share\dir",
+            r"\\?\UNC\server\NUL\dir",
+            r"\\?\UNC\server\share\dir.\sub",
+            // Trailing dot or space before a separator, or before a final one.
+            r"\\?\C:\dir.\sub",
+            r"\\?\C:\dir \sub",
+            r"\\?\C:\dir\name.\",
+            r"\\?\C:\dir\name \",
+            // Empty, separator-like, or wildcard components.
+            r"\\?\C:\dir\\sub",
+            r"\\?\C:\dir\a/b",
+            r"\\?\C:\dir\a?b",
+            r"\\?\C:\dir\a*b",
+        ];
+        let accepted: Vec<String> = refused
+            .iter()
+            .filter_map(
+                |input| match ordinary_path_from_verbatim(Path::new(input)) {
+                    Ok(got) => Some(format!("{input} -> Ok({})", got.display())),
+                    Err(err) if err.io_kind() != Some(std::io::ErrorKind::InvalidInput) => {
+                        Some(format!("{input} -> wrong error kind: {err}"))
+                    }
+                    Err(_) => None,
+                },
+            )
+            .collect();
+        assert!(accepted.is_empty(), "not refused:\n{}", accepted.join("\n"));
+    }
+
+    /// The temp volume reports a file-system name, and a local directory is
+    /// neither remote nor a network location.
+    #[cfg(windows)]
+    #[test]
+    fn windows_temp_volume_has_a_name_and_is_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = open_dir_following(dir.path());
+        let name = volume_fs_name(&file).unwrap();
+        assert!(!name.is_empty());
+        assert!(!is_remote(&file).unwrap());
+        assert!(!is_network_location_by_handle(&file).unwrap());
+    }
+
+    /// An intact pin passes the recheck, and a wrong frozen identity fails it
+    /// even though nothing on disk changed.
+    #[cfg(windows)]
+    #[test]
+    fn windows_verify_leaf_passes_intact_and_fails_on_a_wrong_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let leaf = dir.path().join("work");
+        fs::create_dir(&leaf).unwrap();
+        let pinned = pin_directory(&leaf).unwrap();
+        let frozen = file_id_info(pinned.fd().unwrap()).unwrap();
+        pinned.verify_leaf(&frozen).unwrap();
+
+        let mut wrong = frozen;
+        wrong.file_id[0] ^= 1;
+        let err = pinned.verify_leaf(&wrong).unwrap_err();
+        assert_kind(&err, std::io::ErrorKind::InvalidData);
+        let mut other_volume = frozen;
+        other_volume.volume_serial ^= 1;
+        assert!(pinned.verify_leaf(&other_volume).is_err());
+    }
+
+    /// With the leaf lock removed (test-only constructor), the leaf can be
+    /// renamed away and a new directory created under its name. The held
+    /// handle still has the frozen identity, so only the reopen-and-compare
+    /// step can notice, and it must.
+    #[cfg(windows)]
+    #[test]
+    fn windows_verify_leaf_fails_when_the_leaf_is_recreated() {
+        let dir = tempfile::tempdir().unwrap();
+        let leaf = dir.path().join("work");
+        fs::create_dir(&leaf).unwrap();
+        let pinned = win::pin_directory_with_unlocked_leaf(&leaf).unwrap();
+        let frozen = file_id_info(pinned.fd().unwrap()).unwrap();
+        pinned.verify_leaf(&frozen).unwrap();
+
+        fs::rename(&leaf, dir.path().join("moved")).unwrap();
+        fs::create_dir(&leaf).unwrap();
+        assert_eq!(file_id_info(pinned.fd().unwrap()).unwrap(), frozen);
+        let err = pinned.verify_leaf(&frozen).unwrap_err();
+        assert_kind(&err, std::io::ErrorKind::InvalidData);
+    }
+
+    /// With the leaf lock removed, the leaf is moved and a junction to the
+    /// original object takes its name. Following the junction would find the
+    /// frozen identity; the recheck must open the junction itself and refuse.
+    #[cfg(windows)]
+    #[test]
+    fn windows_verify_leaf_fails_when_the_leaf_becomes_a_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        let leaf = dir.path().join("work");
+        fs::create_dir(&leaf).unwrap();
+        let pinned = win::pin_directory_with_unlocked_leaf(&leaf).unwrap();
+        let frozen = file_id_info(pinned.fd().unwrap()).unwrap();
+
+        let moved = dir.path().join("moved");
+        fs::rename(&leaf, &moved).unwrap();
+        create_junction(&leaf, &moved);
+        assert_eq!(
+            file_id_info(&open_dir_following(&leaf)).unwrap(),
+            frozen,
+            "following the junction reaches the original object"
+        );
+        let err = pinned.verify_leaf(&frozen).unwrap_err();
+        assert_kind(&err, filesystem_loop_kind());
+    }
+
+    /// A parent was moved to `moved_parent` and a junction to it took the
+    /// name `parent`; the held handles still name the original parent and
+    /// leaf (test-only pin). Following the junction reaches the frozen leaf,
+    /// so reopening only the full path finds nothing wrong. The recheck must
+    /// open every level without following it and refuse at the junction.
+    #[cfg(windows)]
+    #[test]
+    fn windows_verify_leaf_fails_when_a_parent_becomes_a_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        let moved = dir.path().join("moved_parent");
+        let original_leaf = moved.join("work");
+        fs::create_dir_all(&original_leaf).unwrap();
+        let parent = dir.path().join("parent");
+        create_junction(&parent, &moved);
+        let leaf = parent.join("work");
+
+        let pinned = win::pin_directory_reporting(&original_leaf, &leaf).unwrap();
+        let frozen = file_id_info(pinned.fd().unwrap()).unwrap();
+        assert_eq!(
+            file_id_info(&open_dir_following(&leaf)).unwrap(),
+            frozen,
+            "following the parent junction reaches the original leaf"
+        );
+        let err = pinned.verify_leaf(&frozen).unwrap_err();
+        assert_kind(&err, filesystem_loop_kind());
+    }
+
+    /// The same chain with no junction passes, so the refusal above comes
+    /// from the junction and not from the test-only constructor.
+    #[cfg(windows)]
+    #[test]
+    fn windows_verify_leaf_passes_on_the_reporting_pin_when_paths_agree() {
+        let dir = tempfile::tempdir().unwrap();
+        let leaf = dir.path().join("parent").join("work");
+        fs::create_dir_all(&leaf).unwrap();
+        let pinned = win::pin_directory_reporting(&leaf, &leaf).unwrap();
+        let frozen = file_id_info(pinned.fd().unwrap()).unwrap();
+        pinned.verify_leaf(&frozen).unwrap();
+    }
+
+    /// The production pin keeps the leaf locked: the rename the leaf tests
+    /// above rely on is refused, so they really needed the test-only pin.
+    #[cfg(windows)]
+    #[test]
+    fn windows_production_pin_refuses_the_leaf_rename_the_simulation_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let leaf = dir.path().join("work");
+        fs::create_dir(&leaf).unwrap();
+        let pinned = pin_directory(&leaf).unwrap();
+        assert!(fs::rename(&leaf, dir.path().join("moved")).is_err());
+        drop(pinned);
     }
 }
