@@ -357,4 +357,73 @@ mod tests {
         assert!(text.contains("claude-code, codex-cli"), "{text}");
         assert!(text.contains("--profile"), "{text}");
     }
+
+    #[test]
+    fn whitespace_only_base_url_is_rejected_before_direct_http_dispatch() {
+        use vyane_core::AdapterTransport;
+
+        let loaded = loaded(|value| {
+            value["providers"]["blank"] = serde_json::json!({
+                "base_url": "   ",
+                "auth_style": "bearer",
+                "protocol": "openai_chat",
+                "default_model": "m",
+            });
+            value["providers"]["padded"] = serde_json::json!({
+                "base_url": " https://api.example.invalid/v1 ",
+                "auth_style": "bearer",
+                "protocol": "openai_chat",
+                "default_model": "m",
+            });
+            value["profiles"]["blank-direct"] = serde_json::json!({
+                "provider": "blank",
+                "protocol": "openai_chat",
+                "harness": "none",
+                "model": "m",
+            });
+            value["profiles"]["blank-harness"] = serde_json::json!({
+                "provider": "blank",
+                "protocol": "openai_chat",
+                "harness": "claude-code",
+                "model": "m",
+            });
+            value["profiles"]["blank-leg"] = serde_json::json!({
+                "provider": "http",
+                "protocol": "anthropic_messages",
+                "harness": "none",
+                "model": "m",
+                "failover": ["blank/m"],
+            });
+            value["profiles"]["padded"] = serde_json::json!({
+                "provider": "padded",
+                "protocol": "openai_chat",
+                "harness": "none",
+                "model": "m",
+            });
+        });
+
+        let error = resolve_target_chain(&loaded, "blank-direct").unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("empty base_url"), "{text}");
+        assert!(!text.contains("   "), "{text}");
+
+        let harness = single(&loaded, "blank-harness");
+        assert_eq!(harness.transport, AdapterTransport::CliWrap);
+        assert_eq!(harness.endpoint.expect("endpoint").base_url, "   ");
+
+        let via_provider = single(&loaded, "blank/m");
+        assert_eq!(via_provider.transport, AdapterTransport::CliWrap);
+        assert_eq!(via_provider.endpoint.expect("endpoint").base_url, "   ");
+
+        let padded = single(&loaded, "padded");
+        assert_eq!(padded.transport, AdapterTransport::DirectHttp);
+        assert_eq!(
+            padded.endpoint.expect("endpoint").base_url,
+            " https://api.example.invalid/v1 "
+        );
+
+        let leg = resolve_target_chain(&loaded, "blank-leg").unwrap_err();
+        let leg_text = format!("{leg:#}");
+        assert!(leg_text.contains("empty base_url"), "{leg_text}");
+    }
 }

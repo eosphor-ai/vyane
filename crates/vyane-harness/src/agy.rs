@@ -28,9 +28,9 @@
 //!   `allowed_models` when set). `effort` accepts only `"low"`, `"medium"`, or
 //!   `"high"`. Only private view options, `provider`, and identity keys are
 //!   stripped from `params.extra`; any unknown key is refused before spawn.
-//! * **No endpoint injection**: a non-empty `job.endpoint` (`base_url` or
-//!   credentials) and `job.harness_lifecycle_reporter` are refused before
-//!   spawn.
+//! * **No endpoint injection**: a `job.endpoint` base URL override or any
+//!   credential, and `job.harness_lifecycle_reporter`, are refused before
+//!   spawn. A whitespace-only base URL is not an override.
 //!
 //! Callers construct [`AgyHarness`] directly; it is not wired into the service
 //! assembler or automatic routing, failover, or broadcast pools.
@@ -577,7 +577,7 @@ fn prepare_launch_inner(
 }
 
 fn reject_non_empty_endpoint(endpoint: &Endpoint) -> Result<()> {
-    if !endpoint.base_url.trim().is_empty() || endpoint.auth.is_some() {
+    if endpoint.has_base_url_override() || endpoint.auth.is_some() {
         return Err(VyaneError::new(
             ErrorKind::Unsupported,
             "agy harness does not support custom endpoint base_url or credential injection",
@@ -839,6 +839,65 @@ mod tests {
 
     fn s(lines: &[&str]) -> Vec<String> {
         lines.iter().map(|line| (*line).to_owned()).collect()
+    }
+
+    #[test]
+    fn whitespace_only_base_url_is_not_an_endpoint_override() {
+        use vyane_core::EnvPolicy;
+        use vyane_core::target::{AuthMaterial, AuthStyle, ModelId, Secret};
+        use vyane_core::task::GenParams;
+
+        for blank in ["   ", "\t", "\n", " \t\n "] {
+            let endpoint = Endpoint {
+                base_url: blank.into(),
+                auth: None,
+            };
+            reject_non_empty_endpoint(&endpoint)
+                .unwrap_or_else(|err| panic!("{blank:?} must not be an override: {err}"));
+
+            let job = HarnessJob {
+                prompt: "hello".into(),
+                model: ModelId::new("example-model"),
+                protocol: vyane_core::Protocol::OpenaiResponses,
+                endpoint: Some(endpoint),
+                params: GenParams::default(),
+                workdir: Some(std::path::PathBuf::from(".")),
+                sandbox: Sandbox::ReadOnly,
+                resume: None,
+                env: EnvPolicy::scrubbed(),
+                timeout: None,
+                harness_lifecycle_reporter: None,
+            };
+            let prepared = AgyHarness::new()
+                .prepare_launch(&job)
+                .unwrap_or_else(|err| panic!("{blank:?} must not refuse prepare: {err}"));
+            assert!(
+                prepared
+                    .vendor_argv
+                    .iter()
+                    .all(|arg| arg != blank && !arg.contains(blank)),
+                "{blank:?} {:?}",
+                prepared.vendor_argv
+            );
+        }
+
+        let padded = Endpoint {
+            base_url: " https://endpoint.example ".into(),
+            auth: None,
+        };
+        let err = reject_non_empty_endpoint(&padded).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+
+        let authed = Endpoint {
+            base_url: "\n".into(),
+            auth: Some(AuthMaterial {
+                style: AuthStyle::Bearer,
+                secret: Secret::new("must-not-matter"),
+            }),
+        };
+        let err = reject_non_empty_endpoint(&authed).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+        assert!(!err.message.contains("must-not-matter"));
     }
 
     #[test]

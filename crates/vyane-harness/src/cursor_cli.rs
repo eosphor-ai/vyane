@@ -234,10 +234,11 @@ fn sandbox_args(sandbox: Sandbox) -> Result<Vec<String>> {
     }
 }
 
-/// A non-empty base URL would retarget the CLI. That override is not part of
-/// the verified public auth surface, so the run stops before spawn.
+/// A base URL override would retarget the CLI. That override is not part of
+/// the verified public auth surface, so the run stops before spawn. Empty and
+/// whitespace-only values are not overrides.
 fn reject_custom_endpoint(endpoint: Option<&Endpoint>) -> Result<()> {
-    if endpoint.is_some_and(|endpoint| !endpoint.base_url.is_empty()) {
+    if endpoint.is_some_and(Endpoint::has_base_url_override) {
         return Err(VyaneError::new(
             ErrorKind::Unsupported,
             "cursor-cli refuses to spawn because a custom endpoint base URL is not a verified override",
@@ -602,11 +603,7 @@ mod tests {
     #[test]
     fn custom_endpoint_is_rejected_before_argv_on_readonly_and_full() {
         for sandbox in [Sandbox::ReadOnly, Sandbox::Full] {
-            for base_url in [
-                "https://endpoint.example",
-                " https://endpoint.example ",
-                "  ",
-            ] {
+            for base_url in ["https://endpoint.example", " https://endpoint.example "] {
                 let mut sample = job("hello");
                 sample.sandbox = sandbox;
                 sample.endpoint = Some(Endpoint {
@@ -621,6 +618,34 @@ mod tests {
                 assert!(err.message.contains("custom endpoint"), "{}", err.message);
                 assert!(!err.message.contains("must-not-matter"));
                 assert!(!err.message.contains("https://endpoint.example"));
+            }
+        }
+    }
+
+    #[test]
+    fn whitespace_only_base_url_is_not_a_custom_endpoint() {
+        for sandbox in [Sandbox::ReadOnly, Sandbox::Full] {
+            for blank in ["   ", "\t", "\n", " \t\n "] {
+                let mut sample = job("hello");
+                sample.sandbox = sandbox;
+                sample.endpoint = Some(Endpoint {
+                    base_url: blank.into(),
+                    auth: Some(AuthMaterial {
+                        style: AuthStyle::Bearer,
+                        secret: Secret::new("must-not-matter"),
+                    }),
+                });
+                let args = build_argv(&sample).unwrap_or_else(|err| {
+                    panic!("{blank:?} {sandbox:?} must not be refused: {err}")
+                });
+                assert!(
+                    args.iter().all(|arg| arg != blank && !arg.contains(blank)),
+                    "{blank:?} {args:?}"
+                );
+                assert!(
+                    !args.iter().any(|arg| arg.contains("must-not-matter")),
+                    "{args:?}"
+                );
             }
         }
     }

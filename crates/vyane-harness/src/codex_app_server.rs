@@ -1071,6 +1071,47 @@ mod tests {
     }
 
     #[test]
+    fn whitespace_only_base_url_is_not_injected_into_launch_args() {
+        use vyane_core::target::{AuthMaterial, AuthStyle, Endpoint, Secret};
+
+        let harness = CodexAppServerHarness::new();
+        for blank in ["   ", "\t", "\n", " \t\n "] {
+            let mut sample = HarnessJob {
+                prompt: "hello".into(),
+                model: ModelId::new("example-model"),
+                protocol: Protocol::OpenaiResponses,
+                endpoint: None,
+                params: GenParams::default(),
+                workdir: None,
+                sandbox: Sandbox::ReadOnly,
+                resume: None,
+                env: EnvPolicy::scrubbed(),
+                timeout: None,
+                harness_lifecycle_reporter: None,
+            };
+            sample.endpoint = Some(Endpoint {
+                base_url: blank.into(),
+                auth: Some(AuthMaterial {
+                    style: AuthStyle::Bearer,
+                    secret: Secret::new("must-not-matter"),
+                }),
+            });
+            let args = harness
+                .launch_args_for_tests(&sample)
+                .unwrap_or_else(|err| panic!("{blank:?} launch args: {err}"));
+            assert!(
+                args.iter()
+                    .all(|arg| !arg.contains("base_url") && !arg.contains(blank)),
+                "{blank:?} {args:?}"
+            );
+            assert!(
+                !args.iter().any(|arg| arg.contains("must-not-matter")),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
     fn tool_start_maps_to_tool_use() {
         let event = tool_event(call(ItemPhase::Started, "inProgress")).unwrap();
         assert!(matches!(

@@ -135,6 +135,12 @@ impl ResolvedConfig {
         let endpoint = provider.resolve_endpoint_with(env_lookup)?;
         let params = gen_params_from_patch(patch);
         let transport = transport_for(&harness);
+        if transport == AdapterTransport::DirectHttp {
+            reject_blank_direct_http_base_url(
+                &format!("profile `{profile_name}`"),
+                &endpoint.base_url,
+            )?;
+        }
 
         Ok(BoundTarget {
             target: Target {
@@ -166,6 +172,10 @@ impl ResolvedConfig {
         let provider = self.providers.get(provider_id)?;
         let resolved_model = provider.resolve_model(Some(model))?;
         let endpoint = provider.resolve_endpoint_with(env_lookup)?;
+        reject_blank_direct_http_base_url(
+            &format!("provider `{provider_id}`"),
+            &endpoint.base_url,
+        )?;
         Ok(BoundTarget {
             target: Target {
                 provider: vyane_core::ProviderId::new(provider_id.to_string()),
@@ -229,6 +239,18 @@ fn parse_harness(raw: Option<&str>, profile_name: &str) -> Result<Option<Harness
         ));
     }
     Ok(Some(HarnessKind::from(raw)))
+}
+
+/// A direct-HTTP target whose base URL is empty or only whitespace has no
+/// endpoint. The stored string is left unchanged; trimming it would make a
+/// harness profile see a different value than the one the user wrote.
+fn reject_blank_direct_http_base_url(context: &str, base_url: &str) -> Result<()> {
+    if base_url.trim().is_empty() {
+        return Err(VyaneError::config(format!(
+            "{context} has no HTTP endpoint (empty base_url)"
+        )));
+    }
+    Ok(())
 }
 
 fn transport_for(harness: &Option<HarnessKind>) -> AdapterTransport {
@@ -344,6 +366,73 @@ mod tests {
         let bound = config.resolve_profile_with("builder", &fake_env).unwrap();
         assert_eq!(bound.transport, AdapterTransport::CliWrap);
         assert_eq!(bound.target.harness, Some(HarnessKind::ClaudeCode));
+    }
+
+    #[test]
+    fn whitespace_only_base_url_is_missing_for_direct_http_and_kept_for_harness() {
+        let config = config_from_toml(
+            r#"
+            [providers.blank]
+            base_url = "   "
+            auth_style = "bearer"
+            protocol = "openai_chat"
+            default_model = "m"
+
+            [providers.padded]
+            base_url = " https://api.example.invalid/v1 "
+            auth_style = "bearer"
+            protocol = "openai_chat"
+            default_model = "m"
+
+            [profiles.direct]
+            provider = "blank"
+            harness = "none"
+            model = "m"
+
+            [profiles.harness]
+            provider = "blank"
+            harness = "claude-code"
+            model = "m"
+
+            [profiles.padded]
+            provider = "padded"
+            harness = "none"
+            model = "m"
+
+            [profiles.leg]
+            provider = "padded"
+            harness = "none"
+            model = "m"
+            failover = ["blank/m"]
+            "#,
+        );
+
+        let missing = config
+            .resolve_profile_with("direct", &|_| None)
+            .expect_err("whitespace-only direct HTTP base URL");
+        assert_eq!(missing.kind, ErrorKind::Config);
+        let text = missing.to_string();
+        assert!(text.contains("profile `direct`"), "{text}");
+        assert!(text.contains("empty base_url"), "{text}");
+        assert!(!text.contains("   "), "{text}");
+
+        let harness = config.resolve_profile_with("harness", &|_| None).unwrap();
+        assert_eq!(harness.transport, AdapterTransport::CliWrap);
+        assert_eq!(harness.endpoint.expect("endpoint").base_url, "   ");
+
+        let padded = config.resolve_profile_with("padded", &|_| None).unwrap();
+        assert_eq!(padded.transport, AdapterTransport::DirectHttp);
+        assert_eq!(
+            padded.endpoint.expect("endpoint").base_url,
+            " https://api.example.invalid/v1 "
+        );
+
+        let leg = config
+            .resolve_failover_with("leg", &|_| None)
+            .expect_err("whitespace failover leg");
+        let leg_text = leg.to_string();
+        assert!(leg_text.contains("provider `blank`"), "{leg_text}");
+        assert!(leg_text.contains("empty base_url"), "{leg_text}");
     }
 
     #[test]

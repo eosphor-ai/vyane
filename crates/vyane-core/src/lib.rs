@@ -117,7 +117,7 @@ pub use session_handle::{ResumeHandleError, assert_resume_handle};
 pub use target::{
     ALL_CLI_HARNESSES, AdapterTransport, AuthMaterial, AuthStyle, BoundTarget,
     EXPLICIT_ONLY_HARNESSES, EffortSupport, Endpoint, HarnessCapabilities, HarnessKind, ModelId,
-    Protocol, ProviderId, Sandbox, Secret, Target,
+    Protocol, ProviderId, Sandbox, Secret, Target, base_url_is_endpoint_override,
 };
 pub use task::{
     Effort, GenParams, HarnessLifecycleEvent, HarnessLifecycleReporter, HarnessSpawnAuthority,

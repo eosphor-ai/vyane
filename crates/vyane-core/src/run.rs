@@ -172,8 +172,9 @@ pub const MAX_EFFECTIVE_MODEL_CHARS: usize = 128;
 
 /// A harness-reported model id fit to record as [`RunRecord::effective_model`]:
 /// non-empty, at most [`MAX_EFFECTIVE_MODEL_CHARS`] characters, and only
-/// printable non-whitespace characters. Anything else is left unrecorded
-/// rather than trimmed or repaired.
+/// printable non-whitespace characters. Controls, whitespace, and Unicode
+/// format characters (general category Cf) are left unrecorded rather than
+/// trimmed or repaired.
 #[must_use]
 pub fn bounded_effective_model(reported: Option<String>) -> Option<String> {
     reported.filter(|model| {
@@ -181,8 +182,38 @@ pub fn bounded_effective_model(reported: Option<String>) -> Option<String> {
             && model.chars().count() <= MAX_EFFECTIVE_MODEL_CHARS
             && model
                 .chars()
-                .all(|ch| !ch.is_control() && !ch.is_whitespace())
+                .all(|ch| !ch.is_control() && !ch.is_whitespace() && !is_unicode_format(ch))
     })
+}
+
+/// Format characters (general category Cf). The set is the same in Unicode
+/// 16.0 and Unicode 18.0. Stable Rust has no general-category query, so the
+/// ranges are listed here.
+fn is_unicode_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
 }
 
 fn default_owner() -> String {
@@ -225,6 +256,29 @@ mod tests {
             assert_eq!(keep(&rejected), None, "{rejected:?}");
         }
         assert_eq!(bounded_effective_model(None), None);
+    }
+
+    #[test]
+    fn effective_model_rejects_unicode_format_characters() {
+        let keep = |raw: &str| bounded_effective_model(Some(raw.to_owned()));
+        assert_eq!(keep("claude-model-1").as_deref(), Some("claude-model-1"));
+        assert_eq!(keep("模型-甲").as_deref(), Some("模型-甲"));
+        for (label, raw) in [
+            ("soft hyphen", "model\u{00AD}x"),
+            ("arabic letter mark", "model\u{061C}x"),
+            ("arabic end of ayah", "model\u{06DD}x"),
+            ("mongolian vowel separator", "model\u{180E}x"),
+            ("zero width space", "model\u{200B}x"),
+            ("left to right mark", "model\u{200E}x"),
+            ("right to left override", "model\u{202E}x"),
+            ("word joiner", "model\u{2060}x"),
+            ("byte order mark", "\u{FEFF}model"),
+            ("interlinear annotation", "model\u{FFF9}x"),
+            ("language tag", "model\u{E0001}x"),
+            ("tag space", "model\u{E0020}x"),
+        ] {
+            assert_eq!(keep(raw), None, "{label}");
+        }
     }
 
     #[test]

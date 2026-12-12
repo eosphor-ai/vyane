@@ -17,8 +17,10 @@
 //!
 //! When a job carries an [`vyane_core::Endpoint`] override, Claude Code and the
 //! Codex CLI inject the base URL, credential, and model into the child env
-//! under the public documented names. Cursor CLI refuses a non-empty base URL
-//! before spawn and does not inject a credential:
+//! under the public documented names. A whitespace-only base URL is not an
+//! override ([`vyane_core::base_url_is_endpoint_override`]) and is not injected.
+//! Cursor CLI refuses a base URL override before spawn and does not inject a
+//! credential:
 //!
 //! | purpose | Claude Code | Codex CLI | Cursor CLI | Grok Build |
 //! |---------|-------------|-----------|------------|------------|
@@ -34,7 +36,8 @@
 //! [`vyane_core::HarnessOutcome`]. [`vyane_core::Sandbox::Write`] is refused
 //! before spawn. `CURSOR_API_KEY` and `CURSOR_API_ENDPOINT` are removed after
 //! the child environment is built, so the CLI uses the local subscription
-//! login. A non-empty endpoint base URL is also refused before spawn. It does
+//! login. A base URL override is also refused before spawn. An empty or
+//! whitespace-only base URL is not an override. This adapter does
 //! not start `agent acp`. The service assembler support matrix stays Claude
 //! Code and Codex CLI; callers construct this adapter directly. Auto,
 //! failover, and broadcast do not gain a Cursor default pool.
@@ -51,8 +54,9 @@
 //! synthesize `PWD`. [`vyane_core::Sandbox::ReadOnly`] is refused before spawn
 //! on every host: vendor sandbox flags are not enforcement, and this adapter
 //! does not build a bubblewrap read-only view, so the bare CLI is not started.
-//! A non-empty endpoint base URL or any endpoint credential is refused before
-//! spawn, and `XAI_API_KEY` is removed from the child environment. Callers
+//! A base URL override or any endpoint credential is refused before
+//! spawn, and `XAI_API_KEY` is removed from the child environment. An empty or
+//! whitespace-only base URL is not an override. Callers
 //! construct this adapter directly. The assembler support matrix stays Claude
 //! Code and Codex CLI.
 //! [`KimiCodeHarness`] invokes the existing `kimi` binary for one
