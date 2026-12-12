@@ -635,7 +635,8 @@ impl Harness for KimiCodeHarness {
     }
 
     async fn available(&self) -> bool {
-        crate::probe::binary_available(&self.bin).await
+        crate::probe::binary_available_with_parent_env(&self.bin, self.parent_env.as_deref(), false)
+            .await
     }
 
     async fn run(&self, job: HarnessJob, cancel: CancellationToken) -> Result<HarnessOutcome> {

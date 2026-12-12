@@ -75,7 +75,10 @@ mod windows {
     use vyane_core::target::{ModelId, Protocol, Sandbox};
     use vyane_core::task::GenParams;
     use vyane_core::traits::{Harness, HarnessJob};
-    use vyane_harness::GenericCliHarness;
+    use vyane_harness::{
+        BinaryProbeReason, ClaudeCodeHarness, CursorCliHarness, GenericCliHarness, probe_binary,
+        probe_binary_with,
+    };
 
     static CWD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -162,10 +165,26 @@ fn main() {
                 .await
         );
 
-        // Once a .cmd exists in the same directory, explicit extensionless path
-        // resolves via PATHEXT, AND explicit .exe resolves.
+        // An unwrappable `.cmd` wrapper is rejected by `Harness::available`
+        // (`batch_wrapper_refused`), while a pure forwarding `.cmd` shim
+        // resolves via PATHEXT from an explicit extensionless path (and directly
+        // as `.cmd`), and an explicit `.exe` resolves.
+        let local_exe = dir.path().join("real-tool.exe");
+        fs::copy(fake_echo_exe(), &local_exe).unwrap();
         let cmd = dir.path().join("planted.cmd");
         fs::write(&cmd, "@echo off\r\n").unwrap();
+        assert!(
+            !GenericCliHarness::new("plain-unwrappable", plain.to_string_lossy())
+                .available()
+                .await
+        );
+        assert!(
+            !GenericCliHarness::new("cmd-unwrappable", cmd.to_string_lossy())
+                .available()
+                .await
+        );
+
+        fs::write(&cmd, "@\"%~dp0real-tool.exe\" %*\r\n").unwrap();
         assert!(
             GenericCliHarness::new("plain", plain.to_string_lossy())
                 .available()
@@ -176,9 +195,6 @@ fn main() {
                 .available()
                 .await
         );
-
-        let local_exe = dir.path().join("real-tool.exe");
-        fs::copy(fake_echo_exe(), &local_exe).unwrap();
         assert!(
             GenericCliHarness::new("exe", dir.path().join("real-tool").to_string_lossy())
                 .available()
@@ -277,5 +293,60 @@ fn main() {
             .unwrap();
         assert_eq!(out.text.trim(), "hello-world");
         assert!(marker.exists());
+    }
+
+    #[tokio::test]
+    async fn windows_vendor_launcher_is_available_only_for_cursor_cli() {
+        const CURSOR_CMD: &str = concat!(
+            "@echo off\r\n",
+            "rem cursor-agent-promote-staged\r\n",
+            "if exist \"%~dp0versions\\promote-staged.cmd\" call \"%~dp0versions\\promote-staged.cmd\"\r\n",
+            "if errorlevel 1 exit /b 1\r\n",
+            "@echo off\n",
+            "setlocal enabledelayedexpansion\n",
+            "set \"CURSOR_INVOKED_AS=%~nx0\"\n",
+            "set \"SCRIPT_DIR=%~dp0\"\n",
+            "if \"%SCRIPT_DIR:~-1%\"==\"\\\" set \"SCRIPT_DIR=%SCRIPT_DIR:~0,-1%\"\n",
+            "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%SCRIPT_DIR%\\cursor-agent.ps1\" %*\n",
+        );
+
+        let dir = TempDir::new().unwrap();
+        let cursor_cmd = dir.path().join("cursor-agent.cmd");
+        let agent_cmd = dir.path().join("agent.cmd");
+        fs::write(&cursor_cmd, CURSOR_CMD).unwrap();
+        fs::write(&agent_cmd, CURSOR_CMD).unwrap();
+
+        let ver = dir.path().join("versions").join("2026.12.04-3564be9");
+        fs::create_dir_all(&ver).unwrap();
+        fs::copy(fake_echo_exe(), ver.join("node.exe")).unwrap();
+        fs::write(ver.join("index.js"), b"// fake cursor index.js\n").unwrap();
+
+        for launcher in [&cursor_cmd, &agent_cmd] {
+            let launcher_str = launcher.to_string_lossy().into_owned();
+            assert!(
+                !GenericCliHarness::new("generic-cursor", &launcher_str)
+                    .available()
+                    .await
+            );
+            assert!(
+                !ClaudeCodeHarness::with_binary(&launcher_str)
+                    .available()
+                    .await
+            );
+            assert_eq!(
+                probe_binary(&launcher_str).reason,
+                BinaryProbeReason::BatchWrapperRefused
+            );
+
+            assert!(
+                CursorCliHarness::with_binary(&launcher_str)
+                    .available()
+                    .await
+            );
+            assert_eq!(
+                probe_binary_with(&launcher_str, None, true).reason,
+                BinaryProbeReason::VendorLauncher
+            );
+        }
     }
 }

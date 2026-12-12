@@ -29,8 +29,11 @@
 //! | auth (x-api-key) | `ANTHROPIC_API_KEY` | `OPENAI_API_KEY` | not injected; `CURSOR_API_KEY` is removed | refused before spawn; `XAI_API_KEY` is removed |
 //! | model | `ANTHROPIC_MODEL` (+ `--model`) | `--model` | `--model` | `-m` |
 //!
-//! [`CursorCliHarness`] invokes the Windows standalone `cursor-agent` binary
-//! for one print-mode round. Read-only is `-p --output-format json --mode ask`.
+//! [`CursorCliHarness`] invokes the `cursor-agent` CLI entry point for one
+//! print-mode round (on Windows unwrapping Cursor's verified `cursor-agent.cmd`
+//! / `agent.cmd` vendor launcher directly to its bundled `node.exe` and
+//! `index.js`, with `CURSOR_INVOKED_AS` injected through [`vyane_core::EnvPolicy`]).
+//! Read-only is `-p --output-format json --mode ask`.
 //! `Full` stays `-p --output-format json --sandbox disabled --force`. There is
 //! no `agent` subcommand. It maps that single result object onto
 //! [`vyane_core::HarnessOutcome`]. [`vyane_core::Sandbox::Write`] is refused

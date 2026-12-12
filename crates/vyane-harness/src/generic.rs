@@ -325,7 +325,12 @@ impl Harness for GenericCliHarness {
     }
 
     async fn available(&self) -> bool {
-        crate::probe::binary_available(&self.command).await
+        crate::probe::binary_available_with_parent_env(
+            &self.command,
+            self.parent_env.as_deref(),
+            false,
+        )
+        .await
     }
 
     async fn run(&self, job: HarnessJob, cancel: CancellationToken) -> Result<HarnessOutcome> {

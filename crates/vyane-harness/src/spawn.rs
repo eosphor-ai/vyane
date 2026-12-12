@@ -3332,6 +3332,86 @@ mod launch_argv_tests {
         assert!(!marker.exists());
         assert!(!dir.path().join("pwned.txt").exists());
     }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn generic_harness_spawn_does_not_unwrap_cursor_vendor_launcher_to_node() {
+        const CURSOR_CMD: &str = concat!(
+            "@echo off\r\n",
+            "rem cursor-agent-promote-staged\r\n",
+            "if exist \"%~dp0versions\\promote-staged.cmd\" call \"%~dp0versions\\promote-staged.cmd\"\r\n",
+            "if errorlevel 1 exit /b 1\r\n",
+            "@echo off\n",
+            "setlocal enabledelayedexpansion\n",
+            "set \"CURSOR_INVOKED_AS=%~nx0\"\n",
+            "\n",
+            "REM Get the directory of this script\n",
+            "set \"SCRIPT_DIR=%~dp0\"\n",
+            "REM Remove trailing backslash\n",
+            "if \"%SCRIPT_DIR:~-1%\"==\"\\\" set \"SCRIPT_DIR=%SCRIPT_DIR:~0,-1%\"\n",
+            "\n",
+            "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%SCRIPT_DIR%\\cursor-agent.ps1\" %*\n",
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cursor_cmd = dir.path().join("cursor-agent.cmd");
+        std::fs::write(&cursor_cmd, CURSOR_CMD).unwrap();
+
+        let ver_dir = dir.path().join("versions").join("2026.12.04-3564be9");
+        std::fs::create_dir_all(&ver_dir).unwrap();
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        let where_exe = std::path::Path::new(&system_root)
+            .join("System32")
+            .join("where.exe");
+        assert!(where_exe.is_file(), "expected System32\\where.exe");
+        std::fs::copy(&where_exe, ver_dir.join("node.exe")).unwrap();
+        std::fs::write(ver_dir.join("index.js"), b"// fake cursor index.js\n").unwrap();
+
+        let cmd_str = cursor_cmd.to_string_lossy().into_owned();
+        let (safe_prog, safe_args) =
+            prepare_launch_argv(&cmd_str, &["--version".to_owned()]).unwrap();
+        assert_eq!(
+            safe_prog, cmd_str,
+            "generic prepare_launch_argv must not unwrap vendor launcher to node.exe"
+        );
+        assert_eq!(safe_args, vec!["--version".to_owned()]);
+
+        let unsafe_args = vec!["-p".to_owned(), "x & y".to_owned()];
+        let err = run_capture_with_pinned(
+            &cmd_str,
+            &unsafe_args,
+            Some(dir.path()),
+            None,
+            &BTreeMap::new(),
+            RunControl::new(CancellationToken::new(), None, None),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+        assert!(
+            err.message.contains("refusing to run batch file"),
+            "{}",
+            err.message
+        );
+
+        let stream_err = run_stream_capture_with_pinned(
+            &cmd_str,
+            &unsafe_args,
+            Some(dir.path()),
+            None,
+            &BTreeMap::new(),
+            RunControl::new(CancellationToken::new(), None, None),
+            Box::new(|_| {}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(stream_err.kind, ErrorKind::Unsupported);
+        assert!(
+            stream_err.message.contains("refusing to run batch file"),
+            "{}",
+            stream_err.message
+        );
+    }
 }
 
 #[cfg(test)]

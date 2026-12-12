@@ -1549,4 +1549,68 @@ mod tests {
             shimmed.stdout_tail
         );
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_acceptance_does_not_unwrap_cursor_vendor_launcher_to_node() {
+        const CURSOR_CMD: &str = concat!(
+            "@echo off\r\n",
+            "rem cursor-agent-promote-staged\r\n",
+            "if exist \"%~dp0versions\\promote-staged.cmd\" call \"%~dp0versions\\promote-staged.cmd\"\r\n",
+            "if errorlevel 1 exit /b 1\r\n",
+            "@echo off\n",
+            "setlocal enabledelayedexpansion\n",
+            "set \"CURSOR_INVOKED_AS=%~nx0\"\n",
+            "\n",
+            "REM Get the directory of this script\n",
+            "set \"SCRIPT_DIR=%~dp0\"\n",
+            "REM Remove trailing backslash\n",
+            "if \"%SCRIPT_DIR:~-1%\"==\"\\\" set \"SCRIPT_DIR=%SCRIPT_DIR:~0,-1%\"\n",
+            "\n",
+            "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%SCRIPT_DIR%\\cursor-agent.ps1\" %*\n",
+        );
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let agent_cmd = directory.path().join("agent.cmd");
+        std::fs::write(&agent_cmd, CURSOR_CMD).expect("write fake agent.cmd");
+
+        let ver_dir = directory.path().join("versions").join("2026.12.04-3564be9");
+        std::fs::create_dir_all(&ver_dir).expect("create versions dir");
+        let system_root = std::env::var("SystemRoot").expect("SystemRoot");
+        let where_exe = std::path::Path::new(&system_root)
+            .join("System32")
+            .join("where.exe");
+        assert!(
+            where_exe.is_file(),
+            "where.exe is required for fake node.exe"
+        );
+        std::fs::copy(&where_exe, ver_dir.join("node.exe")).expect("copy fake node.exe");
+        std::fs::write(ver_dir.join("index.js"), b"// fake cursor index.js\n")
+            .expect("write index.js");
+
+        let verifier =
+            AcceptanceVerifier::new(directory.path(), Duration::from_secs(15)).expect("verifier");
+        let result = verifier.verify(&record(vec![AcceptanceCriterion::new(
+            "custom",
+            format!("cmd:{} -p \"x & y\"", windows_token(&agent_cmd)),
+        )]));
+
+        let rejected = &result.results[0];
+        assert_eq!(
+            rejected.status,
+            CriterionStatus::Error,
+            "detail={} exit={:?} stdout={} stderr={}",
+            rejected.detail,
+            rejected.exit_code,
+            rejected.stdout_tail,
+            rejected.stderr_tail
+        );
+        assert!(
+            rejected.detail.contains("refusing"),
+            "expected batch refusal detail, got: {}",
+            rejected.detail
+        );
+        assert_eq!(rejected.exit_code, None);
+        assert!(rejected.stderr_tail.is_empty(), "{}", rejected.stderr_tail);
+    }
 }
