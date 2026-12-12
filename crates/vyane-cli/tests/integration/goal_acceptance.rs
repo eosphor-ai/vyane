@@ -181,14 +181,20 @@ fn pursuit_fixture(directory: &TempDir) -> (std::path::PathBuf, TempDir) {
     .expect("write pursuit config");
     let bin = common::private_tempdir();
     let claude = bin.path().join("claude");
+    // The CLI runs with PATH set to this fake-binary directory only, so the
+    // fake must record the stdin prompt with shell builtins; an external
+    // `cat` is not found and would silently leave an empty file.
     #[cfg(target_os = "linux")]
     let script = r#"#!/bin/sh
 : > "$PWD/done.txt"
-printf '%s\n' "$*" > "$PWD/last-prompt.txt"
+while IFS= read -r line || [ -n "$line" ]; do
+    printf '%s\n' "$line"
+done > "$PWD/last-prompt.txt"
 printf '%s\n' '{"result":"segment complete","session_id":"fresh-segment"}'
 "#;
     #[cfg(not(target_os = "linux"))]
     let script = r#"#!/bin/sh
+while IFS= read -r _; do :; done
 printf '%s\n' '{"result":"segment complete","session_id":"fresh-segment"}'
 "#;
     fs::write(&claude, script).expect("write fake claude");

@@ -741,7 +741,7 @@ async fn process_agent_success_is_idempotent_and_publishes_exact_output() {
     write_claude(
         &bin_dir,
         &format!(
-            "printf x >> '{}'\nprintf '%s\\n' '{{\"result\":\"agent answer\",\"session_id\":\"ignored\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":2}}}}'",
+            "while IFS= read -r _; do :; done\nprintf x >> '{}'\nprintf '%s\\n' '{{\"result\":\"agent answer\",\"session_id\":\"ignored\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":2}}}}'",
             invocation.display()
         ),
     );
@@ -1437,7 +1437,7 @@ async fn mixed_process_and_native_lanes_run_concurrently_in_one_daemon() {
     let bin_dir = common::private_tempdir();
     write_claude(
         &bin_dir,
-        "printf '%s\\n' '{\"result\":\"process mixed answer\"}'",
+        "while IFS= read -r _; do :; done\nprintf '%s\\n' '{\"result\":\"process mixed answer\"}'",
     );
     let config = write_mixed_config(&config_dir, &server.uri());
     let workdir = data_dir.path().join("mixed-native-workdir");
@@ -1512,11 +1512,24 @@ async fn read_only_explicit_workdir_is_the_fake_harness_cwd() {
     let bin_dir = common::private_tempdir();
     let workdir = common::private_tempdir();
     let observed_cwd = bin_dir.path().join("observed-cwd");
+    let observed_prompt = bin_dir.path().join("observed-prompt");
     write_claude(
         &bin_dir,
         &format!(
-            "/bin/pwd > '{}'; printf '%s\\n' '{{\"result\":\"cwd observed\"}}'",
-            observed_cwd.display()
+            concat!(
+                ": > '{prompt}'\n",
+                "line=\"\"\n",
+                "while IFS= read -r line; do\n",
+                "    printf '%s\\n' \"$line\" >> '{prompt}'\n",
+                "done\n",
+                "if [ -n \"$line\" ]; then\n",
+                "    printf '%s' \"$line\" >> '{prompt}'\n",
+                "fi\n",
+                "[ -s '{prompt}' ] || {{ printf 'empty prompt on stdin\\n' >&2; exit 42; }}\n",
+                "/bin/pwd > '{cwd}'; printf '%s\\n' '{{\"result\":\"cwd observed\"}}'",
+            ),
+            prompt = observed_prompt.display(),
+            cwd = observed_cwd.display()
         ),
     );
     let config = write_config(&config_dir);
@@ -1543,6 +1556,10 @@ async fn read_only_explicit_workdir_is_the_fake_harness_cwd() {
         fs::canonicalize(fs::read_to_string(observed_cwd).unwrap().trim()).unwrap(),
         fs::canonicalize(workdir.path()).unwrap()
     );
+    assert_eq!(
+        fs::read_to_string(observed_prompt).unwrap(),
+        "report the working directory"
+    );
     assert!(daemon.stop().status.success());
 }
 
@@ -1553,7 +1570,7 @@ async fn exit_zero_without_terminal_result_fails_without_completion() {
     let bin_dir = common::private_tempdir();
     write_claude(
         &bin_dir,
-        "printf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"content\":[]}}'",
+        "while IFS= read -r _; do :; done\nprintf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"content\":[]}}'",
     );
     let config = write_config(&config_dir);
     let mut daemon = DaemonGuard::start(data_dir.path(), &config, bin_dir.path());

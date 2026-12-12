@@ -94,7 +94,8 @@ CLI contracts. The platform split in source is:
   for `vyane dispatch --detach` and daemon workflow harness steps) use a
   Windows start gate instead of the Unix shell sentinel. The leader is created
   with `CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP` and its final
-  environment, with null stdin, and is assigned to its kill-on-close
+  environment, with null stdin (or piped stdin when the harness delivers its
+  prompt on stdin), and is assigned to its kill-on-close
   `JobObject` while suspended, so every process the leader or its
   descendants create directly (`CreateProcess` and the APIs built on it)
   starts inside the job. Processes started on their behalf by another

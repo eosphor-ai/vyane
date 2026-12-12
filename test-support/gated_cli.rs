@@ -46,6 +46,8 @@ fn main() {
     let mode = std::fs::read_to_string(directory.join("mode")).expect("fixture mode");
     match mode.trim() {
         "answer" => {
+            let mut prompt = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut prompt);
             let mut stdout = std::io::stdout().lock();
             writeln!(
                 stdout,

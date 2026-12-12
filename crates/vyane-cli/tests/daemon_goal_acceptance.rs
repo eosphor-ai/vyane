@@ -55,6 +55,7 @@ fn write_success_harness(bin: &Path) {
     fs::write(
         &claude,
         r#"#!/bin/sh
+while IFS= read -r _; do :; done
 : > "$PWD/done.txt"
 printf '%s\n' '{"result":"segment complete","session_id":"daemon-goal-segment"}'
 "#,
