@@ -452,7 +452,7 @@ pub(crate) fn endpoint_injections(endpoint: Option<&Endpoint>) -> Vec<(String, S
     let Some(ep) = endpoint else {
         return out;
     };
-    if !ep.base_url.is_empty() {
+    if ep.has_base_url_override() {
         out.push((ENV_BASE_URL.into(), Secret::new(ep.base_url.clone())));
     }
     if let Some(auth) = &ep.auth {
@@ -472,7 +472,8 @@ impl Harness for ClaudeCodeHarness {
     }
 
     async fn available(&self) -> bool {
-        crate::probe::binary_available(&self.bin).await
+        crate::probe::binary_available_with_parent_env(&self.bin, self.parent_env.as_deref(), false)
+            .await
     }
 
     async fn run(&self, job: HarnessJob, cancel: CancellationToken) -> Result<HarnessOutcome> {
@@ -1070,5 +1071,41 @@ mod tests {
     #[test]
     fn endpoint_none_injects_nothing() {
         assert!(endpoint_injections(None).is_empty());
+    }
+
+    #[test]
+    fn whitespace_only_base_url_is_not_injected() {
+        for blank in ["   ", "\t", "\n", " \t\n "] {
+            let ep = Endpoint {
+                base_url: blank.into(),
+                auth: Some(AuthMaterial {
+                    style: AuthStyle::Bearer,
+                    secret: Secret::new("test-bearer-token"),
+                }),
+            };
+            let inj = endpoint_injections(Some(&ep));
+            assert!(
+                inj.iter().all(|(key, value)| {
+                    key != ENV_BASE_URL
+                        && value.expose() != blank
+                        && !value.expose().contains(blank)
+                }),
+                "{blank:?} {inj:?}"
+            );
+            assert!(
+                inj.contains(&(ENV_AUTH_TOKEN.into(), Secret::new("test-bearer-token"))),
+                "{blank:?} auth must still be injected"
+            );
+        }
+
+        let padded = Endpoint {
+            base_url: " https://relay.example/v1 ".into(),
+            auth: None,
+        };
+        let inj = endpoint_injections(Some(&padded));
+        assert!(inj.contains(&(
+            ENV_BASE_URL.into(),
+            Secret::new(" https://relay.example/v1 ")
+        )));
     }
 }

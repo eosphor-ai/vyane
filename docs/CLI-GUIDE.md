@@ -82,6 +82,21 @@ not verify. `confirmed` reports the stored task state, not proof that every
 process has exited; `vyane task cancel` itself reports when process cleanup
 could not be completed.
 
+A detached worker that is lost mid-run (killed, crashed, or stopped by a
+restart) never appends its own run record. Before it dispatches, a durable
+worker writes the secret-free identity of the run (`run-plan.json` in its
+private task directory: run id, start time, sandbox, first target, transport,
+session and labels; no task text and no paths). When `vyane task status`,
+`vyane task list`, `vyane task cancel` or the MCP task tools settle the task
+`interrupted` with `worker_lost`, they append one terminal run record with
+status `interrupted` and `error` `worker_lost` for that run id, so `history`
+shows the run. The append is skipped when the worker had already appended a
+record for that run id, and the check runs under the ledger lock, so repeated
+and concurrent reads leave exactly one record. A worker lost before it
+dispatched has no plan and no run record. Only the live ledger is checked:
+a run whose own record was already rotated into the history archive is not
+looked up there.
+
 These three tools exist only on the `vyane mcp` server, stdio or `--http`;
 `VyaneMcpServer::new` and other embedders do not get them unless they inject
 their own port. Cancel is not limited to marking metadata: like
@@ -159,7 +174,7 @@ model in `modelUsage`, or the `system`/`init` event in stream mode; `agy`'s
 `init.model`), the run record carries it as the additive `effective_model`
 field and `vyane history` shows `provider/(harness default: <model>)`. Nothing
 is recorded when the CLI reports no model or several, or when the reported id
-is longer than 128 characters or contains whitespace or control characters.
+is longer than 128 characters or contains whitespace, a control character, or a Unicode format character.
 
 `vyane roundtable` (and MCP `vyane_roundtable`) runs every turn as a direct
 HTTP call, like `vyane collaborate`. A participant on a provider with an empty
@@ -578,12 +593,20 @@ configuration and environment produces the same report; no retry causes an
 execution. This adds a CLI consumer of existing Rust diagnostics and does not
 claim full configuration-lifecycle or cross-implementation parity.
 
-A provider with an empty `base_url` (no endpoint override) or a profile with an
-empty `model` is accepted when the target is a CLI harness: the CLI then uses
-its own sign-in, endpoint and default model. A direct-HTTP target on such a
-provider, or a `provider/model` failover leg on an empty `base_url`, is
+A provider with an empty or whitespace-only `base_url` (no endpoint override)
+or a profile with an empty `model` is accepted when the target is a CLI
+harness: the CLI then uses its own sign-in, endpoint and default model. The
+stored `base_url` is not trimmed. Claude Code and the Codex CLI, including
+`codex app-server`, do not inject that value, and Cursor CLI, Grok Build, and
+agy do not refuse the run because of it. An `env_inject` rule that copies
+`base_url` skips that same empty or whitespace-only value. A value that is
+only spaces, tabs, or newlines counts. A URL that still has a host after
+surrounding spaces remains an override and is left unchanged. A direct-HTTP
+target on such a provider, or a `provider/model` failover leg on an empty or
+whitespace-only `base_url`, is
 reported as `profile_unresolvable` for that profile; the report `status` is
-then `partial` and the command still exits 0. The check is static: `agy`
+then `partial` and the command still exits 0. Resolving that direct-HTTP
+target fails before a request is sent. The check is static: `agy`
 needs an explicit model, so an `agy` profile with an empty model passes here
 and fails at dispatch.
 
@@ -600,11 +623,16 @@ with the same rules the adapters use to launch it, and never runs it. With
 ```
 
 `reason` is one of `found`, `forwarding_shim` (a Windows `.cmd`/`.bat` shim
-that unwraps to a direct executable), `batch_wrapper_refused` (a Windows batch
-file that would hand task text to `cmd.exe`), `script_wrapper_only` (Windows:
+that unwraps to a direct executable), `vendor_launcher` (a recognized Windows
+vendor `.cmd` launcher unwrapped directly to its bundled runtime and entrypoint
+script; enabled only for `cursor-cli`), `batch_wrapper_refused` (a Windows batch
+file that cannot be unwrapped—including a vendor `.cmd` launcher encountered by
+any other harness or whose installation directory cannot resolve a unique valid
+runtime target—and would otherwise hand task text to `cmd.exe`), `script_wrapper_only` (Windows:
 only a `.ps1`, `.js` or similar wrapper exists, which Vyane never launches),
 `not_executable` (POSIX: no execute bit), `not_found`, `unsupported_platform`
-or `sandbox_unavailable`. Only `found` and `forwarding_shim` are available.
+or `sandbox_unavailable`. Only `found`, `forwarding_shim`, and
+`vendor_launcher` are available.
 Output carries no filesystem path unless `--show-paths` is also given. Without
 `--probe-harnesses` the output is unchanged.
 
@@ -1187,7 +1215,9 @@ Use `vyane history --stats --json`, `GET /v1/runs?stats=true`, or
 The same provider, status and inclusive `since`/`until` filters apply. Statistics mode
 rejects an explicit `limit`; the usual list defaults do not truncate counts.
 The result contains `total`, `success`, `error`, `timeout`, `cancelled`, and
-`by_provider` with the same five counts for each final provider. A failover run
+`by_provider` with the same five counts for each final provider. An
+`interrupted` count (runs recorded for a lost detached worker) appears only
+when it is non-zero; `total` always includes those runs. A failover run
 counts once, regardless of its attempt count. Missing or empty storage returns
 zero counts and an empty provider map. Statistics contain no run ids, prompts,
 paths, labels or raw errors. Saved costs are summarized separately below.
@@ -1563,7 +1593,12 @@ effort (recorded as `routing.effort`). Without it, nothing changes.
   checked before anything is spawned. If that harness maps no effort, or maps
   effort but not this level, the request is refused: the CLI exits 2, REST
   returns `400`, and MCP returns `invalid_argument`. Unlike a profile effort,
-  an explicit level is never silently dropped on a single target.
+  an explicit level is never silently dropped on a single target. The message
+  names the supported levels and tells you to choose one for this request (or
+  to send it without a level when the harness maps none); a level that came
+  from profile params keeps the "remove `effort` from the profile params"
+  remedy. A failover primary refused by kernel admission (next item) still uses
+  the profile wording.
 - `auto` routes, failover chains, and every broadcast target are not checked up
   front; the rules above apply to each leg. A leg whose harness maps no effort
   drops the level with a warning, a primary outside its harness's levels fails
@@ -1572,6 +1607,12 @@ effort (recorded as `routing.effort`). Without it, nothing changes.
 - Direct HTTP targets accept every level, mapped as described above.
 - `--detach` passes the level to the worker, which applies it before comparing
   the parent's target snapshot.
+- Every run record (and so `dispatch --json`, `history --json` and the ledger)
+  carries the reserved label `routing.applied_effort`: the level the leg that
+  produced the outcome actually ran with, whether it came from the request or
+  from profile params. It is absent when no level applied, including when
+  admission dropped the level for a harness that maps no effort. For `auto`,
+  `routing.effort` stays the route's decision.
 
 ```sh
 vyane dispatch --target review --effort high "fix the parser"

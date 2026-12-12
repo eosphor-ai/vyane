@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use serde::Serialize;
 use vyane_core::{
-    AdapterTransport, Attempt, AttemptOutcome, BoundTarget, CancellationToken, ChatClient,
-    ChatMessage, ChatRequest, Effort, EffortSupport, EnvPolicy, ErrorKind, Harness,
-    HarnessExecutionContext, HarnessJob, HarnessKind, HarnessLifecycleReporter,
+    APPLIED_EFFORT_LABEL, AdapterTransport, Attempt, AttemptOutcome, BoundTarget,
+    CancellationToken, ChatClient, ChatMessage, ChatRequest, Effort, EffortSupport, EnvPolicy,
+    ErrorKind, Harness, HarnessExecutionContext, HarnessJob, HarnessKind, HarnessLifecycleReporter,
     HarnessSpawnAuthority, Ledger, ModelId, ModelTokenRate, NativeSessionState, PinnedWorkdir,
     Result, RunRecord, RunStatus, SessionExecutionLease, SessionStore, SessionUpdate, Target,
     TaskSpec, Usage, VyaneError, estimate_configured_cost,
@@ -618,6 +618,24 @@ fn drop_unmapped_effort(bound: &mut BoundTarget) {
     }
 }
 
+/// Labels of a run record: the task's labels plus the effort level the leg
+/// that produced the outcome actually ran with, under
+/// [`APPLIED_EFFORT_LABEL`]. That is the level after every override and
+/// after admission dropped it for a harness that maps no effort; the label is
+/// absent when no level applied. A caller-supplied value under that reserved
+/// key never survives.
+fn run_record_labels(
+    task: &TaskSpec,
+    applied_effort: Option<Effort>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut labels = task.labels.clone();
+    labels.remove(APPLIED_EFFORT_LABEL);
+    if let Some(effort) = applied_effort {
+        labels.insert(APPLIED_EFFORT_LABEL.to_owned(), effort.as_str().to_owned());
+    }
+    labels
+}
+
 /// Refusal text when `bound`'s named harness maps effort but not its level.
 fn unsupported_effort_message(bound: &BoundTarget) -> Option<String> {
     let (harness, effort) = named_harness_effort(bound)?;
@@ -975,6 +993,8 @@ impl Dispatcher {
         // Identity/transport of the last attempt drives the record's headline.
         let mut last_target: Option<Target> = None;
         let mut last_transport: AdapterTransport = AdapterTransport::DirectHttp;
+        // The effort level the last attempt's leg ran with, after admission.
+        let mut last_effort: Option<Effort> = None;
 
         let run_origin = tokio::time::Instant::now();
         let mut liveness = options
@@ -990,6 +1010,7 @@ impl Dispatcher {
             let has_next = index + 1 < total;
             last_target = Some(bound.target.clone());
             last_transport = bound.transport;
+            last_effort = bound.params.effort;
 
             for same_target_attempt in 0..=options.max_same_target_retries {
                 // Cancellation is checked *before* the factory builds anything, so a
@@ -1304,7 +1325,7 @@ impl Dispatcher {
             output_chars,
             error: error_msg,
             effective_model,
-            labels: task.labels.clone(),
+            labels: run_record_labels(task, last_effort),
         };
 
         // The model call already happened. A ledger or session error must not
@@ -1912,7 +1933,7 @@ impl Dispatcher {
             output_chars,
             error: error_msg,
             effective_model,
-            labels: task.labels.clone(),
+            labels: run_record_labels(task, bound.params.effort),
         };
 
         let ledger = match self.ledger.append(&record).await {

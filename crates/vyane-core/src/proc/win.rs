@@ -19,7 +19,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
     JobObjectBasicAndIoAccountingInformation, JobObjectExtendedLimitInformation,
@@ -30,8 +30,9 @@ use windows_sys::Win32::System::Registry::{
     RegQueryValueExW,
 };
 use windows_sys::Win32::System::Threading::{
-    GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
+    WaitForSingleObject,
 };
 
 use super::{
@@ -447,6 +448,47 @@ fn terminate_process(handle: RawHandle, pid: u32, exit_code: u32) -> Result<(), 
         return Err(win32_error(code, &format!("TerminateProcess({pid})")));
     }
     Ok(())
+}
+
+/// Exclusive upper bound on the handle values [`in_held_job`] inspects.
+/// Kernel handle values are multiples of four allocated from the lowest free
+/// slot, so this covers a table of 262,143 open handles.
+const HELD_JOB_HANDLE_SCAN_LIMIT: usize = 1 << 20;
+
+/// Whether `pid` is in a Job Object that a handle open in this process names
+/// and that does not contain this process.
+///
+/// Win32 has no call that lists the handles of a given type, so every
+/// candidate value in this process's handle table is passed to
+/// `IsProcessInJob`. The kernel rejects a value that is not an open job handle
+/// with an error and the value is skipped. No handle is closed, duplicated or
+/// changed and nothing is signalled. Requiring that the job does not contain
+/// this process separates a job this process created and assigned from the
+/// job it and all its children inherited from their launcher.
+pub(crate) fn in_held_job(pid: i64) -> Result<bool, ProcError> {
+    let pid = checked_windows_pid(pid)?;
+    let process = open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    // SAFETY: GetCurrentProcess returns a constant pseudo-handle that is never
+    // closed.
+    let current = unsafe { GetCurrentProcess() };
+    for value in (4..HELD_JOB_HANDLE_SCAN_LIMIT).step_by(4) {
+        let candidate: HANDLE = ptr::without_provenance_mut(value);
+        let mut target_in_job = 0;
+        // SAFETY: `process` is open with PROCESS_QUERY_LIMITED_INFORMATION and
+        // the output is a live BOOL. IsProcessInJob only reads the candidate
+        // value; the kernel rejects one that is not an open job handle.
+        let ok = unsafe { IsProcessInJob(process.as_raw_handle(), candidate, &mut target_in_job) };
+        if ok == 0 || target_in_job == 0 {
+            continue;
+        }
+        let mut caller_in_job = 0;
+        // SAFETY: as above, with this process's pseudo-handle.
+        let ok = unsafe { IsProcessInJob(current, candidate, &mut caller_in_job) };
+        if ok != 0 && caller_in_job == 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn resume_suspended(handle: RawHandle, pid: u32) -> Result<(), ProcError> {

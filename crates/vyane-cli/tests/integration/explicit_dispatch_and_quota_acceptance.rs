@@ -397,6 +397,349 @@ effort = "high"
 }
 
 #[test]
+#[cfg(windows)]
+fn windows_cursor_vendor_launcher_dispatches_node_directly_with_metacharacters() {
+    use std::sync::OnceLock;
+
+    const CURSOR_CMD: &str = concat!(
+        "@echo off\r\n",
+        "rem cursor-agent-promote-staged\r\n",
+        "if exist \"%~dp0versions\\promote-staged.cmd\" call \"%~dp0versions\\promote-staged.cmd\"\r\n",
+        "if errorlevel 1 exit /b 1\r\n",
+        "@echo off\n",
+        "setlocal enabledelayedexpansion\n",
+        "set \"CURSOR_INVOKED_AS=%~nx0\"\n",
+        "\n",
+        "REM Get the directory of this script\n",
+        "set \"SCRIPT_DIR=%~dp0\"\n",
+        "REM Remove trailing backslash\n",
+        "if \"%SCRIPT_DIR:~-1%\"==\"\\\" set \"SCRIPT_DIR=%SCRIPT_DIR:~0,-1%\"\n",
+        "\n",
+        "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%SCRIPT_DIR%\\cursor-agent.ps1\" %*\n",
+    );
+
+    const FAKE_CURSOR_NODE_RS: &str = r##"
+use std::collections::HashMap;
+use std::env;
+use std::ffi::c_void;
+use std::fs;
+use std::path::Path;
+
+const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+
+#[repr(C)]
+struct ProcessEntry32W {
+    dw_size: u32,
+    cnt_usage: u32,
+    th32_process_id: u32,
+    th32_default_heap_id: usize,
+    th32_module_id: u32,
+    cnt_threads: u32,
+    th32_parent_process_id: u32,
+    pc_pri_class_base: i32,
+    dw_flags: u32,
+    sz_exe_file: [u16; 260],
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+    fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+    fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+    fn CloseHandle(handle: *mut c_void) -> i32;
+}
+
+fn hex_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.as_bytes() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn ancestor_chain() -> Vec<String> {
+    let mut table: HashMap<u32, (u32, String)> = HashMap::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if !snap.is_null() && snap != INVALID_HANDLE_VALUE {
+            let mut entry: ProcessEntry32W = std::mem::zeroed();
+            entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+            let mut ok = Process32FirstW(snap, &mut entry);
+            while ok != 0 {
+                let nul = entry
+                    .sz_exe_file
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.sz_exe_file.len());
+                let name = String::from_utf16_lossy(&entry.sz_exe_file[..nul]);
+                table.insert(entry.th32_process_id, (entry.th32_parent_process_id, name));
+                ok = Process32NextW(snap, &mut entry);
+            }
+            CloseHandle(snap);
+        }
+    }
+    let mut chain = Vec::new();
+    let mut cur = std::process::id();
+    for _ in 0..16 {
+        let Some((ppid, name)) = table.get(&cur) else {
+            break;
+        };
+        chain.push(name.clone());
+        if name.eq_ignore_ascii_case("vyane.exe") || *ppid == 0 || *ppid == cur {
+            break;
+        }
+        cur = *ppid;
+    }
+    chain
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let index_path = Path::new(&args[1]);
+    let install_root = index_path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .expect("install root from versions/<ver>/index.js");
+    let capture = install_root.join("capture.txt");
+
+    let mut out = String::new();
+    for arg in &args {
+        out.push_str("ARG:");
+        out.push_str(&hex_encode(arg));
+        out.push('\n');
+    }
+    for proc_name in ancestor_chain() {
+        out.push_str("PROC:");
+        out.push_str(&proc_name);
+        out.push('\n');
+    }
+    match env::var("CURSOR_INVOKED_AS") {
+        Ok(val) => {
+            out.push_str("INVOKED_AS:");
+            out.push_str(&hex_encode(&val));
+            out.push('\n');
+        }
+        Err(_) => out.push_str("INVOKED_AS:NONE\n"),
+    }
+    for key in [
+        "NODE_COMPILE_CACHE",
+        "CURSOR_API_KEY",
+        "CURSOR_API_ENDPOINT",
+        "UNALLOWED_PARENT_CANARY",
+    ] {
+        let state = if env::var_os(key).is_some() {
+            "PRESENT"
+        } else {
+            "NONE"
+        };
+        out.push_str(&format!("ENV_{key}:{state}\n"));
+    }
+    fs::write(capture, out).expect("write capture.txt");
+
+    println!(
+        r#"{{"type":"result","subtype":"success","is_error":false,"result":"cursor direct launch ok","session_id":"6d3e16b9-8745-4b30-8f33-a676c1ae1dde"}}"#
+    );
+}
+"##;
+
+    fn fake_cursor_node_exe() -> &'static Path {
+        static EXE: OnceLock<PathBuf> = OnceLock::new();
+        EXE.get_or_init(|| {
+            let dir =
+                std::env::temp_dir().join(format!("vyane-cli-cursor-node-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let src = dir.join("fake_cursor_node.rs");
+            fs::write(&src, FAKE_CURSOR_NODE_RS).unwrap();
+            let exe = dir.join("fake-cursor-node.exe");
+            let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+            let status = std::process::Command::new(rustc)
+                .args(["--edition", "2021", "-o"])
+                .arg(&exe)
+                .arg(&src)
+                .status()
+                .unwrap();
+            assert!(
+                status.success(),
+                "rustc failed to build fake-cursor-node.exe"
+            );
+            exe
+        })
+    }
+
+    fn hex_decode(hex: &str) -> String {
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    let dir = common::private_tempdir();
+    let config = dir.path().join("config.toml");
+    fs::write(
+        &config,
+        r#"
+[providers.cursor]
+base_url = ""
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = ""
+
+[profiles.cursor]
+provider = "cursor"
+protocol = "openai_chat"
+harness = "cursor-cli"
+model = ""
+"#,
+    )
+    .unwrap();
+
+    let cursor_root = dir.path().join("cursor-install");
+    let old_ver = cursor_root.join("versions").join("2026.10.22-27dcf5f");
+    let latest_ver = cursor_root.join("versions").join("2026.12.04-3564be9");
+    fs::create_dir_all(&old_ver).unwrap();
+    fs::create_dir_all(&latest_ver).unwrap();
+
+    let shell_marker = dir.path().join("shell-chain-ran");
+    fs::write(cursor_root.join("cursor-agent.cmd"), CURSOR_CMD).unwrap();
+    fs::write(
+        cursor_root.join("versions").join("promote-staged.cmd"),
+        format!("@echo promote>\"{}\"\r\n", shell_marker.display()),
+    )
+    .unwrap();
+    fs::write(
+        cursor_root.join("cursor-agent.ps1"),
+        format!(
+            "Set-Content -LiteralPath '{}' -Value ps1\r\n",
+            shell_marker.display()
+        ),
+    )
+    .unwrap();
+
+    // Older version holds an unusable stub so picking it would fail.
+    fs::write(old_ver.join("node.exe"), b"MZ-not-selected").unwrap();
+    fs::write(old_ver.join("index.js"), b"// old").unwrap();
+
+    let expected_node = latest_ver.join("node.exe");
+    let expected_index = latest_ver.join("index.js");
+    fs::copy(fake_cursor_node_exe(), &expected_node).unwrap();
+    fs::write(&expected_index, b"// latest cursor entrypoint\n").unwrap();
+
+    let capture_file = cursor_root.join("capture.txt");
+    let tricky_prompt = r#"check & | "quoted" ^ %PATH% %CURSOR_INVOKED_AS% < > !"#;
+
+    // 1. Without `--allow-explicit-harness`, cursor-cli remains refused before spawn.
+    let mut denied = vyane(dir.path());
+    denied.env("PATH", &cursor_root);
+    let denied_out = denied
+        .arg("--config")
+        .arg(&config)
+        .args(["dispatch", "--target", "cursor", "--", tricky_prompt])
+        .output()
+        .unwrap();
+    assert!(!denied_out.status.success());
+    assert!(!capture_file.exists());
+    assert!(!shell_marker.exists());
+
+    // 2. With `--allow-explicit-harness`, vyane spawns `<latest>\node.exe`
+    //    directly with `<latest>\index.js` as argv[1] and `CURSOR_INVOKED_AS`
+    //    injected via EnvPolicy.
+    let mut command = vyane(dir.path());
+    command
+        .env("PATH", &cursor_root)
+        .env("UNALLOWED_PARENT_CANARY", "must-be-scrubbed")
+        .env("CURSOR_API_KEY", "must-be-removed")
+        .env("CURSOR_API_ENDPOINT", "https://must-be-removed.invalid");
+    let output = command
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "dispatch",
+            "--target",
+            "cursor",
+            "--allow-explicit-harness",
+            "--",
+            tricky_prompt,
+        ])
+        .output()
+        .unwrap();
+    let (stdout, stderr) = output_text(&output);
+    assert!(output.status.success(), "stdout={stdout} stderr={stderr}");
+    assert!(stdout.contains("cursor direct launch ok"), "{stdout}");
+    assert!(
+        !shell_marker.exists(),
+        "neither cmd.exe nor powershell.exe may run"
+    );
+
+    let raw_capture = fs::read_to_string(&capture_file).unwrap();
+    let mut captured_args = Vec::new();
+    let mut proc_chain = Vec::new();
+    let mut invoked_as = None;
+    let mut env_states = std::collections::BTreeMap::new();
+    for line in raw_capture.lines() {
+        if let Some(hex) = line.strip_prefix("ARG:") {
+            captured_args.push(hex_decode(hex));
+        } else if let Some(proc_name) = line.strip_prefix("PROC:") {
+            proc_chain.push(proc_name.to_ascii_lowercase());
+        } else if let Some(val) = line.strip_prefix("INVOKED_AS:") {
+            invoked_as = (val != "NONE").then(|| hex_decode(val));
+        } else if let Some((k, v)) = line.split_once(':') {
+            env_states.insert(k.to_owned(), v.to_owned());
+        }
+    }
+
+    assert!(
+        captured_args[0].eq_ignore_ascii_case(&expected_node.display().to_string()),
+        "argv[0] must be latest node.exe, got: {:?}",
+        captured_args
+    );
+    assert!(
+        captured_args[1].eq_ignore_ascii_case(&expected_index.display().to_string()),
+        "first argument after node.exe must be index.js, got: {:?}",
+        captured_args
+    );
+    assert_eq!(captured_args[2], "-p");
+    assert_eq!(captured_args[captured_args.len() - 2], "--");
+    assert_eq!(
+        captured_args.last().map(String::as_str),
+        Some(tricky_prompt),
+        "metacharacters (& | \" ^ %) must arrive untouched"
+    );
+    assert_eq!(invoked_as.as_deref(), Some("cursor-agent.cmd"));
+    assert_eq!(
+        env_states.get("ENV_NODE_COMPILE_CACHE").map(String::as_str),
+        Some("NONE")
+    );
+    assert_eq!(
+        env_states.get("ENV_CURSOR_API_KEY").map(String::as_str),
+        Some("NONE")
+    );
+    assert_eq!(
+        env_states
+            .get("ENV_CURSOR_API_ENDPOINT")
+            .map(String::as_str),
+        Some("NONE")
+    );
+    assert_eq!(
+        env_states
+            .get("ENV_UNALLOWED_PARENT_CANARY")
+            .map(String::as_str),
+        Some("NONE"),
+        "EnvPolicy scrubbing must remain intact"
+    );
+
+    // Process chain from child `node.exe` up to `vyane.exe`: immediate parent
+    // is `vyane.exe`, with no `cmd.exe` or `powershell.exe` anywhere in between.
+    assert_eq!(
+        proc_chain,
+        vec!["node.exe", "vyane.exe"],
+        "unexpected launch chain: {proc_chain:?}"
+    );
+}
+
+#[test]
 fn quota_fee_valid_and_window_hours_and_unknown_honesty() {
     let dir = common::private_tempdir();
     let fees = dir.path().join("fees.json");

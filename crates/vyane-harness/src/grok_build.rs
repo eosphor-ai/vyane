@@ -365,7 +365,7 @@ fn reject_endpoint(endpoint: Option<&Endpoint>) -> Result<()> {
     let Some(endpoint) = endpoint else {
         return Ok(());
     };
-    if !endpoint.base_url.is_empty() || endpoint.auth.is_some() {
+    if endpoint.has_base_url_override() || endpoint.auth.is_some() {
         return Err(unsupported(
             "grok-build refuses to spawn because this adapter injects no endpoint and never sets XAI_API_KEY",
         ));
@@ -1396,7 +1396,8 @@ impl Harness for GrokBuildHarness {
     }
 
     async fn available(&self) -> bool {
-        crate::probe::binary_available(&self.bin).await
+        crate::probe::binary_available_with_parent_env(&self.bin, self.parent_env.as_deref(), false)
+            .await
     }
 
     async fn run(&self, job: HarnessJob, cancel: CancellationToken) -> Result<HarnessOutcome> {
@@ -1754,6 +1755,44 @@ mod tests {
                     assert!(!err.message.contains("https://endpoint.example"));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn whitespace_only_base_url_does_not_refuse_write_or_full() {
+        for sandbox in [Sandbox::Write, Sandbox::Full] {
+            for blank in ["   ", "\t", "\n", " \t\n "] {
+                let mut sample = job("hello");
+                sample.sandbox = sandbox;
+                sample.endpoint = Some(Endpoint {
+                    base_url: blank.into(),
+                    auth: None,
+                });
+                for host in [PromptHost::Posix, PromptHost::Windows] {
+                    let launch = build_launch(&sample, host).unwrap_or_else(|err| {
+                        panic!("{blank:?} {sandbox:?} {host:?} must not be refused: {err}")
+                    });
+                    assert!(
+                        launch
+                            .args
+                            .iter()
+                            .all(|arg| arg != blank && !arg.contains("base_url")),
+                        "{blank:?} {host:?} {:?}",
+                        launch.args
+                    );
+                }
+            }
+        }
+
+        for base_url in ["https://endpoint.example", " https://endpoint.example "] {
+            let mut sample = job("hello");
+            sample.endpoint = Some(Endpoint {
+                base_url: base_url.into(),
+                auth: None,
+            });
+            let err = build_launch(&sample, PromptHost::Posix).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Unsupported, "{base_url:?}");
+            assert!(!err.message.contains("https://endpoint.example"));
         }
     }
 

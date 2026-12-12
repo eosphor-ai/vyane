@@ -179,7 +179,11 @@ impl Provider {
     /// Each `env_inject` rule names an environment variable and which
     /// resolved field supplies its value. A rule requesting the API key when
     /// the endpoint carries no auth material is skipped (native-auth
-    /// harnesses have nothing to inject there).
+    /// harnesses have nothing to inject there). A rule requesting the base
+    /// URL is skipped when that URL is empty or whitespace-only, so a missing
+    /// endpoint is not published into the child environment. The stored
+    /// string is not trimmed: a URL with surrounding spaces is copied as
+    /// written.
     ///
     /// Every value is returned as a [`Secret`] so the API key is never held
     /// as a plain string on its way into the child environment.
@@ -187,7 +191,12 @@ impl Provider {
         let mut out = BTreeMap::new();
         for (var_name, source) in &self.env_inject {
             let value = match source {
-                EnvInjectSource::BaseUrl => Some(Secret::new(endpoint.base_url.clone())),
+                // A missing endpoint is not an override. Copying a whitespace-only
+                // value would publish it, including a newline that config checks
+                // do not treat as a URL.
+                EnvInjectSource::BaseUrl => endpoint
+                    .has_base_url_override()
+                    .then(|| Secret::new(endpoint.base_url.clone())),
                 EnvInjectSource::ApiKey => endpoint.auth.as_ref().map(|auth| auth.secret.clone()),
                 EnvInjectSource::Model => Some(Secret::new(model.as_str())),
             };
@@ -457,6 +466,36 @@ mod tests {
         assert_eq!(
             injections.get("ANTHROPIC_MODEL").map(Secret::expose),
             Some("a-capable-anthropic-model")
+        );
+    }
+
+    #[test]
+    fn env_injections_skip_whitespace_only_base_url() {
+        let mut provider = anthropic_provider();
+        provider
+            .env_inject
+            .insert("ANTHROPIC_BASE_URL".to_string(), EnvInjectSource::BaseUrl);
+        let model = ModelId::new("a-capable-anthropic-model");
+        for blank in ["", "   ", "\t", "\n", " \t\n "] {
+            let endpoint = Endpoint {
+                base_url: blank.into(),
+                auth: None,
+            };
+            let injections = provider.env_injections(&endpoint, &model);
+            assert!(
+                !injections.contains_key("ANTHROPIC_BASE_URL"),
+                "{blank:?} must not be copied into the child environment"
+            );
+        }
+
+        let padded = Endpoint {
+            base_url: " https://api.anthropic.example ".into(),
+            auth: None,
+        };
+        let injections = provider.env_injections(&padded, &model);
+        assert_eq!(
+            injections.get("ANTHROPIC_BASE_URL").map(Secret::expose),
+            Some(" https://api.anthropic.example ")
         );
     }
 

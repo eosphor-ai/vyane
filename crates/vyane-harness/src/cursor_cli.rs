@@ -1,9 +1,15 @@
 //! [`Harness`] for the **Cursor CLI**, one print-mode JSON round.
 //!
-//! The program is the Windows standalone binary `cursor-agent`. Print flags
-//! are arguments of that program. There is no `agent` subcommand. On Windows
-//! the `cursor` launcher starts the desktop editor, so the headless one-shot
-//! binary is `cursor-agent`. This adapter uses that invocation on every host.
+//! The headless CLI entry point is `cursor-agent`: print flags are arguments
+//! of that command, with no `agent` subcommand. On Windows the `cursor`
+//! command launches the desktop editor, and Cursor installs `cursor-agent.cmd`
+//! (and `agent.cmd`) as a batch + PowerShell launcher around a versioned
+//! `node.exe` + `index.js` bundle rather than a standalone native executable.
+//! On Windows this adapter resolves that known launcher template directly to
+//! the bundled `node.exe` with `<index.js>` prepended before the adapter flags
+//! and `CURSOR_INVOKED_AS` injected through [`vyane_core::EnvPolicy`],
+//! avoiding `cmd.exe` and `powershell.exe`. On POSIX `cursor-agent` is invoked
+//! directly.
 //!
 //! Command shape for [`Sandbox::ReadOnly`]:
 //!
@@ -94,11 +100,12 @@ const ENV_API_ENDPOINT: &str = "CURSOR_API_ENDPOINT";
 /// case-insensitive because Windows environment names are.
 const SUBSCRIPTION_ENV_REMOVALS: &[&str] = &[ENV_API_KEY, ENV_API_ENDPOINT];
 
-/// Windows standalone Cursor Agent binary, resolved through `PATH` at spawn.
+/// Default Cursor Agent CLI entry point, resolved through `PATH` at spawn.
 ///
-/// Print flags are arguments of this program. The `cursor` launcher on
-/// Windows starts the desktop editor, so this adapter does not call it and
-/// does not insert an `agent` subcommand.
+/// Print flags are arguments of this command (there is no `agent` subcommand).
+/// On Windows `cursor` launches the desktop editor while `cursor-agent`
+/// resolves to Cursor's `cursor-agent.cmd` launcher around its bundled
+/// `node.exe` and `index.js`.
 const BIN: &str = "cursor-agent";
 
 /// Stable [`HarnessKind::Other`] token for this adapter.
@@ -141,11 +148,85 @@ impl CursorCliHarness {
         }
     }
 
+    #[cfg(any(not(windows), test))]
     fn build_env(&self, job: &HarnessJob) -> Result<BTreeMap<String, String>> {
         let parent_env = self.parent_env.clone().unwrap_or_else(parent_env_snapshot);
-        let mut env = materialize_env(&job.env, parent_env)?;
+        self.build_env_from_parent(job, parent_env, &[])
+    }
+
+    fn build_env_from_parent(
+        &self,
+        job: &HarnessJob,
+        parent_env: Vec<(String, String)>,
+        launcher_env: &[(String, String)],
+    ) -> Result<BTreeMap<String, String>> {
+        job.env.validate_for_platform(cfg!(windows))?;
+        let mut policy = job.env.clone();
+        for (key, value) in launcher_env {
+            if cfg!(windows) {
+                policy
+                    .inject
+                    .retain(|existing, _| !existing.eq_ignore_ascii_case(key));
+            }
+            policy = policy.inject(key.clone(), value.clone());
+        }
+        let mut env = materialize_env(&policy, parent_env)?;
         strip_subscription_overrides(&mut env);
         Ok(env)
+    }
+
+    #[cfg(not(windows))]
+    fn prepare_execution(
+        &self,
+        job: &HarnessJob,
+        argv: Vec<String>,
+    ) -> Result<(String, Vec<String>, BTreeMap<String, String>)> {
+        let env = self.build_env(job)?;
+        Ok((self.bin.clone(), argv, env))
+    }
+
+    #[cfg(windows)]
+    fn prepare_execution(
+        &self,
+        job: &HarnessJob,
+        argv: Vec<String>,
+    ) -> Result<(String, Vec<String>, BTreeMap<String, String>)> {
+        let (parent_env, search_path) = match &self.parent_env {
+            Some(entries) => {
+                let path = entries
+                    .iter()
+                    .rev()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+                    .map(|(_, value)| std::ffi::OsString::from(value))
+                    .unwrap_or_default();
+                (entries.clone(), Some(path))
+            }
+            None => (parent_env_snapshot(), std::env::var_os("PATH")),
+        };
+
+        let mut full_argv = Vec::with_capacity(1 + argv.len());
+        full_argv.push(self.bin.clone());
+        full_argv.extend(argv);
+        let plan =
+            vyane_core::binaries::resolve_launch_with_path(&full_argv, search_path.as_deref())
+                .map_err(|err| VyaneError::new(ErrorKind::Unsupported, err.to_string()))?;
+
+        if std::path::Path::new(&plan.program)
+            .extension()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+        {
+            return Err(VyaneError::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "refusing to run unverified Windows batch wrapper {:?} for cursor-cli",
+                    plan.program
+                ),
+            ));
+        }
+
+        let env = self.build_env_from_parent(job, parent_env, &plan.env)?;
+        Ok((plan.program, plan.args, env))
     }
 
     fn classify_result(&self, result: RunResult) -> Result<HarnessOutcome> {
@@ -234,10 +315,11 @@ fn sandbox_args(sandbox: Sandbox) -> Result<Vec<String>> {
     }
 }
 
-/// A non-empty base URL would retarget the CLI. That override is not part of
-/// the verified public auth surface, so the run stops before spawn.
+/// A base URL override would retarget the CLI. That override is not part of
+/// the verified public auth surface, so the run stops before spawn. Empty and
+/// whitespace-only values are not overrides.
 fn reject_custom_endpoint(endpoint: Option<&Endpoint>) -> Result<()> {
-    if endpoint.is_some_and(|endpoint| !endpoint.base_url.is_empty()) {
+    if endpoint.is_some_and(Endpoint::has_base_url_override) {
         return Err(VyaneError::new(
             ErrorKind::Unsupported,
             "cursor-cli refuses to spawn because a custom endpoint base URL is not a verified override",
@@ -422,12 +504,13 @@ impl Harness for CursorCliHarness {
     }
 
     async fn available(&self) -> bool {
-        crate::probe::binary_available(&self.bin).await
+        crate::probe::binary_available_with_parent_env(&self.bin, self.parent_env.as_deref(), true)
+            .await
     }
 
     async fn run(&self, job: HarnessJob, cancel: CancellationToken) -> Result<HarnessOutcome> {
-        let argv = build_argv(&job)?;
-        let env = self.build_env(&job)?;
+        let adapter_argv = build_argv(&job)?;
+        let (program, argv, env) = self.prepare_execution(&job, adapter_argv)?;
 
         tracing::debug!(
             harness = KIND,
@@ -437,7 +520,7 @@ impl Harness for CursorCliHarness {
         );
 
         let result = run_capture_with_pinned(
-            &self.bin,
+            &program,
             &argv,
             job.workdir.as_deref(),
             None,
@@ -455,8 +538,8 @@ impl Harness for CursorCliHarness {
         cancel: CancellationToken,
         on_event: Box<dyn FnMut(HarnessStreamEvent) + Send + Sync>,
     ) -> Result<HarnessOutcome> {
-        let argv = build_stream_argv(&job)?;
-        let env = self.build_env(&job)?;
+        let adapter_argv = build_stream_argv(&job)?;
+        let (program, argv, env) = self.prepare_execution(&job, adapter_argv)?;
 
         tracing::debug!(
             harness = KIND,
@@ -468,7 +551,7 @@ impl Harness for CursorCliHarness {
 
         let mut on_event = on_event;
         let result = run_stream_capture_with_pinned(
-            &self.bin,
+            &program,
             &argv,
             job.workdir.as_deref(),
             None,
@@ -594,7 +677,7 @@ mod tests {
     }
 
     #[test]
-    fn default_program_is_the_windows_standalone_binary() {
+    fn default_program_is_cursor_agent_entrypoint() {
         assert_eq!(CursorCliHarness::new().bin, "cursor-agent");
         assert_eq!(CursorCliHarness::default().bin, "cursor-agent");
     }
@@ -602,11 +685,7 @@ mod tests {
     #[test]
     fn custom_endpoint_is_rejected_before_argv_on_readonly_and_full() {
         for sandbox in [Sandbox::ReadOnly, Sandbox::Full] {
-            for base_url in [
-                "https://endpoint.example",
-                " https://endpoint.example ",
-                "  ",
-            ] {
+            for base_url in ["https://endpoint.example", " https://endpoint.example "] {
                 let mut sample = job("hello");
                 sample.sandbox = sandbox;
                 sample.endpoint = Some(Endpoint {
@@ -621,6 +700,34 @@ mod tests {
                 assert!(err.message.contains("custom endpoint"), "{}", err.message);
                 assert!(!err.message.contains("must-not-matter"));
                 assert!(!err.message.contains("https://endpoint.example"));
+            }
+        }
+    }
+
+    #[test]
+    fn whitespace_only_base_url_is_not_a_custom_endpoint() {
+        for sandbox in [Sandbox::ReadOnly, Sandbox::Full] {
+            for blank in ["   ", "\t", "\n", " \t\n "] {
+                let mut sample = job("hello");
+                sample.sandbox = sandbox;
+                sample.endpoint = Some(Endpoint {
+                    base_url: blank.into(),
+                    auth: Some(AuthMaterial {
+                        style: AuthStyle::Bearer,
+                        secret: Secret::new("must-not-matter"),
+                    }),
+                });
+                let args = build_argv(&sample).unwrap_or_else(|err| {
+                    panic!("{blank:?} {sandbox:?} must not be refused: {err}")
+                });
+                assert!(
+                    args.iter().all(|arg| arg != blank && !arg.contains(blank)),
+                    "{blank:?} {args:?}"
+                );
+                assert!(
+                    !args.iter().any(|arg| arg.contains("must-not-matter")),
+                    "{args:?}"
+                );
             }
         }
     }
@@ -917,5 +1024,78 @@ mod tests {
             HarnessKind::Other("cursor-cli".into())
         );
         assert_eq!(CursorCliHarness::new().kind().as_str(), "cursor-cli");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_prepare_execution_unwraps_cursor_launcher_and_refuses_tampered_batch() {
+        use std::fs;
+
+        const CURSOR_CMD: &str = concat!(
+            "@echo off\r\n",
+            "rem cursor-agent-promote-staged\r\n",
+            "if exist \"%~dp0versions\\promote-staged.cmd\" call \"%~dp0versions\\promote-staged.cmd\"\r\n",
+            "if errorlevel 1 exit /b 1\r\n",
+            "@echo off\n",
+            "setlocal enabledelayedexpansion\n",
+            "set \"CURSOR_INVOKED_AS=%~nx0\"\n",
+            "\n",
+            "REM Get the directory of this script\n",
+            "set \"SCRIPT_DIR=%~dp0\"\n",
+            "REM Remove trailing backslash\n",
+            "if \"%SCRIPT_DIR:~-1%\"==\"\\\" set \"SCRIPT_DIR=%SCRIPT_DIR:~0,-1%\"\n",
+            "\n",
+            "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%SCRIPT_DIR%\\cursor-agent.ps1\" %*\n",
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ver = root.join("versions").join("2026.12.04-3564be9");
+        fs::create_dir_all(&ver).unwrap();
+        let cmd_path = root.join("cursor-agent.cmd");
+        let node_path = ver.join("node.exe");
+        let index_path = ver.join("index.js");
+        fs::write(&cmd_path, CURSOR_CMD).unwrap();
+        fs::write(&node_path, b"MZ-fake-cursor-node").unwrap();
+        fs::write(&index_path, b"// fake cursor entrypoint").unwrap();
+
+        let parent = vec![
+            ("Path".to_string(), root.display().to_string()),
+            ("SystemRoot".to_string(), r"C:\Windows".to_string()),
+            ("CURSOR_API_KEY".to_string(), "parent-secret".to_string()),
+            ("UNALLOWED_VAR".to_string(), "scrubbed".to_string()),
+            ("cursor_invoked_as".to_string(), "wrong-parent".to_string()),
+        ];
+        let harness =
+            CursorCliHarness::with_binary_and_parent_env_for_tests("cursor-agent", parent);
+        assert!(harness.available().await);
+
+        let mut sample = job("prompt & | \" ^ %");
+        sample.env = EnvPolicy::scrubbed().inject("cursor_invoked_as", "overridden");
+        let adapter_argv = build_argv(&sample).unwrap();
+        let (program, argv, env) = harness
+            .prepare_execution(&sample, adapter_argv.clone())
+            .unwrap();
+        assert!(program.eq_ignore_ascii_case(&node_path.display().to_string()));
+        assert!(argv[0].eq_ignore_ascii_case(&index_path.display().to_string()));
+        assert_eq!(&argv[1..], adapter_argv.as_slice());
+        assert_eq!(
+            env.get("CURSOR_INVOKED_AS").map(String::as_str),
+            Some("cursor-agent.cmd")
+        );
+        assert!(!env.contains_key("cursor_invoked_as"));
+        assert!(!env.contains_key("UNALLOWED_VAR"));
+        assert_subscription_names_absent(&env);
+
+        // Even with a plain batch-safe prompt `"hello"`, a tampered `.cmd` must
+        // be refused rather than handed to `cmd.exe`.
+        fs::write(&cmd_path, format!("{CURSOR_CMD}echo tampered\r\n")).unwrap();
+        assert!(!harness.available().await);
+        let safe_sample = job("hello");
+        let safe_argv = build_argv(&safe_sample).unwrap();
+        let err = harness
+            .prepare_execution(&safe_sample, safe_argv)
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Unsupported);
     }
 }

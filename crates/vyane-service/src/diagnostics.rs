@@ -25,7 +25,7 @@ use std::fmt;
 use anyhow::Result;
 use serde::Serialize;
 use vyane_config::{NativePermissionCeiling, ProfilePatch, RawFailoverElement, ResolvedConfig};
-use vyane_core::{AdapterTransport, HarnessKind, Sandbox};
+use vyane_core::{AdapterTransport, HarnessKind, Sandbox, base_url_is_endpoint_override};
 use vyane_harness::sandbox::{SandboxProbe, detect_sandbox_capabilities_with};
 use vyane_harness::{SandboxCapability, detect_sandbox_capabilities};
 use vyane_protocol::validate_http_base_url;
@@ -790,7 +790,7 @@ fn static_profile_resolvability(
                         .get(provider)
                         .map_err(|_| StaticProfileFailure::Unresolvable)?;
                     if model.as_str().is_empty()
-                        || provider.base_url.trim().is_empty()
+                        || !base_url_is_endpoint_override(&provider.base_url)
                         || provider
                             .api_key_env
                             .as_deref()
@@ -835,7 +835,7 @@ fn validate_profile_target(
         Some(model) => model.as_str().is_empty() && harness.is_none(),
     };
     if model_unusable
-        || (provider.base_url.trim().is_empty() && harness.is_none())
+        || (!base_url_is_endpoint_override(&provider.base_url) && harness.is_none())
         || provider
             .api_key_env
             .as_deref()
@@ -914,10 +914,14 @@ fn validate_config_budget(config: &ResolvedConfig) -> Result<()> {
 
     for (provider_id, provider) in &config.providers.providers {
         validate_config_identifier(provider_id)?;
-        // An empty base URL means "no endpoint override": a CLI harness then
-        // uses its own sign-in and endpoint. Direct-HTTP targets on such a
-        // provider are reported unresolvable per profile instead.
-        if !provider.base_url.trim().is_empty() {
+        // An empty or whitespace-only base URL is not an endpoint override,
+        // including a value that is only a tab or a newline. Those characters
+        // are control characters, and `validate_config_endpoint` would reject
+        // them, but that check applies only to a real override. The stored
+        // string is not rewritten. Direct HTTP rejects the same blank values
+        // before a request, and the CLI harnesses do not inject them or refuse
+        // the run because of them.
+        if base_url_is_endpoint_override(&provider.base_url) {
             validate_config_endpoint(&provider.base_url)?;
         }
         if let Some(env_name) = provider.api_key_env.as_deref() {
@@ -1999,6 +2003,65 @@ mod tests {
     }
 
     #[test]
+    fn check_config_treats_whitespace_only_base_url_as_a_missing_endpoint() {
+        for blank in ["   ", "\t", "\n", " \t "] {
+            let loaded = loaded_from_json(
+                json!({
+                    "providers": {
+                        "cli": {
+                            "base_url": blank,
+                            "auth_style": "x_api_key",
+                            "protocol": "anthropic_messages",
+                            "default_model": ""
+                        }
+                    },
+                    "profiles": {
+                        "harness": { "provider": "cli", "harness": "claude-code", "model": "" },
+                        "direct": { "provider": "cli", "model": "named-model" },
+                        "direct-leg": {
+                            "provider": "cli",
+                            "harness": "claude-code",
+                            "failover": ["cli/named-model"]
+                        }
+                    }
+                }),
+                false,
+            );
+            assert_eq!(
+                loaded.config.providers.get("cli").unwrap().base_url,
+                blank,
+                "a whitespace-only base URL is stored unchanged"
+            );
+
+            let report = check_config(&loaded).unwrap();
+            let profile = |name: &str| {
+                report
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.name == name)
+                    .unwrap()
+            };
+            assert!(report.issues.is_empty(), "{blank:?} {:?}", report.issues);
+            assert_eq!(report.status, ConfigCheckStatus::Partial);
+            assert_eq!(profile("harness").status, ProfileCheckStatus::Resolvable);
+            assert!(profile("harness").issue.is_none());
+            for name in ["direct", "direct-leg"] {
+                assert_eq!(
+                    profile(name).status,
+                    ProfileCheckStatus::Unresolvable,
+                    "{blank:?} {name}"
+                );
+                let issue = profile(name).issue.as_ref().unwrap();
+                assert_eq!(issue.code, ConfigIssueCode::ProfileUnresolvable);
+                assert_eq!(issue.message, "profile could not be resolved");
+            }
+            let wire = serde_json::to_string(&report).unwrap();
+            assert!(!wire.contains(blank), "{wire}");
+            assert!(!wire.contains("invalid endpoint"), "{wire}");
+        }
+    }
+
+    #[test]
     fn harness_probe_report_is_path_free_by_default() {
         let report = probe_harness_binaries(false);
         let names: Vec<_> = report.keys().copied().collect();
@@ -2012,7 +2075,10 @@ mod tests {
             assert!(check.path.is_none() && check.target.is_none());
             assert_eq!(
                 check.available,
-                matches!(check.reason, "found" | "forwarding_shim")
+                matches!(
+                    check.reason,
+                    "found" | "forwarding_shim" | "vendor_launcher"
+                )
             );
         }
         let wire = serde_json::to_value(&report).unwrap();

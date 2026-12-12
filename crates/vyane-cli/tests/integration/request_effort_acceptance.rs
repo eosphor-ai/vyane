@@ -144,9 +144,15 @@ async fn request_effort_overrides_profile_defaults_on_the_wire() {
     };
 
     run(&["dispatch", "--target", "review", "hello"]);
-    run(&[
-        "dispatch", "--target", "review", "--effort", "high", "hello",
+    let explicit = run(&[
+        "dispatch", "--target", "review", "--effort", "high", "--json", "hello",
     ]);
+    let explicit: Value = serde_json::from_str(&explicit).unwrap();
+    // The level the leg actually ran with is in the result's record.
+    assert_eq!(
+        explicit["record"]["labels"]["routing.applied_effort"], "high",
+        "{explicit}"
+    );
     run(&[
         "broadcast",
         "--targets",
@@ -169,6 +175,10 @@ async fn request_effort_overrides_profile_defaults_on_the_wire() {
     let auto: Value = serde_json::from_str(&auto).unwrap();
     assert_eq!(
         auto["record"]["labels"]["routing.effort"], "xhigh",
+        "{auto}"
+    );
+    assert_eq!(
+        auto["record"]["labels"]["routing.applied_effort"], "xhigh",
         "{auto}"
     );
 
@@ -306,6 +316,13 @@ fn single_named_harness_refuses_an_unmappable_effort_before_spawn() {
                 "harness `{harness}` does not support effort `{effort}` (supported levels: {levels})"
             ),
         );
+        // An explicit request level is not a profile setting.
+        let (_, stderr) = output_text(&output);
+        assert!(
+            stderr.contains("for this request") || stderr.contains("without an effort level"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("profile params"), "{stderr}");
         assert!(!marker.exists(), "{target}: refusal must not spawn");
         assert!(
             !dir.path().join("vyane-data").exists(),

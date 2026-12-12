@@ -131,8 +131,9 @@ fn wire_api_for(protocol: Protocol) -> Result<&'static str> {
 }
 
 /// Emit the `-c` config-override tokens that define the custom provider inline
-/// and select it. Only emitted when `endpoint` carries a base URL; otherwise
-/// the harness authenticates natively and we add nothing.
+/// and select it. Only emitted when `endpoint` carries a base URL override
+/// ([`Endpoint::has_base_url_override`]); a whitespace-only value is not an
+/// override. Otherwise the harness authenticates natively and we add nothing.
 ///
 /// `protocol` decides the `wire_api`. TOML values are JSON-quoted so a value
 /// containing a quote can't break the `-c` token.
@@ -146,7 +147,7 @@ pub(crate) fn provider_config_args(
     let Some(ep) = endpoint else {
         return Ok(out);
     };
-    if ep.base_url.is_empty() {
+    if !ep.has_base_url_override() {
         return Ok(out);
     }
 
@@ -1141,6 +1142,39 @@ mod tests {
     #[test]
     fn endpoint_injection_none_is_empty() {
         assert!(endpoint_injections(None).is_empty());
+    }
+
+    #[test]
+    fn whitespace_only_base_url_adds_no_provider_override() {
+        for blank in ["   ", "\t", "\n", " \t\n "] {
+            let ep = Endpoint {
+                base_url: blank.into(),
+                auth: Some(AuthMaterial {
+                    style: AuthStyle::Bearer,
+                    secret: Secret::new("test-api-key"),
+                }),
+            };
+            let args = provider_config_args(Some(&ep), Protocol::OpenaiResponses).unwrap();
+            assert!(
+                args.is_empty(),
+                "{blank:?} must not select a provider override: {args:?}"
+            );
+            assert!(
+                args.iter()
+                    .all(|arg| !arg.contains(blank) && !arg.contains("base_url")),
+                "{blank:?} {args:?}"
+            );
+        }
+
+        let padded = Endpoint {
+            base_url: " https://relay.example/v1 ".into(),
+            auth: None,
+        };
+        let args = provider_config_args(Some(&padded), Protocol::OpenaiResponses).unwrap();
+        assert!(
+            args.join(" ")
+                .contains(r#"model_providers.vyane.base_url=" https://relay.example/v1 ""#)
+        );
     }
 
     #[test]

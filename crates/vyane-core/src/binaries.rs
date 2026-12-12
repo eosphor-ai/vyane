@@ -32,15 +32,18 @@
 //!   (checked by basename, canonicalized realpath, and on Windows a safe
 //!   size + SHA-256 disguised-interpreter check against system and `PATH`
 //!   interpreters).
-//! * **Safe launch.** [`launch_argv`] unwraps forwarding shims directly to the
-//!   target executable. Multi-hop chains (`hops > 1`) additionally require
-//!   every caller argument to consist of literal batch-safe characters with no
-//!   fallback to `cmd.exe`. Unwrappable batch files require both a batch-safe
-//!   program path and batch-safe arguments, failing closed with
+//! * **Safe launch.** [`resolve_launch`] and [`launch_argv`] unwrap forwarding
+//!   shims directly to the target executable. Multi-hop chains (`hops > 1`)
+//!   additionally require every caller argument to consist of literal
+//!   batch-safe characters with no fallback to `cmd.exe`. When generic shim
+//!   unwrapping fails on `cursor-agent.cmd` or `agent.cmd`, [`resolve_launch`]
+//!   uses a strict exact-line Cursor vendor-launcher matcher to resolve the
+//!   bundled `node.exe` and `index.js` directly (plus `CURSOR_INVOKED_AS`)
+//!   without `cmd.exe` or `powershell.exe`; generic [`launch_argv`] never
+//!   returns a vendor-launcher plan because it cannot return the required
+//!   environment injections. Other unwrappable batch files require both a
+//!   batch-safe program path and batch-safe arguments, failing closed with
 //!   [`UnsafeBatchLaunchError`] otherwise.
-//!
-//! This module stands alone and is not yet wired into the harness probe, the
-//! harness spawn path, or the CLI.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -107,8 +110,80 @@ const CMD_BUILTINS: &[&str] = &[
     "rmdir", "set", "setlocal", "shift", "start", "time", "title", "type", "ver", "verify", "vol",
 ];
 
+/// Maximum byte length read from a Cursor `.cmd` launcher (4 KiB).
+const CURSOR_LAUNCHER_MAX_BYTES: usize = 4 * 1024;
+
+/// Top-level Windows Cursor CLI `.cmd` launcher (with `promote-staged`
+/// preamble), after normalizing CRLF/LF and stripping blank and `REM`/`rem`
+/// comment lines.
+const CURSOR_TOP_LEVEL_TEMPLATE: &[&str] = &[
+    "@echo off",
+    r#"if exist "%~dp0versions\promote-staged.cmd" call "%~dp0versions\promote-staged.cmd""#,
+    "if errorlevel 1 exit /b 1",
+    "@echo off",
+    "setlocal enabledelayedexpansion",
+    r#"set "CURSOR_INVOKED_AS=%~nx0""#,
+    r#"set "SCRIPT_DIR=%~dp0""#,
+    r#"if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%""#,
+    r#"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%\cursor-agent.ps1" %*"#,
+];
+
+/// Version-directory Windows Cursor CLI `.cmd` launcher (`versions\<ver>\`),
+/// after normalizing CRLF/LF and stripping blank and `REM`/`rem` comment lines.
+const CURSOR_VERSION_DIR_TEMPLATE: &[&str] = &[
+    "@echo off",
+    "setlocal enabledelayedexpansion",
+    r#"set "CURSOR_INVOKED_AS=%~nx0""#,
+    r#"set "SCRIPT_DIR=%~dp0""#,
+    r#"if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%""#,
+    r#"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%SCRIPT_DIR%\cursor-agent.ps1" %*"#,
+];
+
 /// Default POSIX search path used when `PATH` is unset.
 const POSIX_DEFAULT_PATH: &str = "/bin:/usr/bin";
+
+/// How [`resolve_launch`] turned `argv[0]` into a concrete executable target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchKind {
+    /// Direct executable (or POSIX passthrough / vetted literal-arg batch file).
+    Direct,
+    /// Pure forwarding `.bat`/`.cmd` shim unwrapped to a direct `.exe`/`.com`.
+    ForwardingShim,
+    /// Recognized vendor `.cmd` launcher unwrapped directly to its bundled
+    /// runtime executable and fixed entrypoint script.
+    VendorLauncher,
+}
+
+/// Concrete subprocess launch plan produced by [`resolve_launch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchPlan {
+    /// Resolved executable path (or original `argv[0]` when unresolved).
+    pub program: String,
+    /// Arguments following `program`, with any fixed prefix arguments placed
+    /// before the caller's arguments.
+    pub args: Vec<String>,
+    /// Additional environment variables required by a recognized vendor
+    /// launcher (for example `CURSOR_INVOKED_AS=cursor-agent.cmd`), to be
+    /// injected through [`crate::EnvPolicy`]. Empty for [`LaunchKind::Direct`]
+    /// and [`LaunchKind::ForwardingShim`].
+    pub env: Vec<(String, String)>,
+    /// Classification of how `program` was resolved.
+    pub kind: LaunchKind,
+}
+
+impl LaunchPlan {
+    /// Flatten `[program, args...]` into a single argument vector.
+    #[must_use]
+    pub fn into_argv(self) -> Vec<String> {
+        if self.program.is_empty() && self.args.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(1 + self.args.len());
+        out.push(self.program);
+        out.extend(self.args);
+        out
+    }
+}
 
 /// Error returned when a `.bat`/`.cmd` program cannot be started safely with
 /// the supplied arguments.
@@ -226,8 +301,87 @@ pub fn cmd_shim_target(path: &Path) -> Option<Vec<String>> {
     cmd_shim_target_with(path, &env, None)
 }
 
+/// Resolve `argv` into a concrete [`LaunchPlan`] (executable, fixed prefix
+/// arguments + caller arguments, and any required vendor-launcher environment
+/// injections) using the process `PATH`.
+pub fn resolve_launch(argv: &[String]) -> Result<LaunchPlan, UnsafeBatchLaunchError> {
+    let env_path = std::env::var_os("PATH");
+    resolve_launch_with_path(argv, env_path.as_deref())
+}
+
+/// Resolve `argv` into a concrete [`LaunchPlan`] using `path` (or the process
+/// `PATH` when `path` is `None`), allowing recognized vendor `.cmd` launchers.
+///
+/// See [`resolve_launch_with_options`] for the step-by-step resolution rules
+/// and to disable vendor-launcher unwrapping for callers that do not inject
+/// companion environment variables.
+pub fn resolve_launch_with_path(
+    argv: &[String],
+    path: Option<&OsStr>,
+) -> Result<LaunchPlan, UnsafeBatchLaunchError> {
+    resolve_launch_with_options(argv, path, true)
+}
+
+/// Resolve `argv` into a concrete [`LaunchPlan`] using `path` (or the process
+/// `PATH` when `path` is `None`), unwrapping recognized vendor `.cmd` launchers
+/// only when `allow_vendor_launcher` is `true`.
+///
+/// On POSIX this returns `argv` untouched with [`LaunchKind::Direct`] and an
+/// empty `env`. On Windows:
+///
+/// 1. `argv[0]` is resolved via [`which`] (bare names) or
+///    [`resolve_executable_path`] (paths with separators).
+/// 2. Non-batch targets return [`LaunchKind::Direct`].
+/// 3. Pure forwarding `.bat`/`.cmd` shims unwrap to [`LaunchKind::ForwardingShim`].
+/// 4. When `allow_vendor_launcher` is `true`, generic shim unwrapping fails,
+///    and the resolved batch filename is `cursor-agent.cmd` or `agent.cmd`, the
+///    strict Cursor vendor-launcher recognizer checks the exact `.cmd` template
+///    and directory layout and returns [`LaunchKind::VendorLauncher`]
+///    (`node.exe` + `[<index.js>, ...]` + `CURSOR_INVOKED_AS`).
+/// 5. Any other unwrappable batch file (including vendor `.cmd` launchers when
+///    `allow_vendor_launcher` is `false`) requires both a batch-safe program
+///    path and batch-safe arguments, failing closed with
+///    [`UnsafeBatchLaunchError`].
+pub fn resolve_launch_with_options(
+    argv: &[String],
+    path: Option<&OsStr>,
+    allow_vendor_launcher: bool,
+) -> Result<LaunchPlan, UnsafeBatchLaunchError> {
+    if argv.is_empty() {
+        return Ok(LaunchPlan {
+            program: String::new(),
+            args: Vec::new(),
+            env: Vec::new(),
+            kind: LaunchKind::Direct,
+        });
+    }
+    if !IS_WINDOWS {
+        return Ok(LaunchPlan {
+            program: argv[0].clone(),
+            args: argv[1..].to_vec(),
+            env: Vec::new(),
+            kind: LaunchKind::Direct,
+        });
+    }
+    let pathext = env_pathext();
+    let env_path = if path.is_none() {
+        std::env::var_os("PATH")
+    } else {
+        None
+    };
+    let effective_path = path.or(env_path.as_deref());
+    let env = LookupEnv::host(effective_path, pathext.as_deref());
+    resolve_launch_inner(argv, &env, None, allow_vendor_launcher)
+}
+
 /// Prepare `argv` for subprocess execution without exposing batch files to
 /// `cmd.exe` command injection.
+///
+/// Unlike [`resolve_launch`], this generic helper never returns a
+/// [`LaunchKind::VendorLauncher`] plan (which requires companion environment
+/// injections such as `CURSOR_INVOKED_AS`); recognized vendor `.cmd` launchers
+/// keep the pre-vendor behavior and are treated like any other unwrappable
+/// batch file here.
 ///
 /// On POSIX this returns `Ok(argv.to_vec())` unchanged. On Windows:
 ///
@@ -238,16 +392,14 @@ pub fn cmd_shim_target(path: &Path) -> Option<Vec<String>> {
 ///    target plus fixed arguments. Multi-hop chains (`hops > 1`) require every
 ///    caller argument to be batch-safe, failing closed with
 ///    [`UnsafeBatchLaunchError`] with no fallback to `cmd.exe`.
-/// 4. Unwrappable batch files require both a batch-safe program path and
-///    batch-safe arguments, otherwise returning [`UnsafeBatchLaunchError`].
+/// 4. Unwrappable batch files (including vendor `.cmd` launchers) require both
+///    a batch-safe program path and batch-safe arguments, otherwise returning
+///    [`UnsafeBatchLaunchError`].
 pub fn launch_argv(argv: &[String]) -> Result<Vec<String>, UnsafeBatchLaunchError> {
     if !IS_WINDOWS || argv.is_empty() {
         return Ok(argv.to_vec());
     }
-    let pathext = env_pathext();
-    let env_path = std::env::var_os("PATH");
-    let env = LookupEnv::host(env_path.as_deref(), pathext.as_deref());
-    launch_argv_with(argv, &env, None)
+    resolve_launch_with_options(argv, None, false).map(LaunchPlan::into_argv)
 }
 
 // ── Cross-platform testable core ─────────────────────────────────────────────
@@ -1253,13 +1405,434 @@ fn require_batch_safe_arguments(
     Ok(())
 }
 
-pub(crate) fn launch_argv_with(
+// ── Cursor CLI vendor launcher (Windows) ─────────────────────────────────────
+
+/// Canonical `CURSOR_INVOKED_AS` value (`%~nx0`) when `path`'s basename is
+/// `cursor-agent.cmd` or `agent.cmd`. Any other filename returns `None`.
+fn cursor_launcher_invoked_as(path: &Path, on_windows: bool) -> Option<&'static str> {
+    let raw = path.to_string_lossy();
+    let basename = if on_windows {
+        raw.rsplit(['\\', '/']).next().unwrap_or(&raw)
+    } else {
+        raw.rsplit('/').next().unwrap_or(&raw)
+    };
+    if basename.eq_ignore_ascii_case("cursor-agent.cmd") {
+        Some("cursor-agent.cmd")
+    } else if basename.eq_ignore_ascii_case("agent.cmd") {
+        Some("agent.cmd")
+    } else {
+        None
+    }
+}
+
+fn is_cursor_rem_line(line: &str) -> bool {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    if trimmed.eq_ignore_ascii_case("rem") {
+        return true;
+    }
+    strip_ascii_prefix_ignore_case(trimmed, "rem")
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|ch| ch == ' ' || ch == '\t')
+}
+
+/// Verify that `bytes` (at most [`CURSOR_LAUNCHER_MAX_BYTES`]) normalizes to an
+/// exact line-by-line match of [`CURSOR_TOP_LEVEL_TEMPLATE`] or
+/// [`CURSOR_VERSION_DIR_TEMPLATE`] once CRLF/LF are normalized and blank and
+/// `REM`/`rem` comment lines are removed.
+fn matches_cursor_cmd_template(bytes: &[u8]) -> bool {
+    if bytes.len() > CURSOR_LAUNCHER_MAX_BYTES || bytes.contains(&0) {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let normalized = text.replace("\r\n", "\n");
+    if normalized.contains('\r') {
+        return false;
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    for line in normalized.split('\n') {
+        if line.trim_matches([' ', '\t']).is_empty() || is_cursor_rem_line(line) {
+            continue;
+        }
+        kept.push(line);
+    }
+    kept.as_slice() == CURSOR_TOP_LEVEL_TEMPLATE || kept.as_slice() == CURSOR_VERSION_DIR_TEMPLATE
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CursorVersionKey {
+    date: u32,
+    hms: Option<u32>,
+}
+
+/// Match `name` against Cursor's `.ps1` version directory regex
+/// `^\d{4}\.\d{1,2}\.\d{1,2}(-\d{2}-\d{2}-\d{2})?-[a-f0-9]+$` (PowerShell
+/// `-match` is ASCII-hex case-insensitive) and extract `Parse-VersionString`'s
+/// date-only key (`YYYYMMDD`) plus the optional build timestamp (`HHMMSS`) used
+/// by Vyane as a same-day tie-breaker on top of `.ps1`'s date key.
+fn parse_cursor_version_key(name: &str) -> Option<CursorVersionKey> {
+    let (date_part, rest) = name.split_once('-')?;
+    let mut date_iter = date_part.split('.');
+    let year_str = date_iter.next()?;
+    let month_str = date_iter.next()?;
+    let day_str = date_iter.next()?;
+    if date_iter.next().is_some() {
+        return None;
+    }
+    if year_str.len() != 4
+        || !year_str.bytes().all(|b| b.is_ascii_digit())
+        || !(1..=2).contains(&month_str.len())
+        || !month_str.bytes().all(|b| b.is_ascii_digit())
+        || !(1..=2).contains(&day_str.len())
+        || !day_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+
+    let is_ascii_hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
+
+    let hms = if is_ascii_hex(rest) {
+        None
+    } else {
+        let mut tail_parts = rest.splitn(4, '-');
+        match (
+            tail_parts.next(),
+            tail_parts.next(),
+            tail_parts.next(),
+            tail_parts.next(),
+        ) {
+            (Some(hh), Some(mm), Some(ss), Some(commit))
+                if hh.len() == 2
+                    && hh.bytes().all(|b| b.is_ascii_digit())
+                    && mm.len() == 2
+                    && mm.bytes().all(|b| b.is_ascii_digit())
+                    && ss.len() == 2
+                    && ss.bytes().all(|b| b.is_ascii_digit())
+                    && is_ascii_hex(commit) =>
+            {
+                let h: u32 = hh.parse().ok()?;
+                let m: u32 = mm.parse().ok()?;
+                let s: u32 = ss.parse().ok()?;
+                Some(
+                    h.checked_mul(10_000)?
+                        .checked_add(m.checked_mul(100)?)?
+                        .checked_add(s)?,
+                )
+            }
+            _ => return None,
+        }
+    };
+
+    let year: u32 = year_str.parse().ok()?;
+    let month: u32 = month_str.parse().ok()?;
+    let day: u32 = day_str.parse().ok()?;
+    let date = year
+        .checked_mul(10_000)?
+        .checked_add(month.checked_mul(100)?)?
+        .checked_add(day)?;
+    Some(CursorVersionKey { date, hms })
+}
+
+/// Select the unique latest version directory name matching `cursor-agent.ps1`'s
+/// case-insensitive version regex.
+///
+/// `cursor-agent.ps1`'s `Parse-VersionString` computes only the `YYYYMMDD` date
+/// key; on top of that primary date key, Vyane adds an `HH-MM-SS` tie-breaker
+/// that picks the newer (maximum `HHMMSS`) build when every candidate tied at
+/// the maximum date carries a build timestamp with a unique latest `HHMMSS`.
+/// Returns `None` when no directory matches or when two or more maximum-date
+/// candidates remain indistinguishable.
+fn select_cursor_version_name(names: &[String]) -> Option<&str> {
+    let mut best_date: Option<u32> = None;
+    let mut best_hms: Option<u32> = None;
+    let mut best_name: Option<&str> = None;
+    let mut count_at_date: usize = 0;
+    let mut any_missing_hms = false;
+    let mut hms_tied = false;
+
+    for name in names {
+        let Some(key) = parse_cursor_version_key(name) else {
+            continue;
+        };
+        match best_date {
+            None => {
+                best_date = Some(key.date);
+                best_hms = key.hms;
+                best_name = Some(name.as_str());
+                count_at_date = 1;
+                any_missing_hms = key.hms.is_none();
+                hms_tied = false;
+            }
+            Some(current_date) if key.date > current_date => {
+                best_date = Some(key.date);
+                best_hms = key.hms;
+                best_name = Some(name.as_str());
+                count_at_date = 1;
+                any_missing_hms = key.hms.is_none();
+                hms_tied = false;
+            }
+            Some(current_date) if key.date == current_date => {
+                count_at_date += 1;
+                match key.hms {
+                    None => {
+                        any_missing_hms = true;
+                    }
+                    Some(h) => match best_hms {
+                        None => {
+                            best_hms = Some(h);
+                            best_name = Some(name.as_str());
+                            hms_tied = false;
+                        }
+                        Some(cur_h) if h > cur_h => {
+                            best_hms = Some(h);
+                            best_name = Some(name.as_str());
+                            hms_tied = false;
+                        }
+                        Some(cur_h) if h == cur_h => {
+                            hms_tied = true;
+                        }
+                        Some(_) => {}
+                    },
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    if count_at_date == 0 {
+        None
+    } else if count_at_date == 1 {
+        best_name
+    } else if any_missing_hms || hms_tied {
+        None
+    } else {
+        best_name
+    }
+}
+
+const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+const fn has_windows_reparse_bits(file_attributes: u32) -> bool {
+    file_attributes & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(windows)]
+fn has_windows_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    has_windows_reparse_bits(meta.file_attributes())
+}
+
+#[cfg(not(windows))]
+fn has_windows_reparse_point(_meta: &std::fs::Metadata) -> bool {
+    let _ = has_windows_reparse_bits(0);
+    false
+}
+
+#[cfg(windows)]
+fn is_directory_like_entry(entry: &std::fs::DirEntry) -> Option<bool> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+    // `DirEntry::metadata()` on Windows reads the cached `WIN32_FIND_DATAW`
+    // from `FindFirstFileW`/`FindNextFileW` without traversing symlinks or
+    // issuing a separate `stat` syscall, avoiding the enumeration-to-stat race.
+    let meta = entry.metadata().ok()?;
+    Some(meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0)
+}
+
+#[cfg(not(windows))]
+fn is_directory_like_entry(entry: &std::fs::DirEntry) -> Option<bool> {
+    let ft = entry.file_type().ok()?;
+    if ft.is_dir() {
+        Some(true)
+    } else if ft.is_symlink() {
+        Some(entry.path().is_dir())
+    } else {
+        Some(false)
+    }
+}
+
+fn is_regular_non_reparse_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() || !ft.is_file() || ft.is_dir() || has_windows_reparse_point(&meta) {
+        return false;
+    }
+    crate::securefile::open_nofollow(path, crate::securefile::OpenFlags::RDONLY, 0).is_ok()
+}
+
+fn is_real_non_reparse_dir(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    let ft = meta.file_type();
+    !ft.is_symlink() && ft.is_dir() && !has_windows_reparse_point(&meta)
+}
+
+fn read_cursor_launcher_bytes(path: &Path) -> Option<Vec<u8>> {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return None;
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() || !ft.is_file() || ft.is_dir() || has_windows_reparse_point(&meta) {
+        return None;
+    }
+    let file =
+        crate::securefile::open_nofollow(path, crate::securefile::OpenFlags::RDONLY, 0).ok()?;
+    let mut data = Vec::new();
+    file.take((CURSOR_LAUNCHER_MAX_BYTES + 1) as u64)
+        .read_to_end(&mut data)
+        .ok()?;
+    if data.len() > CURSOR_LAUNCHER_MAX_BYTES {
+        return None;
+    }
+    Some(data)
+}
+
+struct CursorVendorTarget {
+    node_exe: PathBuf,
+    index_js: PathBuf,
+    invoked_as: &'static str,
+}
+
+/// Strictly resolve a Cursor `.cmd` launcher (`cursor-agent.cmd` or `agent.cmd`)
+/// to its bundled `node.exe` and `index.js` without executing `promote-staged.cmd`,
+/// `cmd.exe`, or `powershell.exe`.
+///
+/// Safety rationale for accepting `node.exe` here:
+/// General script hosts and `.js` targets are not launchable because arbitrary
+/// script paths or Node runtime flags (`-e`, `--eval`, `--import`, `-r`) could
+/// execute caller-supplied code. On this dedicated path, `argv[0]` is verified
+/// by [`is_direct_executable_with`] (including disguised-interpreter checks),
+/// no Node options precede `argv[1]`, and `argv[1]` is pinned to the verified
+/// regular non-reparse `index.js` inside the vendor directory (never derived
+/// from task text). Node.js stops parsing its own runtime options once it sees
+/// the script path, placing every subsequent argument directly into
+/// `process.argv` via `CreateProcessW`.
+fn resolve_cursor_vendor_launcher(
+    launcher: &Path,
+    env: &LookupEnv<'_>,
+    override_catalog: Option<&Mutex<InterpreterCatalog>>,
+) -> Option<CursorVendorTarget> {
+    resolve_cursor_vendor_launcher_with(launcher, env, override_catalog, is_directory_like_entry)
+}
+
+fn resolve_cursor_vendor_launcher_with(
+    launcher: &Path,
+    env: &LookupEnv<'_>,
+    override_catalog: Option<&Mutex<InterpreterCatalog>>,
+    mut entry_is_dir: impl FnMut(&std::fs::DirEntry) -> Option<bool>,
+) -> Option<CursorVendorTarget> {
+    let invoked_as = cursor_launcher_invoked_as(launcher, env.on_windows)?;
+    let bytes = read_cursor_launcher_bytes(launcher)?;
+    if !matches_cursor_cmd_template(&bytes) {
+        return None;
+    }
+
+    let abs_launcher = std::path::absolute(launcher).ok()?;
+    let launcher_dir = abs_launcher.parent()?;
+    if !is_real_non_reparse_dir(launcher_dir) {
+        return None;
+    }
+    let canon_launcher_dir = std::fs::canonicalize(launcher_dir).ok()?;
+
+    // Mirror `cursor-agent.ps1` priority: if `<launcher_dir>\node.exe` exists
+    // at all (even as an invalid directory or reparse point), stay on the root
+    // branch and validate `<launcher_dir>\node.exe` + `<launcher_dir>\index.js`
+    // rather than falling through to `versions\`.
+    let root_node = launcher_dir.join("node.exe");
+    let (target_dir, canon_target_dir) = match std::fs::symlink_metadata(&root_node) {
+        Ok(_) => (launcher_dir.to_path_buf(), canon_launcher_dir),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            let versions_dir = launcher_dir.join("versions");
+            if !is_real_non_reparse_dir(&versions_dir) {
+                return None;
+            }
+            let canon_versions_dir = std::fs::canonicalize(&versions_dir).ok()?;
+            if canon_versions_dir.parent() != Some(canon_launcher_dir.as_path()) {
+                return None;
+            }
+
+            let mut dir_names = Vec::new();
+            for entry in std::fs::read_dir(&versions_dir).ok()? {
+                let entry = entry.ok()?;
+                if !entry_is_dir(&entry)? {
+                    continue;
+                }
+                if let Ok(name) = entry.file_name().into_string() {
+                    dir_names.push(name);
+                }
+            }
+            let selected = select_cursor_version_name(&dir_names)?;
+            let selected_dir = versions_dir.join(selected);
+            if !is_real_non_reparse_dir(&selected_dir) {
+                return None;
+            }
+            let canon_selected_dir = std::fs::canonicalize(&selected_dir).ok()?;
+            if canon_selected_dir.parent() != Some(canon_versions_dir.as_path()) {
+                return None;
+            }
+            (selected_dir, canon_selected_dir)
+        }
+        Err(_) => return None,
+    };
+
+    let node_path = target_dir.join("node.exe");
+    let index_path = target_dir.join("index.js");
+    if !is_regular_non_reparse_file(&node_path) || !is_regular_non_reparse_file(&index_path) {
+        return None;
+    }
+    if !is_direct_executable_with(&node_path, env, override_catalog) {
+        return None;
+    }
+
+    let canon_node = std::fs::canonicalize(&node_path).ok()?;
+    let canon_index = std::fs::canonicalize(&index_path).ok()?;
+    if canon_node.parent() != Some(canon_target_dir.as_path())
+        || canon_index.parent() != Some(canon_target_dir.as_path())
+    {
+        return None;
+    }
+
+    Some(CursorVendorTarget {
+        node_exe: node_path,
+        index_js: index_path,
+        invoked_as,
+    })
+}
+
+#[cfg(test)]
+fn resolve_launch_with(
     argv: &[String],
     env: &LookupEnv<'_>,
     override_catalog: Option<&Mutex<InterpreterCatalog>>,
-) -> Result<Vec<String>, UnsafeBatchLaunchError> {
-    if !env.on_windows || argv.is_empty() {
-        return Ok(argv.to_vec());
+) -> Result<LaunchPlan, UnsafeBatchLaunchError> {
+    resolve_launch_inner(argv, env, override_catalog, true)
+}
+
+fn resolve_launch_inner(
+    argv: &[String],
+    env: &LookupEnv<'_>,
+    override_catalog: Option<&Mutex<InterpreterCatalog>>,
+    allow_vendor_launcher: bool,
+) -> Result<LaunchPlan, UnsafeBatchLaunchError> {
+    if argv.is_empty() {
+        return Ok(LaunchPlan {
+            program: String::new(),
+            args: Vec::new(),
+            env: Vec::new(),
+            kind: LaunchKind::Direct,
+        });
+    }
+    if !env.on_windows {
+        return Ok(LaunchPlan {
+            program: argv[0].clone(),
+            args: argv[1..].to_vec(),
+            env: Vec::new(),
+            kind: LaunchKind::Direct,
+        });
     }
     let mut program = argv[0].clone();
     if !has_path_separator_on(&program, true) {
@@ -1271,10 +1844,12 @@ pub(crate) fn launch_argv_with(
     }
 
     if !is_batch_file(&program, true) {
-        let mut out = Vec::with_capacity(argv.len());
-        out.push(program);
-        out.extend_from_slice(&argv[1..]);
-        return Ok(out);
+        return Ok(LaunchPlan {
+            program,
+            args: argv[1..].to_vec(),
+            env: Vec::new(),
+            kind: LaunchKind::Direct,
+        });
     }
 
     if let Some((target, hops)) = unwrap_shim_chain_with(Path::new(&program), env, override_catalog)
@@ -1293,10 +1868,30 @@ pub(crate) fn launch_argv_with(
             // no fallback to cmd.exe.
             require_batch_safe_arguments(&program, &argv[1..])?;
         }
-        let mut out = Vec::with_capacity(target.len() + argv.len() - 1);
-        out.extend(target);
-        out.extend_from_slice(&argv[1..]);
-        return Ok(out);
+        let mut args = Vec::with_capacity(target.len() - 1 + argv.len() - 1);
+        args.extend_from_slice(&target[1..]);
+        args.extend_from_slice(&argv[1..]);
+        return Ok(LaunchPlan {
+            program: target[0].clone(),
+            args,
+            env: Vec::new(),
+            kind: LaunchKind::ForwardingShim,
+        });
+    }
+
+    if allow_vendor_launcher
+        && let Some(cursor) =
+            resolve_cursor_vendor_launcher(Path::new(&program), env, override_catalog)
+    {
+        let mut args = Vec::with_capacity(1 + argv.len() - 1);
+        args.push(cursor.index_js.to_string_lossy().into_owned());
+        args.extend_from_slice(&argv[1..]);
+        return Ok(LaunchPlan {
+            program: cursor.node_exe.to_string_lossy().into_owned(),
+            args,
+            env: vec![("CURSOR_INVOKED_AS".to_owned(), cursor.invoked_as.to_owned())],
+            kind: LaunchKind::VendorLauncher,
+        });
     }
 
     if !is_batch_safe_program(&program) {
@@ -1306,10 +1901,24 @@ pub(crate) fn launch_argv_with(
         )));
     }
     require_batch_safe_arguments(&program, &argv[1..])?;
-    let mut out = Vec::with_capacity(argv.len());
-    out.push(program);
-    out.extend_from_slice(&argv[1..]);
-    Ok(out)
+    Ok(LaunchPlan {
+        program,
+        args: argv[1..].to_vec(),
+        env: Vec::new(),
+        kind: LaunchKind::Direct,
+    })
+}
+
+#[cfg(test)]
+fn launch_argv_with(
+    argv: &[String],
+    env: &LookupEnv<'_>,
+    override_catalog: Option<&Mutex<InterpreterCatalog>>,
+) -> Result<Vec<String>, UnsafeBatchLaunchError> {
+    if !env.on_windows || argv.is_empty() {
+        return Ok(argv.to_vec());
+    }
+    resolve_launch_inner(argv, env, override_catalog, false).map(LaunchPlan::into_argv)
 }
 
 #[cfg(test)]
@@ -2237,5 +2846,919 @@ mod tests {
         assert_eq!(which("outer", Some(empty.as_os_str())), None);
         let found = which("outer", Some(dir.path().as_os_str())).unwrap();
         assert_eq!(found, outer);
+    }
+
+    const SAMPLE_CURSOR_TOP_CMD: &str = concat!(
+        "@echo off\r\n",
+        "rem cursor-agent-promote-staged\r\n",
+        "if exist \"%~dp0versions\\promote-staged.cmd\" call \"%~dp0versions\\promote-staged.cmd\"\r\n",
+        "if errorlevel 1 exit /b 1\r\n",
+        "@echo off\n",
+        "setlocal enabledelayedexpansion\n",
+        "set \"CURSOR_INVOKED_AS=%~nx0\"\n",
+        "\n",
+        "REM Get the directory of this script\n",
+        "set \"SCRIPT_DIR=%~dp0\"\n",
+        "REM Remove trailing backslash\n",
+        "if \"%SCRIPT_DIR:~-1%\"==\"\\\" set \"SCRIPT_DIR=%SCRIPT_DIR:~0,-1%\"\n",
+        "\n",
+        "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%SCRIPT_DIR%\\cursor-agent.ps1\" %*\n",
+    );
+
+    const SAMPLE_CURSOR_VERSION_CMD: &str = concat!(
+        "@echo off\n",
+        "setlocal enabledelayedexpansion\n",
+        "set \"CURSOR_INVOKED_AS=%~nx0\"\n",
+        "\n",
+        "REM Get the directory of this script\n",
+        "set \"SCRIPT_DIR=%~dp0\"\n",
+        "REM Remove trailing backslash\n",
+        "if \"%SCRIPT_DIR:~-1%\"==\"\\\" set \"SCRIPT_DIR=%SCRIPT_DIR:~0,-1%\"\n",
+        "\n",
+        "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%SCRIPT_DIR%\\cursor-agent.ps1\" %*\n",
+    );
+
+    #[test]
+    fn cursor_template_recognition_table() {
+        assert_eq!(
+            &CURSOR_TOP_LEVEL_TEMPLATE[3..],
+            CURSOR_VERSION_DIR_TEMPLATE,
+            "version-dir template is the body after the promote-staged preamble"
+        );
+
+        let top_crlf = SAMPLE_CURSOR_TOP_CMD
+            .replace("\r\n", "\n")
+            .replace('\n', "\r\n");
+        let top_lf = SAMPLE_CURSOR_TOP_CMD.replace("\r\n", "\n");
+        let ver_crlf = SAMPLE_CURSOR_VERSION_CMD.replace('\n', "\r\n");
+        let extra_rem = format!(
+            "\r\nrem leading note\r\n  REM indented note\t\n\n{SAMPLE_CURSOR_TOP_CMD}\r\nREM\r\nrem\n   \t  \n"
+        );
+
+        let mut exact_max = top_lf.clone();
+        exact_max.push_str("\nREM ");
+        while exact_max.len() < CURSOR_LAUNCHER_MAX_BYTES {
+            exact_max.push('x');
+        }
+        assert_eq!(exact_max.len(), CURSOR_LAUNCHER_MAX_BYTES);
+
+        let accepted: &[(&str, &[u8])] = &[
+            ("top_mixed_crlf_lf", SAMPLE_CURSOR_TOP_CMD.as_bytes()),
+            ("top_all_crlf", top_crlf.as_bytes()),
+            ("top_all_lf", top_lf.as_bytes()),
+            ("ver_lf", SAMPLE_CURSOR_VERSION_CMD.as_bytes()),
+            ("ver_crlf", ver_crlf.as_bytes()),
+            ("extra_rem_and_blank_lines", extra_rem.as_bytes()),
+            ("exact_4kib_limit", exact_max.as_bytes()),
+        ];
+
+        for (label, payload) in accepted {
+            assert!(
+                matches_cursor_cmd_template(payload),
+                "expected template to be accepted: {label}"
+            );
+        }
+
+        let mut over_max = exact_max.clone();
+        over_max.push('y');
+        assert_eq!(over_max.len(), CURSOR_LAUNCHER_MAX_BYTES + 1);
+
+        let extra_stmt_end = format!("{top_lf}echo extra\n");
+        let extra_stmt_mid = top_lf.replacen(
+            "set \"SCRIPT_DIR=%~dp0\"",
+            "set \"SCRIPT_DIR=%~dp0\"\nset \"EXTRA_FLAG=1\"",
+            1,
+        );
+        let extra_stmt_top = format!("set \"PRE=1\"\n{top_lf}");
+        let missing_errorlevel = top_lf.replacen("if errorlevel 1 exit /b 1\n", "", 1);
+        let missing_setlocal =
+            SAMPLE_CURSOR_VERSION_CMD.replacen("setlocal enabledelayedexpansion\n", "", 1);
+        let missing_invoked_as =
+            SAMPLE_CURSOR_VERSION_CMD.replacen("set \"CURSOR_INVOKED_AS=%~nx0\"\n", "", 1);
+        let one_char_echo_on = top_lf.replacen("@echo off", "@echo on", 1);
+        let one_char_case = SAMPLE_CURSOR_VERSION_CMD.replacen("@echo off", "@ECHO off", 1);
+        let one_char_ps2 = top_lf.replacen("cursor-agent.ps1", "cursor-agent.ps2", 1);
+        let one_char_trailing_space =
+            SAMPLE_CURSOR_VERSION_CMD.replacen("@echo off\n", "@echo off \n", 1);
+        let arg_before_star = top_lf.replacen(".ps1\" %*", ".ps1\" --injected %*", 1);
+        let arg_after_star = top_lf.replacen(".ps1\" %*", ".ps1\" %* --injected", 1);
+        let percent_one = top_lf.replacen(" %*", " %1", 1);
+        let outside_ps1 = top_lf.replacen(
+            "\"%SCRIPT_DIR%\\cursor-agent.ps1\"",
+            "\"%SCRIPT_DIR%\\..\\cursor-agent.ps1\"",
+            1,
+        );
+        let outside_promote = top_lf.replacen(
+            "\"%~dp0versions\\promote-staged.cmd\"",
+            "\"%~dp0..\\versions\\promote-staged.cmd\"",
+            1,
+        );
+        let var_concat_userprofile = top_lf.replacen(
+            "\"%SCRIPT_DIR%\\cursor-agent.ps1\"",
+            "\"%USERPROFILE%\\cursor-agent.ps1\"",
+            1,
+        );
+        let var_concat_sub = top_lf.replacen(
+            "\"%SCRIPT_DIR%\\cursor-agent.ps1\"",
+            "\"%SCRIPT_DIR%\\%SUB%\\cursor-agent.ps1\"",
+            1,
+        );
+        let var_set_cd = top_lf.replacen("set \"SCRIPT_DIR=%~dp0\"", "set \"SCRIPT_DIR=%CD%\"", 1);
+        let double_colon_comment = format!(":: double-colon comment\n{SAMPLE_CURSOR_VERSION_CMD}");
+        let at_rem_comment = format!("@rem at-prefixed rem\n{SAMPLE_CURSOR_VERSION_CMD}");
+        let lone_cr = SAMPLE_CURSOR_VERSION_CMD.replacen('\n', "\r", 1);
+        let with_bom = format!("\u{feff}{SAMPLE_CURSOR_VERSION_CMD}");
+        let mut with_nul = SAMPLE_CURSOR_VERSION_CMD.as_bytes().to_vec();
+        with_nul.push(0);
+
+        let rejected: &[(&str, &[u8])] = &[
+            ("empty", b""),
+            ("only_rem", b"REM nothing here\r\n"),
+            ("extra_stmt_end", extra_stmt_end.as_bytes()),
+            ("extra_stmt_mid", extra_stmt_mid.as_bytes()),
+            ("extra_stmt_top", extra_stmt_top.as_bytes()),
+            ("missing_errorlevel", missing_errorlevel.as_bytes()),
+            ("missing_setlocal", missing_setlocal.as_bytes()),
+            ("missing_invoked_as", missing_invoked_as.as_bytes()),
+            ("one_char_echo_on", one_char_echo_on.as_bytes()),
+            ("one_char_case", one_char_case.as_bytes()),
+            ("one_char_ps2", one_char_ps2.as_bytes()),
+            (
+                "one_char_trailing_space",
+                one_char_trailing_space.as_bytes(),
+            ),
+            ("arg_before_star", arg_before_star.as_bytes()),
+            ("arg_after_star", arg_after_star.as_bytes()),
+            ("percent_one", percent_one.as_bytes()),
+            ("outside_ps1", outside_ps1.as_bytes()),
+            ("outside_promote", outside_promote.as_bytes()),
+            ("var_concat_userprofile", var_concat_userprofile.as_bytes()),
+            ("var_concat_sub", var_concat_sub.as_bytes()),
+            ("var_set_cd", var_set_cd.as_bytes()),
+            ("double_colon_comment", double_colon_comment.as_bytes()),
+            ("at_rem_comment", at_rem_comment.as_bytes()),
+            ("lone_cr", lone_cr.as_bytes()),
+            ("utf8_bom", with_bom.as_bytes()),
+            ("nul_byte", &with_nul),
+            ("oversized_4kib_plus_1", over_max.as_bytes()),
+            ("invalid_utf8", &[0xff, 0xfe, b'@', b'e']),
+        ];
+
+        for (label, payload) in rejected {
+            assert!(
+                !matches_cursor_cmd_template(payload),
+                "expected template to be rejected: {label}"
+            );
+        }
+    }
+
+    fn install_cursor_version(root: &Path, version: &str) -> (PathBuf, PathBuf) {
+        let ver_dir = root.join("versions").join(version);
+        fs::create_dir_all(&ver_dir).unwrap();
+        let node = ver_dir.join("node.exe");
+        let index = ver_dir.join("index.js");
+        fs::write(&node, b"MZ-fake-cursor-node").unwrap();
+        fs::write(&index, b"// fake cursor index.js\n").unwrap();
+        (node, index)
+    }
+
+    #[test]
+    fn cursor_version_selection_and_layout_rules() {
+        // 1. Pure regex + Parse-VersionString key and tie detection.
+        assert_eq!(
+            parse_cursor_version_key("2026.10.22-27dcf5f"),
+            Some(CursorVersionKey {
+                date: 2026_1022,
+                hms: None
+            })
+        );
+        assert_eq!(
+            parse_cursor_version_key("2026.1.5-abcdef0"),
+            Some(CursorVersionKey {
+                date: 2026_0105,
+                hms: None
+            })
+        );
+        assert_eq!(
+            parse_cursor_version_key("2026.12.04-ABCDEF0"),
+            Some(CursorVersionKey {
+                date: 2026_1204,
+                hms: None
+            })
+        );
+        assert_eq!(
+            parse_cursor_version_key("2026.12.04-09-30-15-3564be9"),
+            Some(CursorVersionKey {
+                date: 2026_1204,
+                hms: Some(9_3015)
+            })
+        );
+        for invalid in [
+            "",
+            "pending-launchers",
+            "2026.12.04",
+            "2026.12.04-",
+            "2026.12.04-nothex",
+            "2026.12.0\u{0664}-3564be9",
+            "2026.12.04-12-34-\u{0665}6-3564be9",
+            "v2026.12.04-3564be9",
+            "2026.123.04-3564be9",
+            "2026.12.045-3564be9",
+            "26.12.04-3564be9",
+            "2026.12.04.01-3564be9",
+            "2026.12.04-12-34-3564be9",
+            "2026.12.04-12-34-56",
+            "2026.12.04-12-34-56-",
+            "2026.12.04-1-34-56-3564be9",
+        ] {
+            assert_eq!(
+                parse_cursor_version_key(invalid),
+                None,
+                "must reject invalid version directory name: {invalid:?}"
+            );
+        }
+
+        let valid_mix = s(&[
+            "pending-launchers",
+            "2026.10.22-27dcf5f",
+            "2026.12.4-01-02-03-3564be9",
+            "2026.12.02-5c6ebdc",
+            "not-a-version",
+        ]);
+        assert_eq!(
+            select_cursor_version_name(&valid_mix),
+            Some("2026.12.4-01-02-03-3564be9")
+        );
+
+        // Older ties do not block a strictly newer unique winner.
+        let older_tie = s(&[
+            "2026.10.22-1111111",
+            "2026.10.22-2222222",
+            "2026.12.04-3564be9",
+        ]);
+        assert_eq!(
+            select_cursor_version_name(&older_tie),
+            Some("2026.12.04-3564be9")
+        );
+
+        // Unresolvable ties at the maximum date (no timestamp, same timestamp, or pad tie) are refused.
+        for tied in [
+            s(&["2026.12.04-1111111", "2026.12.04-2222222"]),
+            s(&[
+                "2026.10.01-aaaaaaa",
+                "2026.12.04-19-00-00-1111111",
+                "2026.12.04-19-00-00-2222222",
+            ]),
+            s(&["2026.1.2-1111111", "2026.01.02-2222222"]),
+        ] {
+            assert_eq!(
+                select_cursor_version_name(&tied),
+                None,
+                "tied versions must be refused: {tied:?}"
+            );
+        }
+
+        let tricky = r#"a" & echo PWNED | %PATH% ^ < >"#;
+
+        // 2. End-to-end filesystem layout resolution: multiple versions + noise dirs/files.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("cursor-agent.cmd"), SAMPLE_CURSOR_TOP_CMD).unwrap();
+        fs::write(root.join("agent.cmd"), SAMPLE_CURSOR_TOP_CMD).unwrap();
+        fs::write(root.join("other.cmd"), SAMPLE_CURSOR_TOP_CMD).unwrap();
+        fs::write(root.join("cursor-agent.bat"), SAMPLE_CURSOR_TOP_CMD).unwrap();
+        install_cursor_version(root, "2026.10.22-27dcf5f");
+        install_cursor_version(root, "2026.11.22-e9042b2");
+        let (latest_node, latest_index) = install_cursor_version(root, "2026.12.04-3564be9");
+        fs::create_dir_all(root.join("versions").join("pending-launchers")).unwrap();
+        fs::create_dir_all(root.join("versions").join("2026.99.99-nothex")).unwrap();
+        // A regular file whose name matches the version regex must not be treated as a directory.
+        fs::write(root.join("versions").join("2026.12.31-deadbeef"), b"file").unwrap();
+
+        let env = win_env(None, None);
+        let plan = resolve_launch_with(
+            &[
+                root.join("cursor-agent.cmd").to_string_lossy().into_owned(),
+                "--mode".to_owned(),
+                "ask".to_owned(),
+                "--".to_owned(),
+                tricky.to_owned(),
+            ],
+            &env,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.kind, LaunchKind::VendorLauncher);
+        assert_eq!(PathBuf::from(&plan.program), latest_node);
+        assert_eq!(
+            plan.args,
+            vec![
+                latest_index.to_string_lossy().into_owned(),
+                "--mode".to_owned(),
+                "ask".to_owned(),
+                "--".to_owned(),
+                tricky.to_owned(),
+            ]
+        );
+        assert_eq!(
+            plan.env,
+            vec![(
+                "CURSOR_INVOKED_AS".to_owned(),
+                "cursor-agent.cmd".to_owned()
+            )]
+        );
+
+        // `agent.cmd` sets CURSOR_INVOKED_AS=agent.cmd (%~nx0).
+        let agent_plan = resolve_launch_with(
+            &[
+                root.join("agent.cmd").to_string_lossy().into_owned(),
+                tricky.to_owned(),
+            ],
+            &env,
+            None,
+        )
+        .unwrap();
+        assert_eq!(agent_plan.kind, LaunchKind::VendorLauncher);
+        assert_eq!(
+            agent_plan.env,
+            vec![("CURSOR_INVOKED_AS".to_owned(), "agent.cmd".to_owned())]
+        );
+
+        // Non-allowlisted filenames (`other.cmd`, `cursor-agent.bat`) are never accepted.
+        for rejected_name in ["other.cmd", "cursor-agent.bat"] {
+            assert!(
+                resolve_launch_with(
+                    &[
+                        root.join(rejected_name).to_string_lossy().into_owned(),
+                        tricky.to_owned(),
+                    ],
+                    &env,
+                    None,
+                )
+                .is_err(),
+                "{rejected_name} must fall back to batch refusal"
+            );
+        }
+
+        // 3. Disguised interpreter copy named `node.exe` is rejected via InterpreterCatalog.
+        let fake_cmd = root.join("fake_cmd_ref.exe");
+        fs::write(&fake_cmd, b"MZ-fake-cursor-node").unwrap();
+        let disguised_catalog = Mutex::new(InterpreterCatalog::from_paths([fake_cmd]));
+        assert!(
+            resolve_launch_with(
+                &[
+                    root.join("cursor-agent.cmd").to_string_lossy().into_owned(),
+                    tricky.to_owned(),
+                ],
+                &env,
+                Some(&disguised_catalog),
+            )
+            .is_err()
+        );
+
+        // 4. Tie in `versions\` is rejected on filesystem resolution too.
+        install_cursor_version(root, "2026.12.04-aaaaaaa");
+        assert!(
+            resolve_launch_with(
+                &[
+                    root.join("cursor-agent.cmd").to_string_lossy().into_owned(),
+                    tricky.to_owned(),
+                ],
+                &env,
+                None,
+            )
+            .is_err()
+        );
+
+        // 5. Missing node.exe, missing index.js, or node.exe / index.js as directory.
+        for case in ["missing_node", "missing_index", "dir_node", "dir_index"] {
+            let sub = tempfile::tempdir().unwrap();
+            fs::write(sub.path().join("cursor-agent.cmd"), SAMPLE_CURSOR_TOP_CMD).unwrap();
+            let (node, index) = install_cursor_version(sub.path(), "2026.12.04-3564be9");
+            match case {
+                "missing_node" => fs::remove_file(&node).unwrap(),
+                "missing_index" => fs::remove_file(&index).unwrap(),
+                "dir_node" => {
+                    fs::remove_file(&node).unwrap();
+                    fs::create_dir(&node).unwrap();
+                }
+                "dir_index" => {
+                    fs::remove_file(&index).unwrap();
+                    fs::create_dir(&index).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                resolve_launch_with(
+                    &[
+                        sub.path()
+                            .join("cursor-agent.cmd")
+                            .to_string_lossy()
+                            .into_owned(),
+                        tricky.to_owned(),
+                    ],
+                    &env,
+                    None,
+                )
+                .is_err(),
+                "case {case} must be rejected"
+            );
+        }
+
+        // 6. Root directory with direct `node.exe` + `index.js` (.ps1 first branch)
+        //    takes priority over `versions\`, and fails closed if root `index.js`
+        //    is missing or root `node.exe` is a directory.
+        let root_branch = tempfile::tempdir().unwrap();
+        let rb = root_branch.path();
+        fs::write(rb.join("cursor-agent.cmd"), SAMPLE_CURSOR_VERSION_CMD).unwrap();
+        install_cursor_version(rb, "2026.12.99-9999999");
+        let root_node = rb.join("node.exe");
+        let root_index = rb.join("index.js");
+        fs::write(&root_node, b"MZ-root-node").unwrap();
+        fs::write(&root_index, b"// root index\n").unwrap();
+
+        let rb_plan = resolve_launch_with(
+            &[
+                rb.join("cursor-agent.cmd").to_string_lossy().into_owned(),
+                tricky.to_owned(),
+            ],
+            &env,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rb_plan.kind, LaunchKind::VendorLauncher);
+        assert_eq!(PathBuf::from(&rb_plan.program), root_node);
+        assert_eq!(PathBuf::from(&rb_plan.args[0]), root_index);
+
+        // Removing root index.js while root node.exe remains must NOT fall through to versions\.
+        fs::remove_file(&root_index).unwrap();
+        assert!(
+            resolve_launch_with(
+                &[
+                    rb.join("cursor-agent.cmd").to_string_lossy().into_owned(),
+                    tricky.to_owned(),
+                ],
+                &env,
+                None,
+            )
+            .is_err()
+        );
+
+        // Replacing root node.exe with a directory must also fail closed rather than falling through.
+        fs::write(&root_index, b"// root index\n").unwrap();
+        fs::remove_file(&root_node).unwrap();
+        fs::create_dir(&root_node).unwrap();
+        assert!(
+            resolve_launch_with(
+                &[
+                    rb.join("cursor-agent.cmd").to_string_lossy().into_owned(),
+                    tricky.to_owned(),
+                ],
+                &env,
+                None,
+            )
+            .is_err()
+        );
+
+        // 7. Generic forwarding shim named `cursor-agent.cmd` uses ForwardingShim first.
+        let generic_dir = tempfile::tempdir().unwrap();
+        let direct_exe = generic_dir.path().join("cursor-native.exe");
+        fs::write(&direct_exe, b"MZ").unwrap();
+        let generic_cmd = generic_dir.path().join("cursor-agent.cmd");
+        fs::write(&generic_cmd, "@\"%~dp0cursor-native.exe\" %*\r\n").unwrap();
+        let generic_plan = resolve_launch_with(
+            &[
+                generic_cmd.to_string_lossy().into_owned(),
+                tricky.to_owned(),
+            ],
+            &env,
+            None,
+        )
+        .unwrap();
+        assert_eq!(generic_plan.kind, LaunchKind::ForwardingShim);
+        assert!(generic_plan.env.is_empty());
+        assert_eq!(PathBuf::from(&generic_plan.program), direct_exe);
+    }
+
+    #[test]
+    fn cursor_version_selection_adds_newer_hms_tiebreak_over_ps1_date_key() {
+        // 1. Uppercase / mixed-case hex commit hashes match PowerShell `-match`,
+        //    and same-day builds add a newer-build (`HHMMSS` max) tie-breaker on
+        //    top of `cursor-agent.ps1`'s date-only `YYYYMMDD` key.
+        let upper_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            upper_dir.path().join("cursor-agent.cmd"),
+            SAMPLE_CURSOR_TOP_CMD,
+        )
+        .unwrap();
+        install_cursor_version(upper_dir.path(), "2026.12.04-08-00-00-abcdef0");
+        let (latest_node, latest_index) =
+            install_cursor_version(upper_dir.path(), "2026.12.04-19-30-15-3564BE9");
+
+        let env = win_env(None, None);
+        let plan = resolve_launch_with(
+            &[
+                upper_dir
+                    .path()
+                    .join("cursor-agent.cmd")
+                    .to_string_lossy()
+                    .into_owned(),
+                "x & y".to_owned(),
+            ],
+            &env,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.kind, LaunchKind::VendorLauncher);
+        assert_eq!(PathBuf::from(&plan.program), latest_node);
+        assert_eq!(PathBuf::from(&plan.args[0]), latest_index);
+
+        // 2. Pure selection across permutations: same-day timestamped builds pick unique latest HH-MM-SS.
+        for same_day in [
+            s(&[
+                "2026.10.01-aaaaaaa",
+                "2026.12.04-08-00-00-1111111",
+                "2026.12.04-19-00-00-2222222",
+                "2026.12.04-12-30-45-ABCDEF0",
+            ]),
+            s(&[
+                "2026.12.04-19-00-00-2222222",
+                "2026.12.04-08-00-00-1111111",
+                "2026.10.01-ABCDEF0",
+            ]),
+        ] {
+            assert_eq!(
+                select_cursor_version_name(&same_day),
+                Some("2026.12.04-19-00-00-2222222"),
+                "same-day timestamped builds must pick unique latest HH-MM-SS: {same_day:?}"
+            );
+        }
+
+        // Standalone uppercase commit without timestamp is also accepted when unique on max date.
+        assert_eq!(
+            select_cursor_version_name(&s(&["2026.11.01-1111111", "2026.12.04-ABCDEF0"])),
+            Some("2026.12.04-ABCDEF0")
+        );
+
+        // 3. Indistinguishable max-date candidates (same HH-MM-SS, both legacy without HH-MM-SS,
+        //    or mixed timestamped + non-timestamped in any order) fail closed.
+        for indistinguishable in [
+            s(&["2026.12.04-19-30-15-1111111", "2026.12.04-19-30-15-2222222"]),
+            s(&["2026.12.04-1111111", "2026.12.04-ABCDEF0"]),
+            s(&[
+                "2026.12.04-08-00-00-1111111",
+                "2026.12.04-aaaaaaa",
+                "2026.12.04-19-00-00-2222222",
+            ]),
+            s(&[
+                "2026.12.04-19-00-00-2222222",
+                "2026.12.04-08-00-00-1111111",
+                "2026.12.04-aaaaaaa",
+            ]),
+            s(&[
+                "2026.12.04-aaaaaaa",
+                "2026.12.04-08-00-00-1111111",
+                "2026.12.04-19-00-00-2222222",
+            ]),
+        ] {
+            assert_eq!(
+                select_cursor_version_name(&indistinguishable),
+                None,
+                "indistinguishable max-date candidates must fail closed: {indistinguishable:?}"
+            );
+        }
+
+        // Adding a same-second tie on the filesystem fails closed.
+        install_cursor_version(upper_dir.path(), "2026.12.04-19-30-15-aaaaaaa");
+        assert!(
+            resolve_launch_with(
+                &[
+                    upper_dir
+                        .path()
+                        .join("cursor-agent.cmd")
+                        .to_string_lossy()
+                        .into_owned(),
+                    "x & y".to_owned(),
+                ],
+                &env,
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn cursor_version_scan_uses_enumerated_metadata_without_downgrading_to_older_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let launcher = root.join("cursor-agent.cmd");
+        fs::write(&launcher, SAMPLE_CURSOR_TOP_CMD).unwrap();
+        install_cursor_version(root, "2026.10.22-27dcf5f");
+        let (latest_node, latest_index) = install_cursor_version(root, "2026.12.04-3564be9");
+        let env = win_env(None, None);
+
+        // 1. On Windows, `DirEntry::metadata()` comes from enumeration data
+        //    (`WIN32_FIND_DATAW`) without a second `stat`: an older sibling
+        //    removed right after `read_dir` yields it still classifies cleanly
+        //    and does not block selecting the valid newer version.
+        #[cfg(windows)]
+        {
+            let mut saw_older = false;
+            let resolved = resolve_cursor_vendor_launcher_with(&launcher, &env, None, |entry| {
+                if entry.file_name() == OsStr::new("2026.10.22-27dcf5f") {
+                    saw_older = true;
+                    fs::remove_dir_all(entry.path()).unwrap();
+                    let classified = is_directory_like_entry(entry);
+                    assert_eq!(
+                        classified,
+                        Some(true),
+                        "Windows DirEntry::metadata() must classify deleted entry from enumeration data"
+                    );
+                    return classified;
+                }
+                is_directory_like_entry(entry)
+            });
+            assert!(saw_older);
+            let target = resolved.expect("older sibling deleted mid-scan must not block latest");
+            assert_eq!(target.node_exe, latest_node);
+            assert_eq!(target.index_js, latest_index);
+            assert_eq!(target.invoked_as, "cursor-agent.cmd");
+        }
+        #[cfg(not(windows))]
+        let _ = (&latest_node, &latest_index);
+
+        // 2. On Windows, if the newest enumerated version directory disappears
+        //    right after `read_dir` yields it, `DirEntry::metadata()` still
+        //    includes it as the maximum version candidate, so target validation
+        //    fails closed rather than silently falling back to an older version.
+        #[cfg(windows)]
+        {
+            let newest_dir = root.join("versions").join("2026.12.31-deadbeef");
+            fs::create_dir_all(&newest_dir).unwrap();
+            let mut saw_newest = false;
+            let resolved = resolve_cursor_vendor_launcher_with(&launcher, &env, None, |entry| {
+                if entry.file_name() == OsStr::new("2026.12.31-deadbeef") {
+                    saw_newest = true;
+                    fs::remove_dir_all(entry.path()).unwrap();
+                }
+                is_directory_like_entry(entry)
+            });
+            assert!(saw_newest);
+            assert!(
+                resolved.is_none(),
+                "vanished newest enumerated version must fail closed rather than downgrading"
+            );
+        }
+
+        // 3. Cross-platform: if classifying any `versions/` entry returns `None`,
+        //    resolution fails closed instead of skipping it and falling back to
+        //    an older version.
+        fs::create_dir_all(root.join("versions").join("2026.12.31-deadbeef")).unwrap();
+        let unclassified = resolve_cursor_vendor_launcher_with(&launcher, &env, None, |entry| {
+            if entry.file_name() == OsStr::new("2026.12.31-deadbeef") {
+                None
+            } else {
+                is_directory_like_entry(entry)
+            }
+        });
+        assert!(
+            unclassified.is_none(),
+            "unclassified versions/ entry must fail closed rather than downgrading"
+        );
+    }
+
+    #[test]
+    fn launch_argv_never_unwraps_cursor_vendor_launcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cursor_cmd = root.join("cursor-agent.cmd");
+        let agent_cmd = root.join("agent.cmd");
+        fs::write(&cursor_cmd, SAMPLE_CURSOR_TOP_CMD).unwrap();
+        fs::write(&agent_cmd, SAMPLE_CURSOR_TOP_CMD).unwrap();
+        let (latest_node, _) = install_cursor_version(root, "2026.12.04-3564be9");
+
+        let env = win_env(None, None);
+        // `resolve_launch_with` still produces the vendor-launcher plan (with env) for cursor-cli.
+        let plan = resolve_launch_with(
+            &[
+                agent_cmd.to_string_lossy().into_owned(),
+                "-p".to_owned(),
+                "x & y".to_owned(),
+            ],
+            &env,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.kind, LaunchKind::VendorLauncher);
+        assert_eq!(PathBuf::from(&plan.program), latest_node);
+
+        // Generic `launch_argv_with` must keep pre-vendor behavior: refuse non-batch-safe args
+        // and keep the `.cmd` wrapper (never direct `node.exe`) when args are batch-safe.
+        for launcher in [&cursor_cmd, &agent_cmd] {
+            let launcher_str = launcher.to_string_lossy().into_owned();
+            let err = launch_argv_with(
+                &[launcher_str.clone(), "-p".to_owned(), "x & y".to_owned()],
+                &env,
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                err.message().contains("refusing to run batch file"),
+                "expected batch refusal, got: {err}"
+            );
+
+            let safe = launch_argv_with(
+                &[launcher_str.clone(), "-p".to_owned(), "hello".to_owned()],
+                &env,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                safe,
+                vec![launcher_str.clone(), "-p".to_owned(), "hello".to_owned()],
+                "generic launch_argv must not unwrap vendor launcher to node.exe"
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            let path_os = OsString::from(root);
+            let allowed = resolve_launch_with_options(
+                &["agent".to_owned(), "-p".to_owned(), "x & y".to_owned()],
+                Some(&path_os),
+                true,
+            )
+            .unwrap();
+            assert_eq!(allowed.kind, LaunchKind::VendorLauncher);
+
+            let disallowed = resolve_launch_with_options(
+                &["agent".to_owned(), "-p".to_owned(), "x & y".to_owned()],
+                Some(&path_os),
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                disallowed.message().contains("refusing to run batch file"),
+                "expected resolve_launch_with_options(_, _, false) batch refusal, got: {disallowed}"
+            );
+
+            let err = launch_argv(&[
+                agent_cmd.to_string_lossy().into_owned(),
+                "-p".to_owned(),
+                "x & y".to_owned(),
+            ])
+            .unwrap_err();
+            assert!(
+                err.message().contains("refusing to run batch file"),
+                "expected host launch_argv batch refusal, got: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_cursor_launcher_rejects_symlinks_on_node_index_and_version_dir() {
+        let env = win_env(None, None);
+        let tricky = "a&b";
+
+        for case in ["symlink_node", "symlink_index", "symlink_version_dir"] {
+            let dir = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let ext_node = outside.path().join("node.exe");
+            let ext_index = outside.path().join("index.js");
+            fs::write(&ext_node, b"MZ").unwrap();
+            fs::write(&ext_index, b"// ext").unwrap();
+
+            fs::write(dir.path().join("cursor-agent.cmd"), SAMPLE_CURSOR_TOP_CMD).unwrap();
+            match case {
+                "symlink_node" => {
+                    let (node, _) = install_cursor_version(dir.path(), "2026.12.04-3564be9");
+                    fs::remove_file(&node).unwrap();
+                    std::os::unix::fs::symlink(&ext_node, &node).unwrap();
+                }
+                "symlink_index" => {
+                    let (_, index) = install_cursor_version(dir.path(), "2026.12.04-3564be9");
+                    fs::remove_file(&index).unwrap();
+                    std::os::unix::fs::symlink(&ext_index, &index).unwrap();
+                }
+                "symlink_version_dir" => {
+                    fs::create_dir_all(dir.path().join("versions")).unwrap();
+                    std::os::unix::fs::symlink(
+                        outside.path(),
+                        dir.path().join("versions").join("2026.12.04-3564be9"),
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+
+            assert!(
+                resolve_launch_with(
+                    &[
+                        dir.path()
+                            .join("cursor-agent.cmd")
+                            .to_string_lossy()
+                            .into_owned(),
+                        tricky.to_owned(),
+                    ],
+                    &env,
+                    None,
+                )
+                .is_err(),
+                "{case} must be rejected"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cursor_launcher_rejects_ntfs_junction_reparse_points() {
+        assert!(!has_windows_reparse_bits(0x20));
+        assert!(has_windows_reparse_bits(0x20 | 0x0400));
+        assert!(has_windows_reparse_bits(0x10 | 0x0400));
+
+        fn try_make_junction(link: &Path, target: &Path) -> bool {
+            let output = std::process::Command::new("cmd.exe")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap();
+            if output.status.success() {
+                return true;
+            }
+            if std::env::var_os("VYANE_REQUIRE_WIN_JUNCTION").is_some() {
+                panic!(
+                    "mklink /J failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            false
+        }
+
+        let tricky = r#"a" & echo PWNED | %PATH% ^"#;
+
+        // 1. `node.exe` itself is an NTFS junction reparse point.
+        let dir1 = tempfile::tempdir().unwrap();
+        let target1 = tempfile::tempdir().unwrap();
+        fs::write(dir1.path().join("cursor-agent.cmd"), SAMPLE_CURSOR_TOP_CMD).unwrap();
+        let (node1, _) = install_cursor_version(dir1.path(), "2026.12.04-3564be9");
+        fs::remove_file(&node1).unwrap();
+        if !try_make_junction(&node1, target1.path()) {
+            return;
+        }
+        let res1 = resolve_launch(&[
+            dir1.path()
+                .join("cursor-agent.cmd")
+                .to_string_lossy()
+                .into_owned(),
+            tricky.to_owned(),
+        ]);
+        let _ = fs::remove_dir(&node1);
+        assert!(res1.is_err(), "junction at node.exe must be refused");
+
+        // 2. `versions\<selected>` is an NTFS junction pointing to an external
+        //    directory containing valid `node.exe` + `index.js` (even when an
+        //    older valid real version directory also exists).
+        let dir2 = tempfile::tempdir().unwrap();
+        let outside2 = tempfile::tempdir().unwrap();
+        fs::write(outside2.path().join("node.exe"), b"MZ-outside-node").unwrap();
+        fs::write(outside2.path().join("index.js"), b"// outside index").unwrap();
+        fs::write(dir2.path().join("cursor-agent.cmd"), SAMPLE_CURSOR_TOP_CMD).unwrap();
+        install_cursor_version(dir2.path(), "2026.10.01-1111111");
+        let junc_ver = dir2.path().join("versions").join("2026.12.04-3564be9");
+        assert!(try_make_junction(&junc_ver, outside2.path()));
+        let res2 = resolve_launch(&[
+            dir2.path()
+                .join("cursor-agent.cmd")
+                .to_string_lossy()
+                .into_owned(),
+            tricky.to_owned(),
+        ]);
+        let _ = fs::remove_dir(&junc_ver);
+        assert!(
+            res2.is_err(),
+            "junction version directory must fail closed rather than escaping or falling back"
+        );
+
+        // 3. `versions` itself is an NTFS junction.
+        let dir3 = tempfile::tempdir().unwrap();
+        let outside_versions = tempfile::tempdir().unwrap();
+        let ext_ver = outside_versions.path().join("2026.12.04-3564be9");
+        fs::create_dir_all(&ext_ver).unwrap();
+        fs::write(ext_ver.join("node.exe"), b"MZ-outside-node").unwrap();
+        fs::write(ext_ver.join("index.js"), b"// outside index").unwrap();
+        fs::write(dir3.path().join("cursor-agent.cmd"), SAMPLE_CURSOR_TOP_CMD).unwrap();
+        let junc_versions = dir3.path().join("versions");
+        assert!(try_make_junction(&junc_versions, outside_versions.path()));
+        let res3 = resolve_launch(&[
+            dir3.path()
+                .join("cursor-agent.cmd")
+                .to_string_lossy()
+                .into_owned(),
+            tricky.to_owned(),
+        ]);
+        let _ = fs::remove_dir(&junc_versions);
+        assert!(res3.is_err(), "junction versions directory must be refused");
     }
 }

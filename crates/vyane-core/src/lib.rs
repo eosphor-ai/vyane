@@ -63,8 +63,9 @@ pub use attachments::{
     MAX_ATTACHMENT_BYTES, delivery_body, validate_upload,
 };
 pub use binaries::{
-    UnsafeBatchLaunchError, cmd_shim_target, has_path_separator, is_executable_file, launch_argv,
-    resolve_executable_path, which,
+    LaunchKind, LaunchPlan, UnsafeBatchLaunchError, cmd_shim_target, has_path_separator,
+    is_executable_file, launch_argv, resolve_executable_path, resolve_launch,
+    resolve_launch_with_options, resolve_launch_with_path, which,
 };
 pub use chat::{ChatMessage, ChatOutcome, ChatRequest, Role, StreamEvent};
 pub use cost::{ModelTokenRate, estimate_configured_cost};
@@ -100,8 +101,8 @@ pub use receipt::{
     ReviewFindingDisposition, RiskClass, RouteConfig, TaskCase,
 };
 pub use run::{
-    Attempt, AttemptOutcome, MAX_EFFECTIVE_MODEL_CHARS, RunQuery, RunRecord, RunStatus, Usage,
-    bounded_effective_model,
+    APPLIED_EFFORT_LABEL, Attempt, AttemptOutcome, MAX_EFFECTIVE_MODEL_CHARS, RunQuery, RunRecord,
+    RunStatus, Usage, bounded_effective_model,
 };
 pub use securefile::{
     IS_WINDOWS, LinkStat, OpenFlags, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, PinnedDirectory,
@@ -117,7 +118,7 @@ pub use session_handle::{ResumeHandleError, assert_resume_handle};
 pub use target::{
     ALL_CLI_HARNESSES, AdapterTransport, AuthMaterial, AuthStyle, BoundTarget,
     EXPLICIT_ONLY_HARNESSES, EffortSupport, Endpoint, HarnessCapabilities, HarnessKind, ModelId,
-    Protocol, ProviderId, Sandbox, Secret, Target,
+    Protocol, ProviderId, Sandbox, Secret, Target, base_url_is_endpoint_override,
 };
 pub use task::{
     Effort, GenParams, HarnessLifecycleEvent, HarnessLifecycleReporter, HarnessSpawnAuthority,

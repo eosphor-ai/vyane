@@ -72,10 +72,51 @@ fn fits_reference(value: &str) -> bool {
     !value.is_empty() && value.len() <= MAX_REFERENCE_BYTES && !value.contains('\0')
 }
 
+/// Record the terminal run of an execution whose own process was lost before
+/// it appended one, for example a killed detached worker.
+///
+/// The record is appended to the live run ledger only when no record with the
+/// same `run_id` is there yet; the check and the append share the ledger lock,
+/// so concurrent and repeated reconcilers leave one line. A newly appended
+/// record is projected onto the dispatch EventLog stream like a kernel append
+/// (that projection is best effort, as it is for the kernel). Returns whether
+/// this call appended the record. Blocking file I/O.
+pub fn record_lost_run(
+    paths: &crate::config::StoragePaths,
+    record: &RunRecord,
+) -> vyane_core::Result<bool> {
+    let appended = JsonlLedger::new(&paths.ledger_path).append_if_run_absent_blocking(record)?;
+    if appended {
+        let events = EventLog::new(paths.event_log_dir());
+        if let Err(error) = events.append_sync(
+            DISPATCH_EVENT_STREAM,
+            terminal_dispatch_event(record),
+            EventDurability::Durable,
+        ) {
+            tracing::warn!(
+                error = error.as_str(),
+                "dispatch terminal event append failed"
+            );
+        }
+    }
+    Ok(appended)
+}
+
 async fn append_terminal_dispatch(
     events: &EventLog,
     record: &RunRecord,
 ) -> Result<(), EventLogError> {
+    events
+        .append(
+            DISPATCH_EVENT_STREAM,
+            terminal_dispatch_event(record),
+            EventDurability::Durable,
+        )
+        .await
+        .map(|_| ())
+}
+
+fn terminal_dispatch_event(record: &RunRecord) -> NewEvent {
     let mut payload = BTreeMap::new();
     payload.insert(
         "run_id".to_string(),
@@ -96,10 +137,7 @@ async fn append_terminal_dispatch(
         event.correlation_id = Some(record.run_id.clone());
     }
     event.payload = payload;
-    events
-        .append(DISPATCH_EVENT_STREAM, event, EventDurability::Durable)
-        .await
-        .map(|_| ())
+    event
 }
 
 const TERMINAL_READ_PAGE_LIMIT: usize = 256;

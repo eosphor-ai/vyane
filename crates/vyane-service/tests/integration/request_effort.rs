@@ -206,7 +206,19 @@ async fn single_named_harness_target_refuses_an_unmappable_level_before_any_exec
             .unwrap_or_else(|| panic!("{target}: {error:#}"));
         assert_eq!(
             refusal.message(),
-            harness.unsupported_effort_message(effort)
+            harness.unsupported_request_effort_message(effort)
+        );
+        // An explicit request level is not a profile setting: the remedy
+        // points at the request.
+        assert!(
+            !refusal.message().contains("profile"),
+            "{}",
+            refusal.message()
+        );
+        assert!(
+            refusal.message().contains("request"),
+            "{}",
+            refusal.message()
         );
         assert!(!refusal.message().contains('/'), "{}", refusal.message());
     }
@@ -260,6 +272,66 @@ async fn failover_chains_pass_the_request_level_to_kernel_admission() {
         .await
         .unwrap();
     assert_eq!(built(&recorded), [("cursor-model".to_owned(), None)]);
+}
+
+/// The run record names the effort level the leg that ran actually used:
+/// the request level over the profile default, the profile default without a
+/// request level, and nothing when admission dropped the level for a harness
+/// that maps no effort or no level applied at all. A caller cannot forge it.
+#[tokio::test]
+async fn run_record_names_the_effort_applied_to_the_leg_that_ran() {
+    let dir = tempfile::tempdir().unwrap();
+    let (service, _recorded) = recording_service(dir.path());
+    let applied = |outcome: &vyane_kernel::DispatchOutcome| {
+        outcome
+            .record
+            .labels
+            .get(vyane_core::APPLIED_EFFORT_LABEL)
+            .cloned()
+    };
+
+    for (target, effort, expected) in [
+        ("chat", Some(Effort::High), Some("high")),
+        ("chat", None, Some("low")),
+        ("chat-b", None, None),
+        ("codex", Some(Effort::Xhigh), Some("xhigh")),
+        // Dropped by kernel admission: cursor-cli maps no effort.
+        ("cursor-then-chat", Some(Effort::High), None),
+    ] {
+        let outcome = service
+            .dispatch(dispatch(target, effort, &[]), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            applied(&outcome).as_deref(),
+            expected,
+            "{target} with {effort:?}: {:?}",
+            outcome.record.labels
+        );
+        let stored = JsonlLedger::new(dir.path().join("data").join("ledger.jsonl"))
+            .query(vyane_core::RunQuery::default())
+            .await
+            .unwrap();
+        let stored = stored
+            .iter()
+            .find(|record| record.run_id == outcome.record.run_id)
+            .expect("ledger record");
+        assert_eq!(
+            stored
+                .labels
+                .get(vyane_core::APPLIED_EFFORT_LABEL)
+                .map(String::as_str),
+            expected
+        );
+    }
+
+    let forged = service
+        .dispatch(
+            dispatch("chat-b", None, &["routing.applied_effort=max"]),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(forged.is_err(), "a reserved routing label was accepted");
 }
 
 #[tokio::test]

@@ -572,8 +572,18 @@ impl TempPath {
         &self.path
     }
 
+    /// Atomically rename the temporary file over `destination`.
+    ///
+    /// `std::fs::rename` uses POSIX rename semantics on Windows, so a reader
+    /// that holds `destination` open with delete sharing (the default for
+    /// Rust and most tools) does not block it. A holder without delete
+    /// sharing, such as an antivirus or indexing scan of the previous
+    /// journal, makes it fail with `ERROR_ACCESS_DENIED` or
+    /// `ERROR_SHARING_VIOLATION`; [`rename_retrying_transient_holds`] then
+    /// falls back to the classic replace, which retries exactly those errors
+    /// for about one second. POSIX is a plain `rename`.
     fn replace(mut self, destination: &Path) -> std::io::Result<()> {
-        std::fs::rename(self.path(), destination)?;
+        rename_retrying_transient_holds(self.path(), destination)?;
         self.committed = true;
         Ok(())
     }
@@ -596,6 +606,42 @@ impl Drop for TempPath {
         if !self.committed {
             let _ = std::fs::remove_file(&self.path);
         }
+    }
+}
+
+#[cfg(not(windows))]
+fn rename_retrying_transient_holds(source: &Path, destination: &Path) -> std::io::Result<()> {
+    std::fs::rename(source, destination)
+}
+
+/// `std::fs::rename` first, then the retrying classic replace.
+///
+/// The POSIX-semantics rename succeeds at once when `destination` is held
+/// open with delete sharing, however long the reader keeps it. When it
+/// reports `ERROR_ACCESS_DENIED` or `ERROR_SHARING_VIOLATION` (a holder
+/// without delete sharing, such as an antivirus or indexing scan) and
+/// `source` still exists, fall back to [`vyane_core::securefile::replace`],
+/// which retries exactly those errors for about one second. Every other
+/// error is returned at once.
+#[cfg(windows)]
+fn rename_retrying_transient_holds(source: &Path, destination: &Path) -> std::io::Result<()> {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+
+    match std::fs::rename(source, destination) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+            ) && std::fs::symlink_metadata(source).is_ok() =>
+        {
+            vyane_core::securefile::replace(source, destination).map_err(|error| match error {
+                vyane_core::securefile::SecureFileError::Io { source, .. } => source,
+                other => std::io::Error::other(other),
+            })
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -991,6 +1037,146 @@ mod tests {
             name.starts_with('.') && name.ends_with(".tmp")
         });
         assert!(!has_temp);
+    }
+
+    /// A scanner that briefly holds the previous journal open without delete
+    /// sharing (as antivirus and indexing services do right after a write)
+    /// makes a Windows replace fail with `ERROR_ACCESS_DENIED`. The update
+    /// waits that hold out instead of failing the workflow.
+    #[cfg(windows)]
+    #[test]
+    fn replace_waits_out_a_transient_hold_on_the_previous_journal() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 0x1;
+
+        let dir = TempDir::new().unwrap();
+        let journal_dir = dir.path().join("journals");
+        let mut journal = journal(ID_A);
+        write_journal_create_atomic(&journal_dir, &mut journal).unwrap();
+        let path = journal_path(&journal_dir, &journal.wf_run_id);
+
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(hold);
+        });
+
+        journal.workflow_name = "updated while held".into();
+        write_journal_atomic(&journal_dir, &mut journal).unwrap();
+        release.join().unwrap();
+        assert_eq!(
+            read_journal_for_id(&journal_dir, &journal.wf_run_id)
+                .unwrap()
+                .workflow_name,
+            "updated while held"
+        );
+    }
+
+    /// An on-access scanner can hold a freshly published journal without
+    /// delete sharing for longer than the replace retry window. Outside the
+    /// test suite, a standalone loop of the same create, fsync, close and
+    /// rename steps saw such holds last 0.3 s to 1.2 s; inside the parallel
+    /// suite they reached past 10 s. The holder is a kernel-mode opener:
+    /// `FileProcessIdsUsingFileInformation` lists only process 0 on the
+    /// destination, never the writing process or another user process.
+    /// While the hold lasts, neither the POSIX-semantics rename nor
+    /// `MoveFileExW` can replace the name; both fail with
+    /// `ERROR_ACCESS_DENIED`. This test stands in for that holder with a
+    /// user-mode handle held for 1.5 s.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "fails today: the replace retry window is about 1 s, shorter \
+                than observed scanner holds; how long to wait is undecided"]
+    fn replace_waits_out_a_hold_longer_than_one_second() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 0x1;
+        const FILE_SHARE_WRITE: u32 = 0x2;
+
+        let dir = TempDir::new().unwrap();
+        let journal_dir = dir.path().join("journals");
+        let mut journal = journal(ID_A);
+        write_journal_create_atomic(&journal_dir, &mut journal).unwrap();
+        let path = journal_path(&journal_dir, &journal.wf_run_id);
+
+        let hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            drop(hold);
+        });
+
+        journal.workflow_name = "updated after a long hold".into();
+        let result = write_journal_atomic(&journal_dir, &mut journal);
+        release.join().unwrap();
+        result.unwrap();
+        assert_eq!(
+            read_journal_for_id(&journal_dir, &journal.wf_run_id)
+                .unwrap()
+                .workflow_name,
+            "updated after a long hold"
+        );
+    }
+
+    /// A reader that opens the previous journal the default Rust way (read,
+    /// write and delete sharing) and keeps it open longer than any retry
+    /// window must not block an update: a POSIX-semantics rename replaces a
+    /// file held with delete sharing immediately.
+    #[cfg(windows)]
+    #[test]
+    fn replace_succeeds_while_a_delete_sharing_reader_holds_the_previous_journal() {
+        let dir = TempDir::new().unwrap();
+        let journal_dir = dir.path().join("journals");
+        let mut journal = journal(ID_A);
+        write_journal_create_atomic(&journal_dir, &mut journal).unwrap();
+        let path = journal_path(&journal_dir, &journal.wf_run_id);
+
+        let hold = std::fs::File::open(&path).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(2500));
+            drop(hold);
+        });
+
+        journal.workflow_name = "updated while read".into();
+        let result = write_journal_atomic(&journal_dir, &mut journal);
+        let reader_still_open = !release.is_finished();
+        release.join().unwrap();
+        result.unwrap();
+        assert!(reader_still_open, "the update waited for the reader");
+        assert_eq!(
+            read_journal_for_id(&journal_dir, &journal.wf_run_id)
+                .unwrap()
+                .workflow_name,
+            "updated while read"
+        );
+    }
+
+    #[test]
+    fn replace_publishes_the_complete_journal_and_leaves_no_temporary_file() {
+        let dir = TempDir::new().unwrap();
+        let journal_dir = dir.path().join("journals");
+        let mut journal = journal(ID_A);
+        write_journal_create_atomic(&journal_dir, &mut journal).unwrap();
+
+        journal.workflow_name = "replaced".into();
+        write_journal_atomic(&journal_dir, &mut journal).unwrap();
+
+        let path = journal_path(&journal_dir, &journal.wf_run_id);
+        let stored: WorkflowJournal =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored.workflow_name, "replaced");
+        assert_eq!(stored.wf_run_id, journal.wf_run_id);
+        let names: Vec<_> = std::fs::read_dir(&journal_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![path.file_name().unwrap().to_os_string()]);
     }
 
     #[test]

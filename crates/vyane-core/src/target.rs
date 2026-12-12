@@ -339,8 +339,36 @@ impl HarnessKind {
     /// remedy.
     #[must_use]
     pub fn unsupported_effort_message(&self, effort: Effort) -> String {
+        format!(
+            "harness `{self}` does not support effort `{effort}` (supported levels: {}); \
+             choose a supported level or remove `effort` from the profile params",
+            self.supported_effort_levels()
+        )
+    }
+
+    /// Error text for refusing an effort level that was chosen explicitly for
+    /// one request (CLI `--effort`, MCP or REST `effort`) rather than taken
+    /// from profile params.
+    ///
+    /// Names the harness, the requested level and the levels it maps, and
+    /// tells the caller to change the request: there is no profile setting to
+    /// remove.
+    #[must_use]
+    pub fn unsupported_request_effort_message(&self, effort: Effort) -> String {
+        let remedy = if self.capabilities().supported_efforts.is_empty() {
+            "send the request without an effort level"
+        } else {
+            "choose a supported level for this request"
+        };
+        format!(
+            "harness `{self}` does not support effort `{effort}` (supported levels: {}); {remedy}",
+            self.supported_effort_levels()
+        )
+    }
+
+    fn supported_effort_levels(&self) -> String {
         let supported = self.capabilities().supported_efforts;
-        let levels = if supported.is_empty() {
+        if supported.is_empty() {
             "none; it maps no effort level".to_string()
         } else {
             supported
@@ -348,11 +376,7 @@ impl HarnessKind {
                 .map(Effort::as_str)
                 .collect::<Vec<_>>()
                 .join(", ")
-        };
-        format!(
-            "harness `{self}` does not support effort `{effort}` (supported levels: {levels}); \
-             choose a supported level or remove `effort` from the profile params"
-        )
+        }
     }
 
     /// Warning text for dropping `effort` on a harness that maps no effort.
@@ -579,12 +603,32 @@ pub struct AuthMaterial {
     pub secret: Secret,
 }
 
+/// Whether `base_url` overrides the endpoint a harness or client would use.
+///
+/// An empty string and a whitespace-only string, including one that is only
+/// a tab or a newline, are not overrides. A URL that still has a host after
+/// surrounding spaces is an override. This does not trim or rewrite the
+/// stored value.
+#[must_use]
+pub fn base_url_is_endpoint_override(base_url: &str) -> bool {
+    !base_url.trim().is_empty()
+}
+
 /// A reachable endpoint: base URL plus optional credential.
 #[derive(Debug, Clone)]
 pub struct Endpoint {
     pub base_url: String,
     /// `None` = the harness authenticates natively (its own login/subscription).
     pub auth: Option<AuthMaterial>,
+}
+
+impl Endpoint {
+    /// Whether [`Self::base_url`] overrides the endpoint a harness or client
+    /// would use. See [`base_url_is_endpoint_override`].
+    #[must_use]
+    pub fn has_base_url_override(&self) -> bool {
+        base_url_is_endpoint_override(&self.base_url)
+    }
 }
 
 /// Everything the kernel needs to execute against one target:
@@ -603,6 +647,33 @@ pub struct BoundTarget {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_url_override_ignores_whitespace_only_values() {
+        for blank in ["", "   ", "\t", "\n", " \t\n ", "\r\n"] {
+            assert!(
+                !base_url_is_endpoint_override(blank),
+                "{blank:?} is not an endpoint override"
+            );
+            let endpoint = Endpoint {
+                base_url: blank.into(),
+                auth: None,
+            };
+            assert!(!endpoint.has_base_url_override(), "{blank:?}");
+        }
+        for override_url in ["https://relay.example/v1", " https://relay.example/v1 "] {
+            assert!(
+                base_url_is_endpoint_override(override_url),
+                "{override_url:?}"
+            );
+            let endpoint = Endpoint {
+                base_url: override_url.into(),
+                auth: None,
+            };
+            assert!(endpoint.has_base_url_override(), "{override_url:?}");
+            assert_eq!(endpoint.base_url, override_url);
+        }
+    }
 
     #[test]
     fn secret_debug_is_redacted() {
@@ -880,6 +951,17 @@ mod tests {
             codex.unsupported_effort_message(Effort::Max),
             "harness `codex-cli` does not support effort `max` (supported levels: low, medium, \
              high, xhigh); choose a supported level or remove `effort` from the profile params"
+        );
+        // A level chosen for one request points at the request, not the profile.
+        assert_eq!(
+            codex.unsupported_request_effort_message(Effort::Max),
+            "harness `codex-cli` does not support effort `max` (supported levels: low, medium, \
+             high, xhigh); choose a supported level for this request"
+        );
+        assert_eq!(
+            HarnessKind::from("cursor-cli").unsupported_request_effort_message(Effort::High),
+            "harness `cursor-cli` does not support effort `high` (supported levels: none; it \
+             maps no effort level); send the request without an effort level"
         );
         let unmapped = HarnessKind::from("kimi-code").unsupported_effort_message(Effort::High);
         assert!(unmapped.contains("`kimi-code`"), "{unmapped}");

@@ -14,6 +14,8 @@ pub struct RunCounts {
     pub error: usize,
     pub timeout: usize,
     pub cancelled: usize,
+    /// Runs whose executing process was lost before it recorded an outcome.
+    pub interrupted: usize,
 }
 
 impl RunCounts {
@@ -37,6 +39,7 @@ impl RunCounts {
             RunStatus::Error => self.error += 1,
             RunStatus::Timeout => self.timeout += 1,
             RunStatus::Cancelled => self.cancelled += 1,
+            RunStatus::Interrupted => self.interrupted += 1,
         }
     }
 }
@@ -46,12 +49,20 @@ impl Serialize for RunCounts {
     where
         S: Serializer,
     {
-        let mut fields = serializer.serialize_struct("RunCounts", 6)?;
+        let fields_len = if self.interrupted == 0 { 6 } else { 7 };
+        let mut fields = serializer.serialize_struct("RunCounts", fields_len)?;
         fields.serialize_field("total", &self.total)?;
         fields.serialize_field("success", &self.success)?;
         fields.serialize_field("error", &self.error)?;
         fields.serialize_field("timeout", &self.timeout)?;
         fields.serialize_field("cancelled", &self.cancelled)?;
+        // Present only when non-zero, so stats over ledgers that hold no
+        // interrupted run keep their established shape.
+        if self.interrupted == 0 {
+            fields.skip_field("interrupted")?;
+        } else {
+            fields.serialize_field("interrupted", &self.interrupted)?;
+        }
         fields.serialize_field("success_rate", &self.success_rate())?;
         fields.end()
     }
@@ -293,6 +304,22 @@ impl HistoryStats {
 #[cfg(test)]
 mod duration_tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn interrupted_runs_are_counted_and_serialized_only_when_present() {
+        let mut counts = RunCounts::default();
+        counts.record(RunStatus::Success);
+        let plain = serde_json::to_value(&counts).unwrap();
+        assert!(plain.get("interrupted").is_none(), "{plain}");
+
+        counts.record(RunStatus::Interrupted);
+        assert_eq!(counts.total, 2);
+        assert_eq!(counts.interrupted, 1);
+        let with_lost = serde_json::to_value(&counts).unwrap();
+        assert_eq!(with_lost["interrupted"], 1);
+        assert_eq!(with_lost["success_rate"], 50.0);
+    }
 
     #[test]
     #[allow(clippy::unwrap_used)]

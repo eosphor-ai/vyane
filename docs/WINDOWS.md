@@ -96,7 +96,14 @@ CLI contracts. The platform split in source is:
   with `CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP` and its final
   environment, with null stdin (or piped stdin when the harness delivers its
   prompt on stdin), and is assigned to its kill-on-close
-  `JobObject` while suspended, so no descendant can start outside the job.
+  `JobObject` while suspended, so every process the leader or its
+  descendants create directly (`CreateProcess` and the APIs built on it)
+  starts inside the job. Processes started on their behalf by another
+  process are not: a process launched through WMI (`Win32_Process.Create`),
+  the Task Scheduler, a service, or an out-of-process COM server is a child
+  of that broker, is outside the job, and survives cancellation and the
+  worker's death. The job is containment for the ordinary process tree, not
+  a sandbox.
   `Started { pid, pgid: pid }` is then reported synchronously; the detached
   worker records the leader's `windows:<boot id>:<creation FILETIME>` birth
   fingerprint in its private `harness-controller.json`. Only after that
@@ -104,7 +111,16 @@ CLI contracts. The platform split in source is:
   rechecked, is the leader resumed (`vyane_core::proc::resume_suspended_process`,
   `NtResumeProcess`). A failed `Started` report, a missing job, or a refused
   release terminates the still-suspended job and reaps the leader before it
-  has executed any of its own code. Differences from Unix: there is no
+  has executed any of its own code. One window remains: the leader is
+  created suspended and assigned to the job by a second call, so a worker
+  that is hard-killed (or loses power) between those two calls leaves a
+  suspended leader outside any job. It never runs its own code, but nothing
+  records or reaps it; it stays until it is terminated by hand or the host
+  restarts. Creating the leader directly inside the job
+  (`PROC_THREAD_ATTRIBUTE_JOB_LIST`) would close the window, but
+  `std::process::Command` exposes no stable way to pass that attribute at
+  the supported Rust version, and replacing the spawn with a hand-written
+  `CreateProcessW` is not done here. Differences from Unix: there is no
   persistent sentinel, so the recorded identity is the real CLI leader (or the
   program a `.cmd` shim resolves to); the leader may exit while descendants
   remain in the job, which the worker then terminates. A separate
@@ -138,9 +154,17 @@ CLI contracts. The platform split in source is:
   terminates the recorded leader only when its birth fingerprint still
   matches, and a worker that died or was terminated has already taken the
   harness tree with it. After a worker crash, `task cancel` clears a sidecar
-  whose leader is gone and records `worker_lost`; a sidecar whose pid now
-  belongs to a process with another creation time is refused (nonzero exit,
-  nothing terminated, the row stays controllable). A legacy status file is
+  whose leader is gone and records `worker_lost` (plus the one `interrupted`
+  run record described in the CLI guide); a sidecar whose pid now belongs to
+  a process with another creation time is refused (nonzero exit, nothing
+  terminated, the row stays controllable). This holds after a reboot too:
+  the boot id in the fingerprint differs, so a reused pid never matches.
+  Such a sidecar is never signalled, and the row stays `running`
+  (`task status` and `task list` keep it, `task cancel` exits nonzero) until
+  the unrelated process holding that pid exits; the next read or cancel then
+  settles it `worker_lost`. That is safe by design: nothing is terminated on
+  a pid Vyane cannot prove it started, although a dead worker (kill-on-close)
+  or a changed boot id already proves the original harness tree is gone. A legacy status file is
   checked with `verify_identity` (start time, not a birth fingerprint) and is
   not terminated on Windows: off Unix, `signal_group` and `signal_process`
   are empty and do not deliver a signal. Unlike Unix, a `cancelling` row
@@ -243,6 +267,48 @@ CLI contracts. The platform split in source is:
   FAT/exFAT or some SMB shares.
 - `EnvPolicy` matches Windows variable names ASCII-case-insensitively. POSIX
   matching stays case-sensitive.
+- `CursorCliHarness` (still explicit-only behind `--allow-explicit-harness` and
+  excluded from default pools, `auto`, failover, and broadcast) launches Cursor
+  CLI directly without `cmd.exe` or `powershell.exe` when the raw
+  `cursor-agent.cmd` or `agent.cmd` file is at most 4 KiB and, after CRLF/LF
+  normalization and stripping blank and `REM`/`rem` lines, matches one of the
+  two built-in Cursor launcher templates line-for-line. Only `CursorCliHarness`
+  (and the `cursor-cli` entry in `vyane_harness::probe_harness`, or explicit
+  `vyane_harness::probe_binary_with(..., true)`) enables this
+  `vyane_core::binaries::resolve_launch` vendor-launcher path; every other CLI
+  harness (built-in adapters and `GenericCliHarness`) probes with
+  `allow_vendor_launcher = false` (reporting `available: false`,
+  `reason: "batch_wrapper_refused"` when pointed at `cursor-agent` or `agent`)
+  and, like `vyane-goal` `cmd:` acceptance commands, dispatches through generic
+  `vyane_core::binaries::launch_argv`, which never unwraps vendor launchers and
+  retains standard unwrappable-batch rules. When matched for `cursor-cli`,
+  `resolve_launch_with_path` resolves `<launcher-dir>\node.exe` + `index.js` or
+  the unique latest `<launcher-dir>\versions\<version>\node.exe` + `index.js`:
+  it matches `cursor-agent.ps1`'s version regex with ASCII case-insensitive hex
+  commit hashes, orders primarily by `Parse-VersionString`'s date-only
+  `YYYYMMDD` key, adds an `HH-MM-SS` tie-breaker on top of `ps1`'s date key to
+  pick the newer (maximum `HHMMSS`) build when every candidate at the maximum
+  date carries a `YYYY.MM.DD-HH-MM-SS-<commit>` timestamp with a unique latest
+  `HHMMSS`, classifies `versions\` entries on Windows via `DirEntry::metadata()`
+  from directory enumeration data without an extra per-entry `stat` syscall
+  (failing closed if directory iteration or metadata classification fails, or if
+  the enumerated latest version directory disappears before target validation,
+  rather than skipping it and falling back to an older version; if a concurrent
+  update removes a newer directory before enumeration sees it, only the versions
+  still present during enumeration can be considered, which could select an
+  older complete version), and refuses directories, disguised interpreters, and
+  symlinks/junctions. It then prepends `<index.js>` ahead of the adapter flags
+  and injects `CURSOR_INVOKED_AS` through `EnvPolicy` (`NODE_COMPILE_CACHE` is
+  not synthesized). `cursor-cli` probes report `reason: "vendor_launcher"`
+  (`available: true`), keeping paths omitted unless `--show-paths` is passed.
+  `versions\promote-staged.cmd` is intentionally not executed, so staged Cursor
+  self-updates are not promoted when Vyane probes or launches Cursor CLI. If a
+  future Cursor update changes the `.cmd` launcher text, or if the installation
+  directory cannot resolve a unique valid target (for example an empty or
+  mid-update `versions\` tree with no complete version, indistinguishable
+  maximum-date versions without a unique `HH-MM-SS` winner, missing `node.exe` /
+  `index.js`, or a reparse point), vendor resolution fails closed and probing
+  safely reports `batch_wrapper_refused`.
 - `vyane liveness sandbox-orphans` reads a procfs tree. Without an explicit
   `--proc-root` on a non-Linux host, `scan_codex_sandbox_orphans` returns
   `proc_unavailable`. It does not list or stop Windows job descendants.
