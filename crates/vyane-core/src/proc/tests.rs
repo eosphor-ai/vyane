@@ -536,6 +536,20 @@ fn empty_job_object_opens_and_closes() {
     assert!(job.active_processes().is_err());
 }
 
+/// A child this process assigned to its own job is reported as held; a child
+/// that only inherited the launcher's job (if any) is not.
+#[cfg(windows)]
+#[test]
+fn held_job_membership_tells_an_assigned_child_from_an_inherited_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (program, args) = sleeper();
+    let contained = Reap::contained(program, args, dir.path()).unwrap();
+    let uncontained = Reap::new(uncontained_sleeper(dir.path()));
+    assert!(super::process_in_held_job(contained.process.id()).unwrap());
+    assert!(!super::process_in_held_job(uncontained.process.id()).unwrap());
+    assert!(!super::process_in_held_job(std::process::id()).unwrap());
+}
+
 #[cfg(windows)]
 #[test]
 fn dropping_the_job_kills_the_child() {

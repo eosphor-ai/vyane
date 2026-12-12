@@ -339,8 +339,36 @@ impl HarnessKind {
     /// remedy.
     #[must_use]
     pub fn unsupported_effort_message(&self, effort: Effort) -> String {
+        format!(
+            "harness `{self}` does not support effort `{effort}` (supported levels: {}); \
+             choose a supported level or remove `effort` from the profile params",
+            self.supported_effort_levels()
+        )
+    }
+
+    /// Error text for refusing an effort level that was chosen explicitly for
+    /// one request (CLI `--effort`, MCP or REST `effort`) rather than taken
+    /// from profile params.
+    ///
+    /// Names the harness, the requested level and the levels it maps, and
+    /// tells the caller to change the request: there is no profile setting to
+    /// remove.
+    #[must_use]
+    pub fn unsupported_request_effort_message(&self, effort: Effort) -> String {
+        let remedy = if self.capabilities().supported_efforts.is_empty() {
+            "send the request without an effort level"
+        } else {
+            "choose a supported level for this request"
+        };
+        format!(
+            "harness `{self}` does not support effort `{effort}` (supported levels: {}); {remedy}",
+            self.supported_effort_levels()
+        )
+    }
+
+    fn supported_effort_levels(&self) -> String {
         let supported = self.capabilities().supported_efforts;
-        let levels = if supported.is_empty() {
+        if supported.is_empty() {
             "none; it maps no effort level".to_string()
         } else {
             supported
@@ -348,11 +376,7 @@ impl HarnessKind {
                 .map(Effort::as_str)
                 .collect::<Vec<_>>()
                 .join(", ")
-        };
-        format!(
-            "harness `{self}` does not support effort `{effort}` (supported levels: {levels}); \
-             choose a supported level or remove `effort` from the profile params"
-        )
+        }
     }
 
     /// Warning text for dropping `effort` on a harness that maps no effort.
@@ -880,6 +904,17 @@ mod tests {
             codex.unsupported_effort_message(Effort::Max),
             "harness `codex-cli` does not support effort `max` (supported levels: low, medium, \
              high, xhigh); choose a supported level or remove `effort` from the profile params"
+        );
+        // A level chosen for one request points at the request, not the profile.
+        assert_eq!(
+            codex.unsupported_request_effort_message(Effort::Max),
+            "harness `codex-cli` does not support effort `max` (supported levels: low, medium, \
+             high, xhigh); choose a supported level for this request"
+        );
+        assert_eq!(
+            HarnessKind::from("cursor-cli").unsupported_request_effort_message(Effort::High),
+            "harness `cursor-cli` does not support effort `high` (supported levels: none; it \
+             maps no effort level); send the request without an effort level"
         );
         let unmapped = HarnessKind::from("kimi-code").unsupported_effort_message(Effort::High);
         assert!(unmapped.contains("`kimi-code`"), "{unmapped}");

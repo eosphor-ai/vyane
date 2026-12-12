@@ -100,8 +100,8 @@ pub use receipt::{
     ReviewFindingDisposition, RiskClass, RouteConfig, TaskCase,
 };
 pub use run::{
-    Attempt, AttemptOutcome, MAX_EFFECTIVE_MODEL_CHARS, RunQuery, RunRecord, RunStatus, Usage,
-    bounded_effective_model,
+    APPLIED_EFFORT_LABEL, Attempt, AttemptOutcome, MAX_EFFECTIVE_MODEL_CHARS, RunQuery, RunRecord,
+    RunStatus, Usage, bounded_effective_model,
 };
 pub use securefile::{
     IS_WINDOWS, LinkStat, OpenFlags, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, PinnedDirectory,

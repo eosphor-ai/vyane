@@ -1408,7 +1408,7 @@ const fn core_sandbox(value: TakeoverSandbox) -> Sandbox {
 const fn takeover_run_status(value: RunStatus) -> TakeoverRunStatus {
     match value {
         RunStatus::Success => TakeoverRunStatus::Success,
-        RunStatus::Error => TakeoverRunStatus::Error,
+        RunStatus::Error | RunStatus::Interrupted => TakeoverRunStatus::Error,
         RunStatus::Timeout => TakeoverRunStatus::Timeout,
         RunStatus::Cancelled => TakeoverRunStatus::Cancelled,
     }

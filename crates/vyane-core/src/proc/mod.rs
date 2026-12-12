@@ -54,7 +54,7 @@ use std::sync::OnceLock;
 #[cfg(windows)]
 #[allow(
     unsafe_code,
-    reason = "Win32 job, process (including resuming a child created suspended), handle-inheritance, registry, and console calls have no safe wrapper in this workspace. POSIX passthrough and the decision helpers stay in this module."
+    reason = "Win32 job (including the read-only job-membership query), process (including resuming a child created suspended), handle-inheritance, registry, and console calls have no safe wrapper in this workspace. POSIX passthrough and the decision helpers stay in this module."
 )]
 mod win;
 
@@ -908,6 +908,21 @@ pub fn resume_suspended_process(
     pid: u32,
 ) -> Result<(), ProcError> {
     win::resume_suspended(process, pid)
+}
+
+/// Whether `pid` is in a Job Object that this process holds a handle to and
+/// that does not itself contain this process.
+///
+/// A process started from a shell or service is often already in its
+/// launcher's job, and its children inherit that job, so "is the child in
+/// any job" cannot show that this process assigned it. This query answers the
+/// narrower question: a job this process created (or was handed) contains
+/// `pid` and does not contain the caller. It only observes; nothing is closed,
+/// changed or signalled. It is meant for tests and diagnostics that must prove
+/// containment at a given moment, not for process control. Windows-only.
+#[cfg(windows)]
+pub fn process_in_held_job(pid: u32) -> Result<bool, ProcError> {
+    win::in_held_job(i64::from(pid))
 }
 
 /// The job [`contain_process`] attached, if any.

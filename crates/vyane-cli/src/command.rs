@@ -42,8 +42,9 @@ use crate::task::proc::{
     signal_group, signal_verified_controller, verify_controller_identity, verify_identity,
 };
 use crate::task::store::{
-    HARNESS_CONTROLLER_SCHEMA, HarnessControllerFile, JobSpec, StatusFile, TargetSnapshot,
-    TaskPaths, TaskState, WORKER_ENVELOPE_SCHEMA, WorkerEnvelope, interpret_state, list_tasks,
+    HARNESS_CONTROLLER_SCHEMA, HarnessControllerFile, JobSpec, RUN_PLAN_SCHEMA, RunPlanFile,
+    StatusFile, TargetSnapshot, TaskPaths, TaskState, WORKER_ENVELOPE_SCHEMA, WorkerEnvelope,
+    interpret_state, list_tasks,
 };
 use crate::task::{LOCAL_TASK_OWNER, is_local_dispatch};
 
@@ -1360,6 +1361,9 @@ async fn run_worker(config_path: Option<PathBuf>, args: WorkerArgs) -> Result<Ex
                         )
                     );
                 }
+                // A returned error settles `failed`, never `worker_lost`, so
+                // the plan is never used for this task.
+                remove_run_plan_best_effort(&paths);
             } else {
                 // Read-only compatibility for pre-SQLite jobs. New tasks never
                 // write status.json.
@@ -1489,6 +1493,27 @@ async fn worker_body(
         paths.write_status(status)?;
     }
 
+    // A durable worker publishes the identity of the run it is about to
+    // execute. If it is lost before the kernel appends the run record, a
+    // reconciler that proves the loss appends that one record from this plan.
+    if durable {
+        let first = chain
+            .first()
+            .ok_or_else(|| anyhow!("admitted dispatch has an empty target chain"))?;
+        paths
+            .write_run_plan(&RunPlanFile {
+                schema: RUN_PLAN_SCHEMA,
+                run_id: prepared.execution_id().to_owned(),
+                started_at: chrono::Utc::now(),
+                sandbox: task.sandbox.into(),
+                target: first.target.clone(),
+                transport: first.transport,
+                session_id: task.session.as_ref().map(|s| s.as_str().to_owned()),
+                labels: task.labels.clone(),
+            })
+            .with_context(|| format!("publish run plan for {}", args.id))?;
+    }
+
     // From here, a failure still lands as a terminal `error` (invariant 2): the
     // `?` bubbles up to `run_worker`, which overwrites this `running` file.
     let outcome = runtime
@@ -1523,6 +1548,9 @@ async fn worker_body(
             worker_epoch,
             settlement_from_run(record.status, record.run_id.clone(), &persistence),
         )?;
+        // The kernel appended (or tried to append) this run's own record and
+        // the row is settled; the plan has nothing left to account for.
+        remove_run_plan_best_effort(paths);
     } else if let Some(mut final_status) = running {
         final_status.state = run_status_to_task_state(record.status);
         final_status.finished_at = Some(record.finished_at);
@@ -1537,6 +1565,18 @@ async fn worker_body(
     // stored result and returns 3 when the run succeeded and persistence is
     // incomplete, without classifying the model call as failed.
     Ok(exit_for_completed_dispatch(record.status, &persistence))
+}
+
+fn remove_run_plan_best_effort(paths: &TaskPaths) {
+    if let Err(error) = paths.remove_run_plan() {
+        eprintln!(
+            "{}",
+            crate::output::format_run_plan_cleanup_failed_line(
+                paths.run_plan().display(),
+                &format!("{error:#}")
+            )
+        );
+    }
 }
 
 fn detached_harness_reporter(paths: TaskPaths) -> HarnessLifecycleReporter {
@@ -1719,7 +1759,8 @@ fn settlement_from_run(
             ledger_run_id,
             persistence,
         },
-        RunStatus::Error => TaskSettlement::Failed {
+        // The kernel never returns `Interrupted`; only a reconciler records it.
+        RunStatus::Error | RunStatus::Interrupted => TaskSettlement::Failed {
             code: FailureCode::DispatchFailed,
             ledger_run_id,
             persistence,
@@ -1840,7 +1881,7 @@ async fn run_task_list(args: TaskListArgs) -> Result<ExitCode> {
         .collect();
     for record in &mut records {
         let paths = TaskPaths::new(&tasks_dir, &record.id);
-        *record = reconcile_detached_process(&store, &paths, record.clone())?;
+        *record = reconcile_detached_process(&store, &storage, &paths, record.clone())?;
     }
     let mut rows: Vec<TaskRow> = records.iter().map(TaskRow::from_record).collect();
     rows.extend(
@@ -1886,6 +1927,77 @@ fn list_all_local_tasks(store: &SqliteTaskStore) -> Result<Vec<TaskRecord>> {
 }
 
 pub(crate) fn reconcile_detached_process(
+    store: &SqliteTaskStore,
+    storage: &StoragePaths,
+    paths: &TaskPaths,
+    record: TaskRecord,
+) -> Result<TaskRecord> {
+    let reconciled = reconcile_detached_controller(store, paths, record)?;
+    account_lost_worker_run(storage, paths, &reconciled);
+    Ok(reconciled)
+}
+
+/// Stable `error` text of the run record appended for a lost worker.
+const LOST_WORKER_RUN_ERROR: &str = "worker_lost";
+
+/// A detached worker that is lost mid-run (killed, crashed, host restarted)
+/// never appends its run record, so `history` would not show the run. Once a
+/// reconciler has settled the task `interrupted` / `worker_lost`, append the
+/// one terminal record the kernel would have written, from the run plan the
+/// worker published before dispatching: same `run_id`, owner, digest, target,
+/// transport, sandbox, session and labels; status `interrupted`; no task text
+/// and no paths.
+///
+/// The ledger append is skipped when a record with that `run_id` already
+/// exists (the worker appended it before it died), and the check shares the
+/// ledger lock, so concurrent or repeated reconcilers leave exactly one record.
+/// The plan is removed once the record is accounted for; a failed attempt
+/// keeps it, and the next status, list or cancel retries. A missing plan means
+/// the worker was lost before any dispatch began, so there is no run to record.
+/// Failures are reported on stderr and never fail the read itself.
+fn account_lost_worker_run(storage: &StoragePaths, paths: &TaskPaths, record: &TaskRecord) {
+    if record.state != DurableTaskState::Interrupted
+        || record.failure_code != Some(FailureCode::WorkerLost)
+    {
+        return;
+    }
+    let accounted = (|| -> Result<()> {
+        let Some(plan) = paths.read_run_plan_optional()? else {
+            return Ok(());
+        };
+        let run = RunRecord {
+            run_id: plan.run_id,
+            owner: record.owner.clone(),
+            started_at: plan.started_at,
+            finished_at: record.finished_at.unwrap_or_else(chrono::Utc::now),
+            task_digest: record.task_digest.clone(),
+            task_preview: None,
+            workdir: None,
+            sandbox: plan.sandbox.into(),
+            target: plan.target,
+            transport: plan.transport,
+            attempts: Vec::new(),
+            status: RunStatus::Interrupted,
+            usage: None,
+            cost_usd: None,
+            session_id: plan.session_id,
+            output_chars: None,
+            error: Some(LOST_WORKER_RUN_ERROR.to_owned()),
+            effective_model: None,
+            labels: plan.labels,
+        };
+        vyane_service::record_lost_run(storage, &run)?;
+        paths.remove_run_plan()
+    })();
+    if let Err(error) = accounted {
+        eprintln!(
+            "{}",
+            crate::output::format_lost_run_record_failed_line(&record.id, &format!("{error:#}"))
+        );
+    }
+}
+
+fn reconcile_detached_controller(
     store: &SqliteTaskStore,
     paths: &TaskPaths,
     record: TaskRecord,
@@ -1988,7 +2100,7 @@ async fn run_task_status(args: TaskStatusArgs) -> Result<ExitCode> {
             );
             return Ok(ExitCode::from(1));
         }
-        let record = reconcile_detached_process(&store, &paths, record)?;
+        let record = reconcile_detached_process(&store, &storage, &paths, record)?;
         if args.output {
             return match paths.read_output() {
                 Some(text) => {
@@ -2097,7 +2209,13 @@ async fn run_task_cancel(args: TaskCancelArgs) -> Result<ExitCode> {
     let paths = TaskPaths::new(&tasks_dir, &args.id);
     let store = SqliteTaskStore::open(storage.task_metadata_db_path())?;
     if let Some(record) = store.get(LOCAL_TASK_OWNER, &args.id)? {
-        return run_durable_task_cancel(&args.id, &paths, &store, record).await;
+        let code = run_durable_task_cancel(&args.id, &paths, &store, record).await;
+        // Cancellation that found the worker already gone settles
+        // `worker_lost`; account for its run like a status read would.
+        if let Ok(Some(current)) = store.get(LOCAL_TASK_OWNER, &args.id) {
+            account_lost_worker_run(&storage, &paths, &current);
+        }
+        return code;
     }
 
     let status = match paths.read_status() {
@@ -3022,7 +3140,7 @@ fn task_from_job(job: &JobSpec) -> Result<TaskSpec> {
 fn run_status_to_task_state(status: RunStatus) -> TaskState {
     match status {
         RunStatus::Success => TaskState::Success,
-        RunStatus::Error => TaskState::Error,
+        RunStatus::Error | RunStatus::Interrupted => TaskState::Error,
         RunStatus::Timeout => TaskState::Timeout,
         RunStatus::Cancelled => TaskState::Cancelled,
     }
@@ -5034,7 +5152,13 @@ mod tests {
             assert!(!is_local_detached_dispatch(&record));
             let paths = TaskPaths::new(&directory.path().join("tasks"), &record.id);
             assert_eq!(
-                reconcile_detached_process(&store, &paths, record.clone()).unwrap(),
+                reconcile_detached_process(
+                    &store,
+                    &test_storage(directory.path()),
+                    &paths,
+                    record.clone()
+                )
+                .unwrap(),
                 record
             );
             let error = attach_detached_controller(
@@ -5067,6 +5191,211 @@ mod tests {
         }
     }
 
+    fn test_storage(directory: &Path) -> StoragePaths {
+        StoragePaths::from_data_dir(directory.join("data"))
+    }
+
+    /// Attach a controller whose exact process has already exited, as a
+    /// detached worker that was killed mid-run leaves behind.
+    fn attach_dead_controller(store: &SqliteTaskStore, created: &TaskRecord) -> TaskRecord {
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        #[cfg(not(windows))]
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let birth_fingerprint = process_birth_fingerprint(pid);
+        let pgid = pgid_of(pid).unwrap_or(pid);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        store
+            .attach_controller(
+                LOCAL_TASK_OWNER,
+                &created.id,
+                created.revision,
+                created.executor_epoch,
+                ControllerRef::ProcessGroup {
+                    pid,
+                    pgid,
+                    started_at: chrono::Utc::now(),
+                    birth_fingerprint,
+                },
+                None,
+                chrono::Utc::now(),
+            )
+            .unwrap()
+    }
+
+    fn sample_run_plan(run_id: &str) -> RunPlanFile {
+        RunPlanFile {
+            schema: RUN_PLAN_SCHEMA,
+            run_id: run_id.into(),
+            started_at: chrono::Utc::now() - chrono::Duration::seconds(5),
+            sandbox: crate::task::store::SandboxSpec::ReadOnly,
+            target: vyane_core::Target {
+                provider: ProviderId::new("fixture-provider"),
+                protocol: vyane_core::Protocol::AnthropicMessages,
+                harness: Some(vyane_core::HarnessKind::ClaudeCode),
+                model: vyane_core::ModelId::new("fixture-model"),
+            },
+            transport: vyane_core::AdapterTransport::CliWrap,
+            session_id: None,
+            labels: BTreeMap::from([("team".to_owned(), "fixture".to_owned())]),
+        }
+    }
+
+    fn ledger_lines(storage: &StoragePaths) -> Vec<serde_json::Value> {
+        match std::fs::read_to_string(&storage.ledger_path) {
+            Ok(text) => text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("read ledger: {error}"),
+        }
+    }
+
+    /// A worker lost mid-run settles `interrupted` / `worker_lost` on the next
+    /// read, and that read appends exactly one terminal run record for the
+    /// lost execution. Repeated reads add nothing.
+    #[test]
+    fn reconciling_a_lost_worker_records_one_interrupted_run() {
+        let directory = crate::test_support::private_tempdir();
+        let storage = test_storage(directory.path());
+        let store = SqliteTaskStore::open(directory.path().join("tasks.sqlite3")).unwrap();
+        let created = create_detached(&store, "lost-worker", chrono::Utc::now());
+        let running = attach_dead_controller(&store, &created);
+        let paths = TaskPaths::new(&directory.path().join("tasks"), &created.id);
+        paths.ensure_dir().unwrap();
+        let plan = sample_run_plan("0198c0de-0000-7000-8000-00000000a001");
+        paths.write_run_plan(&plan).unwrap();
+
+        let observed = reconcile_detached_process(&store, &storage, &paths, running).unwrap();
+        assert_eq!(observed.state, DurableTaskState::Interrupted);
+        assert_eq!(observed.failure_code, Some(FailureCode::WorkerLost));
+        for _ in 0..3 {
+            let again =
+                reconcile_detached_process(&store, &storage, &paths, observed.clone()).unwrap();
+            assert_eq!(again, observed);
+        }
+
+        let records = ledger_lines(&storage);
+        assert_eq!(records.len(), 1, "{records:?}");
+        let record = &records[0];
+        assert_eq!(record["run_id"], plan.run_id.as_str());
+        assert_eq!(record["owner"], LOCAL_TASK_OWNER);
+        assert_eq!(record["status"], "interrupted");
+        assert_eq!(record["error"], "worker_lost");
+        assert_eq!(record["task_digest"], created.task_digest.as_str());
+        assert_eq!(record["target"]["provider"], "fixture-provider");
+        assert_eq!(record["target"]["model"], "fixture-model");
+        assert_eq!(record["transport"], "cli_wrap");
+        assert_eq!(record["sandbox"], "read-only");
+        assert_eq!(record["labels"]["team"], "fixture");
+        assert_eq!(record["attempts"], serde_json::json!([]));
+        for absent in ["task_preview", "workdir", "usage", "output_chars"] {
+            assert!(record.get(absent).is_none(), "{absent} in {record}");
+        }
+        assert!(!paths.run_plan().exists(), "an accounted plan was kept");
+    }
+
+    /// Concurrent reconcilers of one lost worker leave exactly one record.
+    #[test]
+    fn concurrent_reconcilers_record_a_lost_run_once() {
+        let directory = crate::test_support::private_tempdir();
+        let storage = test_storage(directory.path());
+        let db = directory.path().join("tasks.sqlite3");
+        let store = SqliteTaskStore::open(&db).unwrap();
+        let created = create_detached(&store, "lost-worker-race", chrono::Utc::now());
+        let running = attach_dead_controller(&store, &created);
+        let tasks_root = directory.path().join("tasks");
+        let paths = TaskPaths::new(&tasks_root, &created.id);
+        paths.ensure_dir().unwrap();
+        paths
+            .write_run_plan(&sample_run_plan("0198c0de-0000-7000-8000-00000000a002"))
+            .unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(6));
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                let barrier = Arc::clone(&barrier);
+                let (db, storage, paths, running) =
+                    (db.clone(), storage.clone(), paths.clone(), running.clone());
+                scope.spawn(move || {
+                    let store = SqliteTaskStore::open(&db).unwrap();
+                    barrier.wait();
+                    let observed =
+                        reconcile_detached_process(&store, &storage, &paths, running).unwrap();
+                    assert_eq!(observed.state, DurableTaskState::Interrupted);
+                });
+            }
+        });
+
+        let records = ledger_lines(&storage);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0]["status"], "interrupted");
+    }
+
+    /// A worker that appended its own record before it died keeps that record
+    /// as the only one: reconciliation adds no interrupted duplicate. Without
+    /// a published plan (lost before dispatch) nothing is recorded either.
+    #[test]
+    fn lost_worker_accounting_keeps_an_existing_record_and_skips_a_missing_plan() {
+        let directory = crate::test_support::private_tempdir();
+        let storage = test_storage(directory.path());
+        let store = SqliteTaskStore::open(directory.path().join("tasks.sqlite3")).unwrap();
+
+        let appended = create_detached(&store, "lost-after-append", chrono::Utc::now());
+        let running = attach_dead_controller(&store, &appended);
+        let paths = TaskPaths::new(&directory.path().join("tasks"), &appended.id);
+        paths.ensure_dir().unwrap();
+        let plan = sample_run_plan("0198c0de-0000-7000-8000-00000000a003");
+        paths.write_run_plan(&plan).unwrap();
+        let own = vyane_core::RunRecord {
+            run_id: plan.run_id.clone(),
+            owner: LOCAL_TASK_OWNER.into(),
+            started_at: plan.started_at,
+            finished_at: chrono::Utc::now(),
+            task_digest: appended.task_digest.clone(),
+            task_preview: None,
+            workdir: None,
+            sandbox: vyane_core::Sandbox::ReadOnly,
+            target: plan.target.clone(),
+            transport: plan.transport,
+            attempts: Vec::new(),
+            status: RunStatus::Success,
+            usage: None,
+            cost_usd: None,
+            session_id: None,
+            output_chars: Some(3),
+            error: None,
+            effective_model: None,
+            labels: BTreeMap::new(),
+        };
+        assert!(vyane_service::record_lost_run(&storage, &own).unwrap());
+        let observed = reconcile_detached_process(&store, &storage, &paths, running).unwrap();
+        assert_eq!(observed.failure_code, Some(FailureCode::WorkerLost));
+        let records = ledger_lines(&storage);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0]["status"], "success");
+        assert!(!paths.run_plan().exists());
+
+        let unplanned = create_detached(&store, "lost-before-dispatch", chrono::Utc::now());
+        let running = attach_dead_controller(&store, &unplanned);
+        let paths = TaskPaths::new(&directory.path().join("tasks"), &unplanned.id);
+        paths.ensure_dir().unwrap();
+        let observed = reconcile_detached_process(&store, &storage, &paths, running).unwrap();
+        assert_eq!(observed.failure_code, Some(FailureCode::WorkerLost));
+        assert_eq!(ledger_lines(&storage).len(), 1);
+    }
+
     #[test]
     fn old_queued_task_is_not_interrupted_by_a_read() {
         let directory = crate::test_support::private_tempdir();
@@ -5078,7 +5407,13 @@ mod tests {
         );
         let paths = TaskPaths::new(&directory.path().join("tasks"), &created.id);
 
-        let observed = reconcile_detached_process(&store, &paths, created.clone()).unwrap();
+        let observed = reconcile_detached_process(
+            &store,
+            &test_storage(directory.path()),
+            &paths,
+            created.clone(),
+        )
+        .unwrap();
         assert_eq!(observed, created);
         assert_eq!(
             store
@@ -5119,7 +5454,13 @@ mod tests {
             .unwrap();
         let paths = TaskPaths::new(&directory.path().join("tasks"), &created.id);
 
-        let observed = reconcile_detached_process(&store, &paths, running.clone()).unwrap();
+        let observed = reconcile_detached_process(
+            &store,
+            &test_storage(directory.path()),
+            &paths,
+            running.clone(),
+        )
+        .unwrap();
         assert_eq!(observed, running);
         assert_eq!(
             store.get(LOCAL_TASK_OWNER, &created.id).unwrap().unwrap(),

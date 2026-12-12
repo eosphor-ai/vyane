@@ -7,6 +7,7 @@
 //!   task.log      combined worker stdout+stderr (worker's redirected fds)
 //!   output.txt    the answer text on success (worker, on finalize)
 //!   harness-controller.json  ephemeral exact identity of a nested CLI harness
+//!   run-plan.json  secret-free identity of the run the worker is executing
 //! ```
 //!
 //! New submissions carry the frozen request once over the worker's piped stdin
@@ -15,6 +16,7 @@
 //! read/execute compatibility layer for task directories created before the
 //! SQLite migration and are never a second truth source for a new task.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -38,6 +40,7 @@ const LOG_FILE: &str = "task.log";
 const OUTPUT_FILE: &str = "output.txt";
 const HARNESS_CONTROLLER_FILE: &str = "harness-controller.json";
 const HARNESS_CONTROLLER_LOCK_FILE: &str = ".harness-controller.lock";
+const RUN_PLAN_FILE: &str = "run-plan.json";
 /// Sidecar operations are part of cancellation and lifecycle publication, so a
 /// stopped or wedged peer must not make them wait forever.
 const HARNESS_CONTROLLER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
@@ -50,6 +53,35 @@ pub const STATUS_SCHEMA: u32 = 1;
 pub const WORKER_ENVELOPE_SCHEMA: u32 = 1;
 /// Private runtime sidecar schema for the currently active nested CLI harness.
 pub const HARNESS_CONTROLLER_SCHEMA: u32 = 1;
+/// Private runtime sidecar schema for the run a durable worker is executing.
+pub const RUN_PLAN_SCHEMA: u32 = 1;
+
+/// Identity of the run a durable detached worker is about to dispatch,
+/// written before the dispatch starts and removed after the worker settled.
+///
+/// A worker lost mid-run never appends its run record. A reconciler that
+/// proves the loss uses this file to append the one terminal record the
+/// kernel would have written, under the same `run_id`. It holds the fields a
+/// kernel record carries apart from the outcome; it deliberately holds no
+/// task text, no workdir or other path, no endpoint and no credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunPlanFile {
+    pub schema: u32,
+    /// The kernel execution id, which the kernel's own record uses as its
+    /// `run_id`.
+    pub run_id: String,
+    pub started_at: DateTime<Utc>,
+    pub sandbox: SandboxSpec,
+    /// The first admitted target of the chain. A lost worker may already
+    /// have failed over; the plan records where the run started.
+    pub target: Target,
+    pub transport: AdapterTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+}
 
 /// Exact process identity of a nested CLI harness group. This is operational
 /// metadata only: it contains no request, output, credential, or raw error.
@@ -387,6 +419,48 @@ impl TaskPaths {
     }
     pub fn harness_controller_lock(&self) -> PathBuf {
         self.dir.join(HARNESS_CONTROLLER_LOCK_FILE)
+    }
+    pub fn run_plan(&self) -> PathBuf {
+        self.dir.join(RUN_PLAN_FILE)
+    }
+
+    /// Atomically publish the plan of the run this worker is about to dispatch.
+    pub fn write_run_plan(&self, plan: &RunPlanFile) -> Result<()> {
+        let text = serde_json::to_string(plan).context("serialize run plan")?;
+        atomic_write(&self.run_plan(), text.as_bytes())
+    }
+
+    /// The published run plan, if any. A missing file means no dispatch began
+    /// or the run's outcome is already accounted for.
+    pub fn read_run_plan_optional(&self) -> Result<Option<RunPlanFile>> {
+        let path = self.run_plan();
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| format!("read run plan {}", path.display()));
+            }
+        };
+        let plan: RunPlanFile = serde_json::from_str(&text)
+            .with_context(|| format!("parse run plan {}", path.display()))?;
+        if plan.schema != RUN_PLAN_SCHEMA {
+            anyhow::bail!(
+                "unsupported run plan schema {} (expected {})",
+                plan.schema,
+                RUN_PLAN_SCHEMA
+            );
+        }
+        Ok(Some(plan))
+    }
+
+    /// Remove the run plan once the run's terminal record is accounted for.
+    pub fn remove_run_plan(&self) -> Result<()> {
+        let path = self.run_plan();
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("remove run plan {}", path.display())),
+        }
     }
 
     /// Create the run directory (and parents).

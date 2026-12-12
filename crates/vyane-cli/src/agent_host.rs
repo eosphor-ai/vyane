@@ -369,7 +369,12 @@ impl AgentRunExecutor for ProcessAgentRunExecutor {
                         },
                     }
                 }
-                status @ (RunStatus::Cancelled | RunStatus::Timeout | RunStatus::Error) => {
+                // The kernel never returns `Interrupted` (only a task reconciler
+                // records it); treat it like any unexplained terminal status.
+                status @ (RunStatus::Cancelled
+                | RunStatus::Timeout
+                | RunStatus::Error
+                | RunStatus::Interrupted) => {
                     // Kind-only pure line for non-quiesced terminal status (WP-373).
                     tracing::warn!(
                         status = status.as_str(),
