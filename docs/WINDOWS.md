@@ -64,6 +64,12 @@ if ($LASTEXITCODE -ne 0) { throw 'CLI tests failed' }
 Windows runs the applicable SQLite, JSONL, session, routing, direct HTTP, and
 CLI contracts. The platform split in source is:
 
+- `pin_workspace_directory` holds the local directory chain open. Clones of
+  `PinnedWorkspace` share the handles until the last clone is dropped.
+  `WorkdirIdentity::try_from(&pin)` rechecks the chain and records the volume
+  serial and file ID, refusing IDs wider than 64 bits. This is audit evidence,
+  not a write grant: `PinnedWorkdir::open` and `from_open_file` still return
+  `Unsupported` on Windows.
 - `cmd:` goal criteria and satisfied `cmd:` evidence re-runs execute on Windows.
   `vyane-goal` (`AcceptanceVerifier` / `verify_command`) calls
   `vyane_core::proc::popen_contained`, which creates the child suspended in a

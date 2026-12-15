@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(windows, test))]
+use crate::securefile::{SecureFileError, WindowsFileId};
 use crate::{ErrorKind, Result, VyaneError};
 
 /// Workspace directory names whose contents a host tool executes or trusts
@@ -77,10 +79,35 @@ fn trim_trailing_dots_and_spaces(mut bytes: &[u8]) -> &[u8] {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkdirIdentity {
-    /// Filesystem device number returned by `fstat(2)`.
+    /// Filesystem device number on Unix, or volume serial number on Windows.
     pub device: u64,
-    /// Inode number returned by `fstat(2)`.
+    /// Inode number on Unix, or a losslessly representable Windows file ID.
     pub inode: u64,
+}
+
+#[cfg(any(windows, test))]
+impl WorkdirIdentity {
+    fn from_windows_file_id(id: WindowsFileId) -> std::result::Result<Self, SecureFileError> {
+        let (device, inode) = id.identity_pair()?;
+        Ok(Self { device, inode })
+    }
+}
+
+/// Record evidence from a live Windows workspace, not a path or a grant.
+/// Recheck the complete chain before converting the frozen file ID. An ID
+/// wider than the ledger can represent is refused rather than truncated.
+/// Keep the workspace alive independently: this identity holds no handles
+/// and cannot be used as a [`PinnedWorkdir`].
+#[cfg(windows)]
+impl TryFrom<&crate::securefile::PinnedWorkspace> for WorkdirIdentity {
+    type Error = SecureFileError;
+
+    fn try_from(
+        pin: &crate::securefile::PinnedWorkspace,
+    ) -> std::result::Result<Self, Self::Error> {
+        pin.verify()?;
+        Self::from_windows_file_id(pin.file_id())
+    }
 }
 
 /// An opened, stable execution directory.
@@ -279,6 +306,87 @@ mod tests {
         assert_eq!(pinned.canonical_path(), actual.as_path());
         assert_eq!(pinned.identity().device, metadata.dev());
         assert_eq!(pinned.identity().inode, metadata.ino());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod windows_identity_tests {
+    use super::WorkdirIdentity;
+    use crate::securefile::WindowsFileId;
+
+    #[test]
+    fn windows_identity_maps_both_fields_without_truncation() {
+        let mut id = WindowsFileId {
+            volume_serial: 0xfedc_ba98_7654_3210,
+            file_id: [0; 16],
+        };
+        let inode = 0x0123_4567_89ab_cdef_u64;
+        id.file_id[..8].copy_from_slice(&inode.to_le_bytes());
+        let identity = WorkdirIdentity::from_windows_file_id(id).unwrap();
+        assert_eq!(identity.device, id.volume_serial);
+        assert_eq!(identity.inode, inode);
+
+        id.file_id[15] = 1;
+        let err = WorkdirIdentity::from_windows_file_id(id).unwrap_err();
+        assert_eq!(err.io_kind(), Some(std::io::ErrorKind::Unsupported));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn workspace_clone_keeps_the_chain_pinned_until_the_last_drop() {
+        use std::fs;
+
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("parent");
+        let leaf = parent.join("workspace");
+        fs::create_dir_all(&leaf).unwrap();
+        let pin = crate::pin_workspace_directory(&leaf).unwrap();
+        let clone = pin.clone();
+        let identity = pin.file_id();
+        assert!(std::ptr::eq(pin.pinned(), clone.pinned()));
+        drop(pin);
+
+        clone.verify().unwrap();
+        assert_eq!(clone.file_id(), identity);
+        let moved = parent.join("moved");
+        let renamed_parent = root.path().join("renamed");
+        assert!(fs::rename(&leaf, &moved).is_err());
+        assert!(fs::rename(&parent, &renamed_parent).is_err());
+        drop(clone);
+        fs::rename(&leaf, &moved).unwrap();
+        fs::rename(&parent, &renamed_parent).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_identity_is_not_a_mutating_execution_capability() {
+        use super::PinnedWorkdir;
+        use crate::ErrorKind;
+
+        let root = tempfile::tempdir().unwrap();
+        let pin = crate::pin_workspace_directory(root.path()).unwrap();
+        let path = pin.ordinary_path();
+        assert_eq!(
+            PinnedWorkdir::open(path).unwrap_err().kind,
+            ErrorKind::Unsupported
+        );
+
+        let handle = pin.pinned().fd().unwrap().try_clone().unwrap();
+        let live = crate::securefile::file_id_info(&handle).unwrap();
+        let evidence = WorkdirIdentity::try_from(&pin);
+        let Ok(inode) = u64::try_from(u128::from_le_bytes(live.file_id)) else {
+            assert_eq!(
+                evidence.unwrap_err().io_kind(),
+                Some(std::io::ErrorKind::Unsupported)
+            );
+            return;
+        };
+        let identity = evidence.unwrap();
+        assert_eq!(identity.device, live.volume_serial);
+        assert_eq!(identity.inode, inode);
+        let err = PinnedWorkdir::from_open_file(path, handle, &identity).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Unsupported);
     }
 }
 
