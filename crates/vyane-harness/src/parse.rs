@@ -219,7 +219,8 @@ pub(crate) fn parse_codex_events(stdout: &str) -> Parsed {
             }
         }
 
-        // Usage: prefer a `turn.completed.usage`; else a token_count event.
+        // Replace the entire snapshot: counts from different events need not
+        // cover the same interval.
         if let Some(u) = extract_codex_usage(obj) {
             usage = Some(u);
         }
@@ -265,7 +266,9 @@ fn extract_codex_usage(obj: &serde_json::Map<String, Value>) -> Option<Usage> {
     Some(Usage {
         input_tokens: input,
         output_tokens: output,
-        reasoning_tokens: None,
+        // Reasoning is already included in output. A reported zero differs
+        // from an omitted or invalid count.
+        reasoning_tokens: u.get("reasoning_output_tokens").and_then(Value::as_u64),
         cached_input_tokens: cached,
     })
 }
@@ -449,6 +452,34 @@ mod tests {
         assert_eq!(u.input_tokens, 100);
         assert_eq!(u.output_tokens, 40);
         assert_eq!(u.cached_input_tokens, Some(12));
+    }
+
+    #[test]
+    fn codex_reasoning_count_preserves_zero_and_does_not_change_output() {
+        for (reported, expected) in [
+            ("7", Some(7)),
+            ("0", Some(0)),
+            ("null", None),
+            ("-1", None),
+            ("1.5", None),
+            (r#""7""#, None),
+        ] {
+            let event = format!(
+                r#"{{"type":"turn.completed","usage":{{"input_tokens":100,"output_tokens":40,"reasoning_output_tokens":{reported}}}}}"#
+            );
+            let usage = parse_codex_events(&event).usage.unwrap();
+            assert_eq!(usage.reasoning_tokens, expected, "{reported}");
+            assert_eq!(usage.output_tokens, 40);
+        }
+    }
+
+    #[test]
+    fn codex_reasoning_count_is_never_borrowed_from_another_snapshot() {
+        let events = r#"{"type":"turn.completed","usage":{"input_tokens":4,"output_tokens":2,"reasoning_output_tokens":1}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"output_tokens":40},"last_token_usage":{"input_tokens":8,"output_tokens":9,"reasoning_output_tokens":3}}}}"#;
+        let usage = parse_codex_events(events).usage.unwrap();
+        assert_eq!(usage.reasoning_tokens, None);
+        assert_eq!(usage.output_tokens, 40);
     }
 
     #[test]
