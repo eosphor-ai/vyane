@@ -211,9 +211,9 @@ fn parse_ndjson_roundtrip_and_metadata() {
     assert_eq!(meta.duration_ms, Some(2500));
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 #[tokio::test]
-async fn non_linux_fails_closed_without_running_bare_agy() {
+async fn non_linux_non_windows_fails_closed_without_running_bare_agy() {
     let dir = tempfile::tempdir().unwrap();
     let harness = AgyHarness::new();
     assert!(!harness.available().await);
@@ -224,7 +224,366 @@ async fn non_linux_fails_closed_without_running_bare_agy() {
         .await
         .unwrap_err();
     assert_eq!(err.kind, ErrorKind::Unsupported);
-    assert!(err.message.contains("bwrap"));
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    const FAKE_AGY_SOURCE: &str = r##"
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, Write};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+fn arg_after<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].as_str())
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--grandchild-hold") {
+        let lock_path = PathBuf::from(&args[1]);
+        let ready_path = PathBuf::from(&args[2]);
+        let _exclusive = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .share_mode(0)
+            .open(&lock_path)
+            .expect("exclusive grandchild handle");
+        fs::write(&ready_path, std::process::id().to_string()).expect("grandchild ready");
+        sleep(Duration::from_secs(30));
+        return;
+    }
+
+    let home = PathBuf::from(env::var_os("HOME").expect("sandbox HOME"));
+    assert_eq!(env::var("NO_PROXY").as_deref(), Ok("*"));
+
+    // Interactive login mode: no `-p=` flag.
+    if !args.iter().any(|a| a == "-p=") {
+        fs::write(home.join("authstore.enc"), b"CANARY_NEVER_PRINT_TOKEN_BODY")
+            .expect("write synthetic login store");
+        return;
+    }
+
+    assert!(
+        !args.iter().any(|a| a == "--add-dir"),
+        "Windows AppContainer launch must omit host --add-dir: {args:?}"
+    );
+    let workspace = PathBuf::from(arg_after(&args, "--workspace").expect("--workspace"));
+    let model = arg_after(&args, "--model").expect("--model");
+
+    let mut stdin_line = String::new();
+    io::stdin()
+        .lock()
+        .read_line(&mut stdin_line)
+        .expect("read stdin ndjson");
+
+    if let Some((_, rest)) = stdin_line.split_once("SLEEP_FOR_CANCEL:") {
+        let tag: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        let lock_path = home.join(format!("{tag}.grandchild.lock"));
+        let grandchild_ready = home.join(format!("{tag}.grandchild.ready"));
+        let mut child = Command::new(env::current_exe().expect("current_exe"))
+            .arg("--grandchild-hold")
+            .arg(&lock_path)
+            .arg(&grandchild_ready)
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .expect("spawn grandchild");
+        let start = Instant::now();
+        while !grandchild_ready.exists() {
+            assert!(start.elapsed() < Duration::from_secs(10), "grandchild ready timeout");
+            sleep(Duration::from_millis(10));
+        }
+        fs::write(home.join(format!("{tag}.ready")), std::process::id().to_string())
+            .expect("write ready");
+        let _ = child.wait();
+        return;
+    }
+
+    if stdin_line.contains("EXIT_NONZERO") {
+        eprintln!("synthetic agy failure");
+        std::process::exit(7);
+    }
+
+    let readme = fs::read_to_string(workspace.join("README.md")).expect("read snapshot README");
+    assert!(!workspace.join(".env").exists(), ".env must be excluded");
+    assert!(
+        !workspace.join("hidden-note.txt").exists(),
+        "hide_paths entry must be excluded"
+    );
+    assert_eq!(
+        fs::write(workspace.join("tamper.txt"), b"x")
+            .expect_err("snapshot must be read-only")
+            .raw_os_error(),
+        Some(5)
+    );
+
+    if let Some((_, after)) = stdin_line.split_once("HOST_SENTINEL=")
+        && let Some((sentinel, _)) = after.split_once("|END_SENTINEL")
+    {
+        let sentinel_path = sentinel.replace("\\\\", "\\");
+        assert_eq!(
+            fs::read(Path::new(&sentinel_path))
+                .expect_err("host file outside container must be denied")
+                .raw_os_error(),
+            Some(5)
+        );
+    }
+
+    let clean_readme = readme.trim();
+    println!(r#"{{"event":"init","init":{{"model":"{model}"}}}}"#);
+    println!(
+        r#"{{"event":"result","result":{{"status":"SUCCESS","response":"isolated:{clean_readme}","conversation_id":"conv-win-42","duration_seconds":0.05,"usage":{{"input_tokens":14,"output_tokens":9,"thinking_tokens":3,"total_tokens":26}}}}}}"#
+    );
+    io::stdout().flush().expect("flush stdout");
+}
+"##;
+
+    struct IsolatedFixture {
+        temp: tempfile::TempDir,
+        ac_root: PathBuf,
+        profile: String,
+        bin_dir: PathBuf,
+        fake_agy: PathBuf,
+        workspace: PathBuf,
+        host_sentinel: PathBuf,
+    }
+
+    impl IsolatedFixture {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let ac_root = temp.path().join("ac-root");
+            let profile = format!("vyane.agy.test.{}", uuid::Uuid::now_v7());
+            let bin_dir = temp.path().join("bin");
+            let workspace = temp.path().join("workspace");
+            let private_dir = temp.path().join("host-private");
+            fs::create_dir_all(&bin_dir).unwrap();
+            fs::create_dir_all(&workspace).unwrap();
+            fs::create_dir_all(&private_dir).unwrap();
+
+            fs::write(workspace.join("README.md"), b"hello-from-snapshot\n").unwrap();
+            fs::write(workspace.join(".env"), b"SECRET=must-not-copy\n").unwrap();
+            fs::write(workspace.join("hidden-note.txt"), b"hidden\n").unwrap();
+            let host_sentinel = private_dir.join("sentinel.txt");
+            fs::write(&host_sentinel, b"host-only-secret\n").unwrap();
+
+            let src_path = temp.path().join("fake_agy.rs");
+            fs::write(&src_path, FAKE_AGY_SOURCE).unwrap();
+            let fake_agy = bin_dir.join("agy.exe");
+            let mut compiler =
+                Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+            compiler
+                .arg(&src_path)
+                .arg("--edition=2024")
+                .arg("-o")
+                .arg(&fake_agy);
+            if let Some(linker) = std::env::var_os("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER") {
+                compiler
+                    .arg("-C")
+                    .arg(format!("linker={}", linker.to_string_lossy()));
+            }
+            let out = compiler.output().unwrap();
+            assert!(
+                out.status.success(),
+                "rustc failed to build fake agy.exe: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+
+            Self {
+                temp,
+                ac_root,
+                profile,
+                bin_dir,
+                fake_agy,
+                workspace,
+                host_sentinel,
+            }
+        }
+
+        fn parent_env(&self) -> Vec<(String, String)> {
+            vec![
+                ("PATH".to_owned(), self.bin_dir.display().to_string()),
+                (
+                    vyane_win_sandbox::ROOT_ENV.to_owned(),
+                    self.ac_root.display().to_string(),
+                ),
+                (
+                    vyane_win_sandbox::TEST_PROFILE_ENV.to_owned(),
+                    self.profile.clone(),
+                ),
+            ]
+        }
+
+        fn harness(&self) -> AgyHarness {
+            AgyHarness::with_binary_and_parent_env_for_tests("agy", self.parent_env())
+        }
+
+        fn login(&self) {
+            let mut child =
+                vyane_win_sandbox::login_with_profile(&self.ac_root, &self.fake_agy, &self.profile)
+                    .unwrap();
+            let start = Instant::now();
+            loop {
+                if let Some(code) = child.wait_timeout(Duration::from_millis(25)).unwrap() {
+                    assert_eq!(code, 0, "fake login exited non-zero");
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(15), "login timed out");
+            }
+        }
+    }
+
+    impl Drop for IsolatedFixture {
+        fn drop(&mut self) {
+            let _ = vyane_win_sandbox::uninstall_with_profile(&self.ac_root, &self.profile);
+            let _ = fs::remove_dir_all(self.temp.path());
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_uninitialized_refuses_and_guides_to_login_without_side_effects() {
+        let fx = IsolatedFixture::new();
+        let harness = fx.harness();
+
+        assert!(!harness.available().await);
+
+        for mode in [Sandbox::Write, Sandbox::Full] {
+            let mut job = base_job(fx.workspace.clone());
+            job.sandbox = mode;
+            let err = harness
+                .run(job, CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Unsupported);
+            assert!(!fx.ac_root.exists());
+        }
+
+        let err = harness
+            .run(base_job(fx.workspace.clone()), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+        assert!(
+            err.message.contains("vyane sandbox agy login"),
+            "expected guidance to run `vyane sandbox agy login`, got: {}",
+            err.message
+        );
+        assert!(!fx.ac_root.exists(), "read-only probe must not create root");
+        assert!(
+            !vyane_win_sandbox::status_with_profile(&fx.ac_root, &fx.profile)
+                .unwrap()
+                .registered,
+            "read-only probe must not register profile"
+        );
+    }
+
+    #[tokio::test]
+    async fn windows_appcontainer_executes_readonly_and_tears_down_on_cancel_and_timeout() {
+        let fx = IsolatedFixture::new();
+        fx.login();
+        let harness = fx.harness();
+
+        assert!(harness.available().await);
+        let cap = vyane_harness::sandbox::probe_windows_appcontainer_with_profile(
+            &fx.ac_root,
+            &fx.profile,
+        )
+        .unwrap()
+        .expect("ready WindowsAppContainer capability");
+        assert_eq!(
+            cap.backend,
+            vyane_harness::SandboxBackend::WindowsAppContainer
+        );
+        assert!(cap.filesystem && !cap.network && cap.process_tree);
+
+        // Even when logged in and ready, Write and Full sandboxes remain refused before spawn.
+        for mode in [Sandbox::Write, Sandbox::Full] {
+            let mut job = base_job(fx.workspace.clone());
+            job.sandbox = mode;
+            let err = harness
+                .run(job, CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Unsupported);
+        }
+        assert_eq!(fs::read_dir(fx.ac_root.join("work")).unwrap().count(), 0);
+
+        // Normal read-only turn inside real Windows AppContainer.
+        let mut job = base_job(fx.workspace.clone());
+        job.prompt = format!(
+            "check isolation HOST_SENTINEL={}|END_SENTINEL",
+            fx.host_sentinel.display()
+        );
+        job.params
+            .extra
+            .insert(VIEW_HIDE_PATHS_KEY.to_owned(), json!(["hidden-note.txt"]));
+        let outcome = harness.run(job, CancellationToken::new()).await.unwrap();
+        assert_eq!(outcome.text, "isolated:hello-from-snapshot");
+        assert_eq!(outcome.native_session_id.as_deref(), Some("conv-win-42"));
+        assert_eq!(outcome.model.as_deref(), Some("example-model-v1"));
+        assert_eq!(outcome.exit_code, 0);
+        let usage = outcome.usage.expect("usage");
+        assert_eq!(usage.input_tokens, 14);
+        assert_eq!(usage.output_tokens, 9);
+        assert_eq!(usage.reasoning_tokens, Some(3));
+        assert_eq!(fs::read_dir(fx.ac_root.join("work")).unwrap().count(), 0);
+
+        // Cancellation drops the AppContainer guard, killing both child and grandchild.
+        let cancel = CancellationToken::new();
+        let mut cancel_job = base_job(fx.workspace.clone());
+        cancel_job.prompt = "SLEEP_FOR_CANCEL:cancel_case".to_owned();
+        let ready_file = fx.ac_root.join("home").join("cancel_case.ready");
+        let grandchild_lock = fx.ac_root.join("home").join("cancel_case.grandchild.lock");
+        let cancel_trigger = cancel.clone();
+        let watcher = tokio::spawn(async move {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !ready_file.exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "cancel_case did not become ready"
+                );
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            cancel_trigger.cancel();
+        });
+        let cancel_err = harness.run(cancel_job, cancel).await.unwrap_err();
+        watcher.await.unwrap();
+        assert_eq!(cancel_err.kind, ErrorKind::Cancelled);
+        // Opening the share_mode(0) file proves the kernel closed the killed grandchild's handle.
+        fs::File::open(&grandchild_lock)
+            .expect("grandchild process must be terminated before run() returns");
+        assert_eq!(fs::read_dir(fx.ac_root.join("work")).unwrap().count(), 0);
+
+        // Timeout also kills the entire AppContainer Job Object and cleans up work/<uuid>.
+        let mut timeout_job = base_job(fx.workspace.clone());
+        timeout_job.prompt = "SLEEP_FOR_CANCEL:timeout_case".to_owned();
+        timeout_job.timeout = Some(Duration::from_millis(400));
+        let timeout_err = harness
+            .run(timeout_job, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(timeout_err.kind, ErrorKind::Timeout);
+        let timeout_lock = fx.ac_root.join("home").join("timeout_case.grandchild.lock");
+        if timeout_lock.exists() {
+            fs::File::open(&timeout_lock).expect("timed-out grandchild process must be terminated");
+        }
+        assert_eq!(fs::read_dir(fx.ac_root.join("work")).unwrap().count(), 0);
+    }
 }
 
 #[cfg(target_os = "linux")]

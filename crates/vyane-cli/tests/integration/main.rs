@@ -58,6 +58,7 @@ mod rest_decompose_acceptance;
 mod roundtable_acceptance;
 mod route_normalization_acceptance;
 mod rules_manifest_cli_acceptance;
+mod sandbox_agy_acceptance;
 mod sandbox_orphans_acceptance;
 mod secrets_redaction_acceptance;
 mod session_inspect_acceptance;

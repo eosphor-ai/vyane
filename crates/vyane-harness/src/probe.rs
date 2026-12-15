@@ -138,22 +138,80 @@ fn probe_harness_with(harness: &str, path: Option<&OsStr>) -> Option<BinaryProbe
         .find(|(name, _)| *name == harness)?;
     let probe = probe_binary_with(bin, path, name == "cursor-cli");
     if name == "agy" {
-        // Mirrors `AgyHarness::available`: Linux only, and bubblewrap must exist.
-        if !cfg!(target_os = "linux") {
+        #[cfg(target_os = "linux")]
+        {
+            if probe.available() && !probe_binary_with("bwrap", path, false).available() {
+                return Some(BinaryProbe {
+                    reason: BinaryProbeReason::SandboxUnavailable,
+                    ..probe
+                });
+            }
+        }
+        #[cfg(windows)]
+        {
+            if probe.available() {
+                if let Err(rejected) = resolve_windows_standalone_exe(bin, path) {
+                    return Some(rejected);
+                }
+                let sandbox_ready = crate::agy::agy_appcontainer_root(None)
+                    .ok()
+                    .and_then(|root| vyane_win_sandbox::check_available(&root).ok())
+                    .unwrap_or(false);
+                if !sandbox_ready {
+                    return Some(BinaryProbe {
+                        reason: BinaryProbeReason::SandboxUnavailable,
+                        ..probe
+                    });
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
             return Some(BinaryProbe {
                 reason: BinaryProbeReason::UnsupportedPlatform,
                 target: None,
                 ..probe
             });
         }
-        if probe.available() && !probe_binary_with("bwrap", path, false).available() {
-            return Some(BinaryProbe {
-                reason: BinaryProbeReason::SandboxUnavailable,
-                ..probe
-            });
-        }
     }
     Some(probe)
+}
+
+/// Resolve `bin` to a standalone `.exe` path suitable for staging into the
+/// Windows AppContainer `bin/agy.exe` slot. Forwarding `.cmd` shims are
+/// accepted only when they unwrap directly to an `.exe` with zero prefix script
+/// arguments.
+#[cfg(windows)]
+pub(crate) fn resolve_windows_standalone_exe(
+    bin: &str,
+    path: Option<&OsStr>,
+) -> Result<PathBuf, BinaryProbe> {
+    let probe = probe_binary_with(bin, path, false);
+    if !probe.available() {
+        return Err(probe);
+    }
+    match probe.reason {
+        BinaryProbeReason::Found => probe
+            .path
+            .clone()
+            .ok_or_else(|| BinaryProbe::reason(BinaryProbeReason::NotFound, None)),
+        BinaryProbeReason::ForwardingShim => {
+            let Some(found) = probe.path.as_ref() else {
+                return Err(BinaryProbe::reason(BinaryProbeReason::NotFound, None));
+            };
+            let argv = [found.to_string_lossy().into_owned()];
+            match resolve_launch_with_options(&argv, path, false) {
+                Ok(plan) if plan.args.is_empty() && !is_batch_path(Path::new(&plan.program)) => {
+                    Ok(PathBuf::from(plan.program))
+                }
+                _ => Err(BinaryProbe::reason(
+                    BinaryProbeReason::BatchWrapperRefused,
+                    probe.path,
+                )),
+            }
+        }
+        _ => Err(probe),
+    }
 }
 
 /// Probe `bin` on the process `PATH` without vendor-launcher unwrapping.
@@ -800,11 +858,27 @@ mod tests {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     #[test]
-    fn agy_probe_reports_unsupported_platform_off_linux() {
+    fn agy_probe_reports_unsupported_platform_off_linux_and_windows() {
         let probe = probe_harness("agy").unwrap();
         assert_eq!(probe.reason, BinaryProbeReason::UnsupportedPlatform);
         assert!(!probe.available());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn agy_probe_on_windows_checks_binary_without_executing() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty_path = OsString::from(dir.path());
+        let missing = probe_harness_with("agy", Some(&empty_path)).unwrap();
+        assert_eq!(missing.reason, BinaryProbeReason::NotFound);
+        assert!(!missing.available());
+
+        let batch = dir.path().join("agy.cmd");
+        fs::write(&batch, "@echo off\r\necho nope\r\n").unwrap();
+        let refused = probe_harness_with("agy", Some(&empty_path)).unwrap();
+        assert_eq!(refused.reason, BinaryProbeReason::BatchWrapperRefused);
+        assert!(!refused.available());
     }
 }

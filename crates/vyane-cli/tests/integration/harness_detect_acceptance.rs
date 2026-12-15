@@ -251,7 +251,9 @@ fn check_probe_harnesses_reports_availability_without_paths_or_execution() {
         }
     }
     assert_eq!(harnesses["agy"]["available"], false);
-    if !cfg!(target_os = "linux") {
+    if cfg!(windows) {
+        assert_eq!(harnesses["agy"]["reason"], "not_found");
+    } else if !cfg!(target_os = "linux") {
         assert_eq!(harnesses["agy"]["reason"], "unsupported_platform");
     }
 

@@ -20,8 +20,11 @@
 //! * **Mandatory view (fail-closed)**: on Linux, `bwrap` and
 //!   [`crate::readonly_view::readonly_view_prefix`] must succeed; missing
 //!   `bwrap` or an invalid view fails closed and never falls back to bare
-//!   `agy`. On non-Linux hosts (Windows and macOS), `run()` fails closed with
-//!   [`ErrorKind::Unsupported`] because the bubblewrap view is Linux-only.
+//!   `agy`. On Windows, execution runs inside a `vyane-win-sandbox`
+//!   AppContainer read-only workspace snapshot (`vyane.agy`), failing closed
+//!   if the sandbox profile has not been initialized via
+//!   `vyane sandbox agy login`. On other hosts (such as macOS), `run()` fails
+//!   closed with [`ErrorKind::Unsupported`].
 //! * **Strict option allowlist**: `model` must be explicit, non-empty,
 //!   without leading/trailing whitespace, without `/` routing prefixes, and
 //!   without a leading `-` (and must match the caller-configured
@@ -36,10 +39,12 @@
 //! assembler or automatic routing, failover, or broadcast pools.
 
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 use std::time::Duration;
+#[cfg(windows)]
+use std::time::Instant;
 
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
@@ -70,6 +75,10 @@ pub const AGY_EFFORTS: &[&str] = &["low", "medium", "high"];
 /// Environment variable overriding `agy`'s writable state directory inside the
 /// read-only view.
 pub const AGY_STATE_DIR_ENV: &str = "VYANE_AGY_STATE_DIR";
+
+/// Environment variable overriding the Windows AppContainer sandbox root
+/// directory (`%LOCALAPPDATA%\vyane\agy-appcontainer` by default).
+pub const AGY_AC_ROOT_ENV: &str = vyane_win_sandbox::ROOT_ENV;
 
 const IDENTITY_KEYS: &[&str] = &[
     "owner_user_id",
@@ -114,6 +123,8 @@ pub struct AgyHarness {
     bin: String,
     allowed_models: Option<BTreeSet<String>>,
     state_dir: Option<PathBuf>,
+    ac_root: Option<PathBuf>,
+    ac_profile: Option<String>,
     parent_env: Option<Vec<(String, String)>>,
 }
 
@@ -125,6 +136,8 @@ impl AgyHarness {
             bin: BIN.to_owned(),
             allowed_models: None,
             state_dir: None,
+            ac_root: None,
+            ac_profile: None,
             parent_env: None,
         }
     }
@@ -136,6 +149,8 @@ impl AgyHarness {
             bin: bin.into(),
             allowed_models: None,
             state_dir: None,
+            ac_root: None,
+            ac_profile: None,
             parent_env: None,
         }
     }
@@ -158,6 +173,20 @@ impl AgyHarness {
         self
     }
 
+    /// Override the Windows AppContainer sandbox root directory.
+    #[must_use]
+    pub fn with_appcontainer_root(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.ac_root = Some(dir.into());
+        self
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_appcontainer_test_profile(mut self, profile: impl Into<String>) -> Self {
+        self.ac_profile = Some(profile.into());
+        self
+    }
+
     #[doc(hidden)]
     #[must_use]
     pub fn with_binary_and_parent_env_for_tests(
@@ -168,6 +197,8 @@ impl AgyHarness {
             bin: bin.into(),
             allowed_models: None,
             state_dir: None,
+            ac_root: None,
+            ac_profile: None,
             parent_env: Some(parent_env),
         }
     }
@@ -213,6 +244,58 @@ impl AgyHarness {
         agy_state_dir_with_env(self.state_dir.as_deref(), env_override.as_deref())
     }
 
+    /// Resolve the Windows AppContainer sandbox root directory configured on
+    /// this adapter (`with_appcontainer_root`, `VYANE_AGY_AC_ROOT`,
+    /// `%LOCALAPPDATA%\vyane\agy-appcontainer`, or OS local data directory).
+    pub fn resolved_appcontainer_root(&self) -> Result<PathBuf> {
+        let ac_env = self.lookup_env(AGY_AC_ROOT_ENV);
+        let local_appdata_env = self.lookup_env("LOCALAPPDATA");
+        agy_appcontainer_root_with_env(
+            self.ac_root.as_deref(),
+            ac_env.as_deref(),
+            local_appdata_env.as_deref(),
+        )
+    }
+
+    /// Resolve and validate the Windows AppContainer profile moniker (`vyane.agy`
+    /// in production, or a validated `vyane.agy.test.<uuid>` override in tests).
+    pub fn resolved_appcontainer_profile(&self) -> Result<String> {
+        if let Some(explicit) = self.ac_profile.as_deref() {
+            return vyane_win_sandbox::validate_profile_name(explicit)
+                .map(ToOwned::to_owned)
+                .map_err(|err| VyaneError::new(ErrorKind::Config, err.to_string()));
+        }
+        let env_val = self.lookup_env(vyane_win_sandbox::TEST_PROFILE_ENV);
+        vyane_win_sandbox::resolve_profile_from_override(env_val.as_deref().map(OsStr::new))
+            .map_err(|err| VyaneError::new(ErrorKind::Config, err.to_string()))
+    }
+
+    fn lookup_env(&self, key: &str) -> Option<String> {
+        if let Some(pairs) = self.parent_env.as_ref() {
+            return pairs
+                .iter()
+                .rev()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v.clone());
+        }
+        std::env::var(key).ok()
+    }
+
+    #[cfg(windows)]
+    fn lookup_search_path(&self) -> Option<OsString> {
+        if let Some(pairs) = self.parent_env.as_ref() {
+            return Some(
+                pairs
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+                    .map(|(_, v)| OsString::from(v))
+                    .unwrap_or_default(),
+            );
+        }
+        std::env::var_os("PATH")
+    }
+
     #[cfg(target_os = "linux")]
     fn classify_result(&self, result: RunResult) -> Result<HarnessOutcome> {
         match result.termination {
@@ -225,12 +308,131 @@ impl AgyHarness {
             }
         }
     }
+
+    #[cfg(windows)]
+    async fn run_windows(
+        &self,
+        job: HarnessJob,
+        cancel: CancellationToken,
+    ) -> Result<HarnessOutcome> {
+        let prepared = self.prepare_launch(&job)?;
+        if cancel.is_cancelled() {
+            return Err(VyaneError::cancelled());
+        }
+        let ac_root = self.resolved_appcontainer_root()?;
+        let ac_profile = self.resolved_appcontainer_profile()?;
+        let bin = self.bin.clone();
+        let search_path = self.lookup_search_path();
+        let sandbox = job.sandbox;
+        let timeout = job.timeout;
+
+        tokio::task::spawn_blocking(move || {
+            execute_windows_appcontainer_turn(
+                &bin,
+                search_path.as_deref(),
+                &ac_root,
+                &ac_profile,
+                prepared,
+                sandbox,
+                timeout,
+                cancel,
+            )
+        })
+        .await
+        .map_err(|err| {
+            VyaneError::new(
+                ErrorKind::HarnessFailed,
+                format!("Windows AppContainer worker task panicked or cancelled: {err}"),
+            )
+        })?
+    }
 }
 
 impl Default for AgyHarness {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Resolve the Windows AppContainer sandbox root directory (`override_dir`,
+/// else `VYANE_AGY_AC_ROOT`, else `%LOCALAPPDATA%\vyane\agy-appcontainer`, else
+/// `<data_local_dir>/vyane/agy-appcontainer`).
+pub fn agy_appcontainer_root(override_dir: Option<&Path>) -> Result<PathBuf> {
+    let ac_env = std::env::var(AGY_AC_ROOT_ENV).ok();
+    let local_appdata = std::env::var("LOCALAPPDATA").ok();
+    agy_appcontainer_root_with_env(override_dir, ac_env.as_deref(), local_appdata.as_deref())
+}
+
+fn agy_appcontainer_root_with_env(
+    override_dir: Option<&Path>,
+    ac_root_env: Option<&str>,
+    local_appdata_env: Option<&str>,
+) -> Result<PathBuf> {
+    if let Some(dir) = override_dir {
+        if dir.as_os_str().is_empty() {
+            return Err(VyaneError::new(
+                ErrorKind::Config,
+                "agy AppContainer root override must not be empty",
+            ));
+        }
+        if !dir.is_absolute() {
+            return Err(VyaneError::new(
+                ErrorKind::Config,
+                "agy AppContainer root override must be an absolute path",
+            ));
+        }
+        return Ok(dir.to_path_buf());
+    }
+    if let Some(raw) = ac_root_env {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if !path.is_absolute() {
+                return Err(VyaneError::new(
+                    ErrorKind::Config,
+                    "VYANE_AGY_AC_ROOT must be an absolute path",
+                ));
+            }
+            return Ok(path);
+        }
+    }
+    if let Some(raw) = local_appdata_env {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let base = PathBuf::from(trimmed);
+            if !base.is_absolute() {
+                return Err(VyaneError::new(
+                    ErrorKind::Config,
+                    "LOCALAPPDATA must be an absolute path",
+                ));
+            }
+            return Ok(base.join("vyane").join("agy-appcontainer"));
+        }
+    }
+    let base = dirs::data_local_dir()
+        .or_else(dirs::home_dir)
+        .ok_or_else(|| {
+            VyaneError::new(
+                ErrorKind::Config,
+                "cannot resolve local application data directory for agy AppContainer root",
+            )
+        })?;
+    Ok(base.join("vyane").join("agy-appcontainer"))
+}
+
+/// Convert `prepare_launch`'s `vendor_argv` into the argument slice passed to
+/// [`vyane_win_sandbox::AppContainerSpec`], omitting the leading executable
+/// token and trailing `--add-dir <workdir>` pair (because `vyane-win-sandbox`
+/// stages the binary and appends `--workspace <snapshot_dir>`).
+#[must_use]
+pub fn appcontainer_vendor_args(vendor_argv: &[String]) -> Vec<OsString> {
+    let without_bin = vendor_argv.get(1..).unwrap_or(&[]);
+    let stripped = if without_bin.len() >= 2 && without_bin[without_bin.len() - 2] == "--add-dir" {
+        &without_bin[..without_bin.len() - 2]
+    } else {
+        without_bin
+    };
+    stripped.iter().map(OsString::from).collect()
 }
 
 /// Resolve `agy`'s writable state directory (`override_dir`, else
@@ -699,7 +901,7 @@ fn validate_conversation_handle(id: &str) -> Result<String> {
     Ok(id.to_owned())
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 fn classify_exit(
     code: i32,
     stdout: &str,
@@ -737,6 +939,188 @@ fn classify_exit(
     })
 }
 
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn execute_windows_appcontainer_turn(
+    bin: &str,
+    search_path: Option<&OsStr>,
+    ac_root: &Path,
+    ac_profile: &str,
+    prepared: AgyPreparedLaunch,
+    sandbox: Sandbox,
+    timeout: Option<Duration>,
+    cancel: CancellationToken,
+) -> Result<HarnessOutcome> {
+    use std::io::{Read as _, Write as _};
+
+    // Read-only preflight probe: never writes registry entries or directories.
+    let status = vyane_win_sandbox::doctor_with_profile(ac_root, ac_profile).map_err(|err| {
+        VyaneError::new(
+            ErrorKind::Unsupported,
+            format!(
+                "Windows AppContainer sandbox check failed: {err}; inspect with `vyane sandbox agy doctor`"
+            ),
+        )
+    })?;
+    if !status.available() {
+        let guidance = if status.initialized && !status.backup_exclusions {
+            "Windows AppContainer sandbox for agy is missing valid .kopiaignore backup exclusions; inspect with `vyane sandbox agy doctor` or reset via `vyane sandbox agy uninstall` and `vyane sandbox agy login`".to_owned()
+        } else {
+            format!(
+                "Windows AppContainer sandbox for agy is not initialized or not signed in (registered={}, initialized={}, login_store_present={}); run `vyane sandbox agy login` first",
+                status.registered, status.initialized, status.login_store_present
+            )
+        };
+        return Err(VyaneError::new(ErrorKind::Unsupported, guidance));
+    }
+
+    if !prepared.workdir.is_dir() {
+        return Err(VyaneError::new(
+            ErrorKind::Config,
+            "agy workdir does not exist or is not a directory",
+        ));
+    }
+
+    let executable =
+        crate::probe::resolve_windows_standalone_exe(bin, search_path).map_err(|probe| {
+            VyaneError::new(
+                ErrorKind::SpawnFailed,
+                format!(
+                    "agy executable {bin:?} is not available ({})",
+                    probe.reason.as_str()
+                ),
+            )
+        })?;
+
+    let args = appcontainer_vendor_args(&prepared.vendor_argv);
+    let spec = vyane_win_sandbox::AppContainerSpec {
+        root: ac_root,
+        executable: &executable,
+        workspace: &prepared.workdir,
+        hide_paths: &prepared.hide_paths,
+        args: &args,
+        sandbox,
+    };
+
+    if cancel.is_cancelled() {
+        return Err(VyaneError::cancelled());
+    }
+
+    let started = Instant::now();
+    let mut child = vyane_win_sandbox::run_in_appcontainer_with_profile(&spec, ac_profile)
+        .map_err(|err| {
+            let kind = match err.kind() {
+                std::io::ErrorKind::Unsupported => ErrorKind::Unsupported,
+                std::io::ErrorKind::WouldBlock => ErrorKind::RateLimited,
+                _ => ErrorKind::SpawnFailed,
+            };
+            VyaneError::with_source(
+                kind,
+                format!("failed launching agy inside Windows AppContainer: {err}"),
+                err,
+            )
+        })?;
+
+    let stdin_pipe = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let payload = prepared.stdin_payload.into_bytes();
+
+    let stdin_handle = std::thread::spawn(move || -> Option<std::io::Error> {
+        let mut tx = stdin_pipe?;
+        tx.write_all(&payload).and_then(|()| tx.flush()).err()
+    });
+
+    let stdout_handle = std::thread::spawn(move || -> String {
+        let Some(mut rx) = stdout_pipe else {
+            return String::new();
+        };
+        let mut buf = Vec::new();
+        let _ = rx.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let stderr_handle = std::thread::spawn(move || -> String {
+        let Some(mut rx) = stderr_pipe else {
+            return String::new();
+        };
+        let mut buf = Vec::new();
+        let _ = rx.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    enum WaitState {
+        Exited(u32),
+        Cancelled,
+        TimedOut,
+    }
+
+    let poll_slice = Duration::from_millis(20);
+    let wait_state = loop {
+        if cancel.is_cancelled() {
+            break WaitState::Cancelled;
+        }
+        if let Some(limit) = timeout
+            && started.elapsed() >= limit
+        {
+            break WaitState::TimedOut;
+        }
+        let slice = timeout.map_or(poll_slice, |limit| {
+            limit.saturating_sub(started.elapsed()).min(poll_slice)
+        });
+        match child.wait_timeout(slice) {
+            Ok(Some(code)) => break WaitState::Exited(code),
+            Ok(None) => {}
+            Err(err) => {
+                drop(child);
+                let _ = stdin_handle.join();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(VyaneError::with_source(
+                    ErrorKind::Io,
+                    "failed waiting on Windows AppContainer agy process",
+                    err,
+                ));
+            }
+        }
+    };
+
+    let elapsed = started.elapsed();
+    // Dropping `child` closes the kill-on-close Job Object, destroys the
+    // off-screen desktop, removes `work/<uuid>`, and releases the slot lock,
+    // ensuring any lingering grandchild pipe handles close immediately.
+    drop(child);
+
+    let stdin_err = stdin_handle.join().unwrap_or(None);
+    let stdout_text = stdout_handle.join().unwrap_or_default();
+    let stderr_text = stderr_handle.join().unwrap_or_default();
+
+    match wait_state {
+        WaitState::Cancelled => Err(VyaneError::cancelled()),
+        WaitState::TimedOut => Err(VyaneError::new(ErrorKind::Timeout, "agy harness timed out")),
+        WaitState::Exited(raw_code) => {
+            if raw_code == 0
+                && let Some(err) = stdin_err
+            {
+                return Err(VyaneError::with_source(
+                    ErrorKind::Io,
+                    "failed writing prompt to agy stdin",
+                    err,
+                ));
+            }
+            let exit_code = if raw_code == 0 {
+                0
+            } else {
+                i32::try_from(raw_code)
+                    .ok()
+                    .filter(|&c| c != 0)
+                    .unwrap_or(1)
+            };
+            classify_exit(exit_code, &stdout_text, &stderr_text, elapsed)
+        }
+    }
+}
+
 #[async_trait]
 impl Harness for AgyHarness {
     fn kind(&self) -> HarnessKind {
@@ -749,23 +1133,46 @@ impl Harness for AgyHarness {
             crate::probe::binary_available(&self.bin).await
                 && crate::probe::binary_available("bwrap").await
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            let Ok(ac_root) = self.resolved_appcontainer_root() else {
+                return false;
+            };
+            let Ok(ac_profile) = self.resolved_appcontainer_profile() else {
+                return false;
+            };
+            let bin = self.bin.clone();
+            let search_path = self.lookup_search_path();
+            tokio::task::spawn_blocking(move || {
+                crate::probe::resolve_windows_standalone_exe(&bin, search_path.as_deref()).is_ok()
+                    && vyane_win_sandbox::check_available_with_profile(&ac_root, &ac_profile)
+                        .unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false)
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             false
         }
     }
 
     async fn run(&self, job: HarnessJob, cancel: CancellationToken) -> Result<HarnessOutcome> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = cancel;
             // Validate job options first so bad sandbox/model/effort/extra_args
-            // fail with their specific reason even on non-Linux hosts.
+            // fail with their specific reason even on unsupported hosts.
             let _prepared = self.prepare_launch(&job)?;
             Err(VyaneError::new(
                 ErrorKind::Unsupported,
-                "agy read-only view requires Linux bubblewrap (bwrap); unconfined bare agy is never started",
+                "agy read-only sandbox requires Linux bubblewrap (bwrap) or Windows AppContainer; unconfined bare agy is never started",
             ))
+        }
+
+        #[cfg(windows)]
+        {
+            self.run_windows(job, cancel).await
         }
 
         #[cfg(target_os = "linux")]
@@ -975,5 +1382,66 @@ mod tests {
         let err_nonzero = classify_exit(2, "", "boom", Duration::from_millis(10)).unwrap_err();
         assert_eq!(err_nonzero.kind, ErrorKind::HarnessFailed);
         assert!(err_nonzero.message.contains("code 2"));
+    }
+
+    #[test]
+    fn appcontainer_helpers_strip_host_workdir_and_validate_paths_and_profiles() {
+        let vendor = s(&[
+            "agy",
+            "-p=",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--disable-slash-commands",
+            "--model",
+            "example-model",
+            "--effort",
+            "high",
+            "--add-dir",
+            "/workspace/host-dir",
+        ]);
+        let stripped = appcontainer_vendor_args(&vendor);
+        assert_eq!(
+            stripped,
+            vec![
+                OsString::from("-p="),
+                OsString::from("--input-format"),
+                OsString::from("stream-json"),
+                OsString::from("--output-format"),
+                OsString::from("stream-json"),
+                OsString::from("--disable-slash-commands"),
+                OsString::from("--model"),
+                OsString::from("example-model"),
+                OsString::from("--effort"),
+                OsString::from("high"),
+            ]
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let custom_root = tmp.path().join("custom-ac");
+        let harness = AgyHarness::new()
+            .with_appcontainer_root(&custom_root)
+            .with_appcontainer_test_profile("vyane.agy.test.0193c5a0-1234-7000-8000-000000000001");
+        assert_eq!(harness.resolved_appcontainer_root().unwrap(), custom_root);
+        assert_eq!(
+            harness.resolved_appcontainer_profile().unwrap(),
+            "vyane.agy.test.0193c5a0-1234-7000-8000-000000000001"
+        );
+
+        let bad_profile = AgyHarness::new().with_appcontainer_test_profile("Microsoft.Invalid");
+        assert_eq!(
+            bad_profile
+                .resolved_appcontainer_profile()
+                .unwrap_err()
+                .kind,
+            ErrorKind::Config
+        );
+
+        let rel_root = AgyHarness::new().with_appcontainer_root("relative/ac-root");
+        assert_eq!(
+            rel_root.resolved_appcontainer_root().unwrap_err().kind,
+            ErrorKind::Config
+        );
     }
 }

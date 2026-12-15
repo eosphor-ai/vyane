@@ -343,3 +343,359 @@ fn real_process_files_handles_desktop_and_job() -> io::Result<()> {
     assert_eq!(fs::read_dir(f.path.join("work"))?.count(), 0);
     Ok(())
 }
+
+#[test]
+fn uninstall_and_diagnose_enforce_marker_locks_allowlist_and_idempotency() -> io::Result<()> {
+    let f = Fixture::new()?;
+
+    // Uninitialized diagnose and idempotent uninstall create nothing.
+    let uninit = diagnose_with_profile(&f.path, &f.name)?;
+    assert!(!uninit.status.initialized && !uninit.status.registered && !uninit.sddl_valid);
+    assert_eq!(uninit.orphan_workdirs, 0);
+    assert_eq!(uninit.token_leak_hits, 0);
+    assert!(uninit.error.is_none());
+    assert!(!f.path.exists());
+
+    let absent_uninstall = uninstall_with_profile(&f.path, &f.name)?;
+    assert_eq!(
+        absent_uninstall,
+        UninstallOutcome {
+            profile_deleted: false,
+            root_removed: false,
+        }
+    );
+    assert!(!f.path.exists());
+
+    // Arbitrary profile names are rejected before any filesystem or registry touch.
+    let plain_dir = f.temp.path().join("plain-user-dir");
+    fs::create_dir(&plain_dir)?;
+    fs::write(plain_dir.join("keep.txt"), b"important")?;
+    assert_eq!(
+        uninstall_with_profile(&plain_dir, "Microsoft.NotVyane")
+            .expect_err("reject non-vyane profile")
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+
+    // Initialize the throwaway test profile, then verify unmarked directory refusal
+    // neither deletes plain_dir nor unregisters the profile.
+    f.init()?;
+    let unmarked_err =
+        uninstall_with_profile(&plain_dir, &f.name).expect_err("refuse unmarked directory");
+    assert!(
+        unmarked_err.to_string().contains(MARKER),
+        "unexpected error: {unmarked_err}"
+    );
+    assert_eq!(fs::read(plain_dir.join("keep.txt"))?, b"important");
+    assert!(Sid::derive(&f.name)?.registered()?);
+
+    // Populate credential store (must never be read for token leaks), a log with
+    // synthetic prefixes, and a stale unlocked UUID workdir.
+    File::create(f.path.join("home").join("authstore.enc"))?
+        .write_all(b"ya29.must-never-be-counted-in-store")?;
+    fs::write(
+        f.path.join("home").join("session.log"),
+        b"trace ya29.synthetic and 1//0refresh\n",
+    )?;
+    let stale_work = f.path.join("work").join(uuid::Uuid::now_v7().to_string());
+    fs::create_dir(&stale_work)?;
+
+    let diag = diagnose_with_profile(&f.path, &f.name)?;
+    assert!(diag.status.available());
+    assert!(diag.sddl_valid);
+    assert_eq!(diag.orphan_workdirs, 1);
+    assert_eq!(diag.token_leak_hits, 2);
+    // Read-only diagnose must not remove stale_work or create maintenance.lock.
+    assert!(stale_work.exists());
+    assert!(!f.path.join("slots").join("maintenance.lock").exists());
+
+    // Active slot lock blocks uninstall before deleting root or unregistering profile.
+    let held_slot = slots::slot(&f.path.join("slots"))?;
+    let busy_err = uninstall_with_profile(&f.path, &f.name).expect_err("refuse busy slot");
+    assert_eq!(busy_err.kind(), io::ErrorKind::WouldBlock);
+    assert!(f.path.exists() && Sid::derive(&f.name)?.registered()?);
+    drop(held_slot);
+
+    // Junction inside home must be unlinked without deleting target contents.
+    let external_target = f.temp.path().join("external-target");
+    fs::create_dir(&external_target)?;
+    fs::write(external_target.join("survive.txt"), b"safe")?;
+    assert!(
+        Command::new("cmd.exe")
+            .creation_flags(0x08000000)
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(f.path.join("home").join("link-out"))
+            .arg(&external_target)
+            .output()?
+            .status
+            .success()
+    );
+
+    let removed = uninstall_with_profile(&f.path, &f.name)?;
+    assert_eq!(
+        removed,
+        UninstallOutcome {
+            profile_deleted: true,
+            root_removed: true,
+        }
+    );
+    assert!(!f.path.exists());
+    assert!(!Sid::derive(&f.name)?.registered()?);
+    assert_eq!(fs::read(external_target.join("survive.txt"))?, b"safe");
+
+    // Second uninstall is idempotent.
+    let again = uninstall_with_profile(&f.path, &f.name)?;
+    assert_eq!(
+        again,
+        UninstallOutcome {
+            profile_deleted: false,
+            root_removed: false,
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn uninstall_midway_failure_preserves_marker_kopiaignore_and_retries_cleanly() -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let f = Fixture::new()?;
+    f.init()?;
+    fs::write(
+        f.path.join("home").join("authstore.enc"),
+        b"synthetic-oauth-store",
+    )?;
+    {
+        let root = Root::open(&f.path, &f.name, false)?.expect("initialized root");
+        root.stage(&f.exe)?;
+    }
+
+    // Hold `bin/agy.exe` with FILE_SHARE_READ only (no FILE_SHARE_DELETE),
+    // simulating antivirus/indexer or concurrent handle contention mid-uninstall.
+    let held_image = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+        .open(f.path.join("bin").join("agy.exe"))?;
+
+    let err = uninstall_with_profile(&f.path, &f.name)
+        .expect_err("locked staged image must abort uninstall fail-closed");
+    let _ = err;
+
+    // Root, marker, backup exclusion, credentials, and profile registration must all remain intact.
+    assert!(f.path.exists(), "sandbox root must remain present");
+    assert!(
+        f.path.join(MARKER).exists(),
+        "marker must survive partial uninstall failure so retry remains possible"
+    );
+    assert!(
+        f.path.join(".kopiaignore").exists(),
+        ".kopiaignore must survive partial uninstall failure so home/ stays excluded from backups"
+    );
+    assert_eq!(
+        fs::read(f.path.join("home").join("authstore.enc"))?,
+        b"synthetic-oauth-store"
+    );
+    assert!(
+        Sid::derive(&f.name)?.registered()?,
+        "AppContainer profile must remain registered when directory deletion fails"
+    );
+
+    // Releasing the handle allows a retry of `uninstall_with_profile` to succeed cleanly.
+    drop(held_image);
+    let retried = uninstall_with_profile(&f.path, &f.name)?;
+    assert_eq!(
+        retried,
+        UninstallOutcome {
+            profile_deleted: true,
+            root_removed: true,
+        }
+    );
+    assert!(!f.path.exists());
+    assert!(!Sid::derive(&f.name)?.registered()?);
+    Ok(())
+}
+
+#[test]
+fn uninstall_holds_maintenance_and_all_slot_locks_throughout_deletion_phase() -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let f = Fixture::new()?;
+    f.init()?;
+    fs::write(f.path.join("home").join("authstore.enc"), b"synthetic")?;
+    let stale_run = f.path.join("work").join(uuid::Uuid::now_v7().to_string());
+    fs::create_dir(&stale_run)?;
+    fs::write(stale_run.join("run.lock"), b"")?;
+    fs::write(stale_run.join("payload.txt"), b"stale")?;
+    {
+        let root = Root::open(&f.path, &f.name, false)?.expect("initialized root");
+        root.stage(&f.exe)?;
+    }
+
+    // Hold `bin/agy.exe` without FILE_SHARE_DELETE so `uninstall_with_profile`
+    // enters the deletion phase and blocks ~520ms inside `retry_io` on `bin/agy.exe`.
+    let held_image = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+        .open(f.path.join("bin").join("agy.exe"))?;
+
+    let finished = AtomicBool::new(false);
+    std::thread::scope(|scope| -> io::Result<()> {
+        let worker = scope.spawn(|| {
+            let res = uninstall_with_profile(&f.path, &f.name);
+            finished.store(true, Ordering::Release);
+            res
+        });
+
+        let start = Instant::now();
+        while f.path.join("work").exists() && f.path.join(".kopiaignore").exists() {
+            assert!(
+                !finished.load(Ordering::Acquire),
+                "uninstall finished before entering deletion phase"
+            );
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "timed out waiting for deletion phase"
+            );
+            sleep(Duration::from_millis(5));
+        }
+
+        assert!(
+            !finished.load(Ordering::Acquire),
+            "uninstall must still be mid-deletion while retry_io is blocked on bin/agy.exe"
+        );
+
+        // Concurrent slot acquisition must fail closed with WouldBlock across all 6 slots.
+        let slot_err = slots::slot(&f.path.join("slots"))
+            .expect_err("all 6 slots must remain exclusively locked during deletion");
+        assert_eq!(slot_err.kind(), io::ErrorKind::WouldBlock);
+
+        // Concurrent maintenance lock acquisition must also see the lock held.
+        let maint_probe =
+            open_existing_lock_nofollow(&f.path.join("slots").join("maintenance.lock"))?
+                .expect("maintenance.lock must exist and be held during deletion");
+        assert!(
+            !FileExt::try_lock_exclusive(&maint_probe)?,
+            "maintenance.lock must remain exclusively locked during deletion"
+        );
+        drop(maint_probe);
+
+        // Concurrent launch attempt must fail closed without spawning or creating work/<uuid>.
+        assert!(
+            f.launch(Sandbox::ReadOnly).is_err(),
+            "concurrent launch must be refused while uninstall deletion is in progress"
+        );
+
+        assert!(
+            !finished.load(Ordering::Acquire),
+            "lock probes must complete while uninstall is still in the deletion phase"
+        );
+
+        let res = worker.join().expect("uninstall thread");
+        assert!(res.is_err(), "locked bin/agy.exe must fail uninstall");
+        Ok(())
+    })?;
+
+    drop(held_image);
+    let cleaned = uninstall_with_profile(&f.path, &f.name)?;
+    assert_eq!(
+        cleaned,
+        UninstallOutcome {
+            profile_deleted: true,
+            root_removed: true,
+        }
+    );
+    assert!(!f.path.exists());
+    assert!(!Sid::derive(&f.name)?.registered()?);
+    Ok(())
+}
+
+#[test]
+fn uninstall_missing_root_refuses_when_profile_registered_and_is_idempotent_when_unregistered()
+-> io::Result<()> {
+    let f = Fixture::new()?;
+
+    // 1. Missing root + unregistered profile -> idempotent success.
+    assert_eq!(
+        uninstall_with_profile(&f.path, &f.name)?,
+        UninstallOutcome {
+            profile_deleted: false,
+            root_removed: false,
+        }
+    );
+
+    // 2. Missing root (e.g. mistyped `--root`) + registered profile -> fail-closed refusal!
+    f.init()?;
+    let mistyped_root = f.temp.path().join("mistyped-nonexistent-root");
+    let err = uninstall_with_profile(&mistyped_root, &f.name)
+        .expect_err("missing root must not silently unregister an active profile");
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    assert!(
+        Sid::derive(&f.name)?.registered()?,
+        "active profile must remain registered after mistyped-root refusal"
+    );
+    assert!(
+        f.path.exists(),
+        "real sandbox root must remain untouched after mistyped-root refusal"
+    );
+
+    // Clean uninstall against the real root still succeeds.
+    let cleaned = uninstall_with_profile(&f.path, &f.name)?;
+    assert_eq!(
+        cleaned,
+        UninstallOutcome {
+            profile_deleted: true,
+            root_removed: true,
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn uninstall_refuses_forged_marker_directory_without_protected_sandbox_dacl() -> io::Result<()> {
+    let f = Fixture::new()?;
+    f.init()?;
+
+    // Plain user directory with a manually planted `.vyane-agy-appcontainer` marker
+    // (lacking the 4-principal protected AppContainer DACL and low-integrity label).
+    let forged = f.temp.path().join("forged-marker-dir");
+    fs::create_dir(&forged)?;
+    fs::write(forged.join(MARKER), b"vyane\n")?;
+    fs::write(forged.join("important.txt"), b"keep-safe")?;
+
+    let err = uninstall_with_profile(&forged, &f.name)
+        .expect_err("forged marker directory without protected sandbox DACL must be refused");
+    assert_eq!(err.to_string(), ACL_REJECTED);
+    assert_eq!(fs::read(forged.join("important.txt"))?, b"keep-safe");
+    assert!(forged.join(MARKER).exists());
+    assert!(Sid::derive(&f.name)?.registered()?);
+
+    // Directory created with a different AppContainer SID's protected DACL must also be refused.
+    let other_name = format!("vyane.agy.test.{}", uuid::Uuid::now_v7());
+    let other_sid = Sid::derive(&other_name)?;
+    let wrong_sid_dir = f.temp.path().join("wrong-sid-dir");
+    layout(&wrong_sid_dir, &other_sid, None)?;
+    fs::write(
+        wrong_sid_dir.join("home").join("note.txt"),
+        b"other-container",
+    )?;
+
+    let wrong_err = uninstall_with_profile(&wrong_sid_dir, &f.name)
+        .expect_err("sandbox root owned by a different container SID must be refused");
+    assert_eq!(wrong_err.to_string(), ACL_REJECTED);
+    assert_eq!(
+        fs::read(wrong_sid_dir.join("home").join("note.txt"))?,
+        b"other-container"
+    );
+    assert!(Sid::derive(&f.name)?.registered()?);
+
+    let cleaned = uninstall_with_profile(&f.path, &f.name)?;
+    assert_eq!(
+        cleaned,
+        UninstallOutcome {
+            profile_deleted: true,
+            root_removed: true,
+        }
+    );
+    Ok(())
+}
