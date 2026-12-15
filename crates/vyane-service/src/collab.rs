@@ -812,8 +812,10 @@ impl CollaborationExecutor for ServiceCollaborationExecutor<'_> {
         let params = DispatchParams {
             task: input.prompt.clone(),
             target: selector,
+            harness: None,
+            model: None,
             workdir: None,
-            sandbox: Sandbox::ReadOnly,
+            sandbox: Some(Sandbox::ReadOnly),
             session: None,
             system: None,
             timeout_secs: Some(self.timeout_secs),

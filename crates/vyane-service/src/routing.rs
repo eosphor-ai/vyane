@@ -22,14 +22,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use vyane_config::caller_exclusion::{CallerEndpointConfig, effective_exclusions};
 use vyane_config::{RawFailoverElement, ResolvedConfig};
-use vyane_core::{BoundTarget, Effort, EffortSupport, TaskSpec};
+use vyane_core::{BoundTarget, Effort, EffortSupport, Sandbox, TaskSpec, VyaneError};
 use vyane_router::{
     ComplexitySignals, RouteDecision, RouteEffort, RoutePreferenceTable, RouteTargetPreference,
     effort_for_tier,
 };
 
 use crate::config::LoadedConfig;
-use crate::selector::resolve_target_chain;
+use crate::selector::{RequestTargetOverrides, resolve_dispatch_chain, resolve_target_chain};
 
 /// Parameters for routing a task. The task text is the primary input; the rest
 /// are optional signals that can override the inferred complexity.
@@ -95,6 +95,9 @@ pub struct DispatchPlan {
     pub selector: String,
     pub chain: Vec<BoundTarget>,
     pub route: Option<RouteResult>,
+    pub profile_default_sandbox: Option<Sandbox>,
+    pub profile_max_sandbox: Option<Sandbox>,
+    pub profile_admits_explicit_harness: bool,
 }
 
 /// Resolve an explicit selector or execute the complete auto-routing path.
@@ -121,10 +124,15 @@ pub fn plan_dispatch_with(
     quota_snapshot: Option<&Path>,
 ) -> Result<DispatchPlan> {
     if !selector.eq_ignore_ascii_case("auto") {
+        let resolved =
+            resolve_dispatch_chain(loaded, selector, &RequestTargetOverrides::default())?;
         return Ok(DispatchPlan {
-            selector: selector.to_string(),
-            chain: resolve_target_chain(loaded, selector)?,
+            selector: resolved.selector,
+            chain: resolved.chain,
             route: None,
+            profile_default_sandbox: resolved.profile_default_sandbox,
+            profile_max_sandbox: resolved.profile_max_sandbox,
+            profile_admits_explicit_harness: resolved.profile_admits_explicit_harness,
         });
     }
 
@@ -132,8 +140,9 @@ pub fn plan_dispatch_with(
     route_params.quota_snapshot = quota_snapshot.map(Path::to_path_buf);
     let allow_frontier = route_params.allow_frontier;
     let route = route_task(&loaded.config, route_params)?;
-    let chain = resolve_target_chain(loaded, &route.profile)?;
-    let mut chain = guard_route_chain(loaded, &route.profile, chain, allow_frontier)?;
+    let resolved =
+        resolve_dispatch_chain(loaded, &route.profile, &RequestTargetOverrides::default())?;
+    let mut chain = guard_route_chain(loaded, &route.profile, resolved.chain, allow_frontier)?;
     apply_route_effort(&mut chain, &route.decision);
     record_route_labels(task, &route, &chain);
 
@@ -141,6 +150,9 @@ pub fn plan_dispatch_with(
         selector: route.profile.clone(),
         chain,
         route: Some(route),
+        profile_default_sandbox: resolved.profile_default_sandbox,
+        profile_max_sandbox: resolved.profile_max_sandbox,
+        profile_admits_explicit_harness: false,
     })
 }
 
@@ -178,6 +190,39 @@ pub fn plan_dispatch_with_effort(
     let mut plan = plan_dispatch_with(loaded, selector, task, quota_snapshot)?;
     apply_request_effort(&mut plan.chain, effort)?;
     Ok(plan)
+}
+
+/// Plan a dispatch with optional per-request `--harness` / `-m/--model` overrides
+/// and optional explicit effort.
+pub fn plan_dispatch_with_overrides(
+    loaded: &LoadedConfig,
+    selector: &str,
+    overrides: &RequestTargetOverrides,
+    task: &mut TaskSpec,
+    quota_snapshot: Option<&Path>,
+    effort: Option<Effort>,
+) -> Result<DispatchPlan> {
+    if selector.eq_ignore_ascii_case("auto") {
+        if overrides.harness.is_some() || overrides.model.is_some() {
+            return Err(VyaneError::config(
+                "automatic routing (`auto`) cannot be combined with explicit `harness` or `model` overrides",
+            )
+            .into());
+        }
+        return plan_dispatch_with_effort(loaded, selector, task, quota_snapshot, effort);
+    }
+    let mut resolved = resolve_dispatch_chain(loaded, selector, overrides)?;
+    if let Some(effort) = effort {
+        apply_request_effort(&mut resolved.chain, effort)?;
+    }
+    Ok(DispatchPlan {
+        selector: resolved.selector,
+        chain: resolved.chain,
+        route: None,
+        profile_default_sandbox: resolved.profile_default_sandbox,
+        profile_max_sandbox: resolved.profile_max_sandbox,
+        profile_admits_explicit_harness: resolved.profile_admits_explicit_harness,
+    })
 }
 
 /// An explicit per-request effort that the single named CLI harness target

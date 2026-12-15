@@ -1085,8 +1085,10 @@ impl DecomposeStepExecutor for ServiceDecomposeExecutor<'_> {
         let params = DispatchParams {
             task: step.prompt.clone(),
             target: step.target.as_str().to_owned(),
+            harness: None,
+            model: None,
             workdir: None,
-            sandbox: Sandbox::ReadOnly,
+            sandbox: Some(Sandbox::ReadOnly),
             session: None,
             system: None,
             timeout_secs: Some(self.timeout_secs),

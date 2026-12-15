@@ -572,8 +572,10 @@ async fn continuity_execute(
             DispatchParams {
                 task: prompt,
                 target: selector,
+                harness: None,
+                model: None,
                 workdir: Some(approval.workdir.clone()),
-                sandbox: core_sandbox(approval.sandbox),
+                sandbox: Some(core_sandbox(approval.sandbox)),
                 session: None,
                 system: None,
                 timeout_secs: Some(approval.timeout_secs),

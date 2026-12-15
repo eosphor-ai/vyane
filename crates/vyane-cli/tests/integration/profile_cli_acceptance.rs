@@ -571,3 +571,79 @@ fn project_write_edits_only_the_project_file() {
     assert_private(&project);
     assert!(!root.path().join("appdata").exists());
 }
+
+#[test]
+fn profile_write_updates_harness_and_allow_explicit_harness_on_trusted_layer_only() {
+    let root = common::private_tempdir();
+    let trusted = root.path().join("trusted-user.toml");
+    write_fixture(&trusted);
+
+    // 1. Trusted user config accepts `--harness` + `--allow-explicit-harness`.
+    let written = vyane(root.path())
+        .args(["--config"])
+        .arg(&trusted)
+        .args([
+            "profile",
+            "write",
+            "review",
+            "--harness",
+            "opencode",
+            "--allow-explicit-harness",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_code(&written, 0, "trusted profile write explicit harness");
+    assert_no_secret(&written);
+    let report: Value = serde_json::from_slice(&written.stdout).unwrap();
+    assert_eq!(report["status"], "written");
+    assert_eq!(report["harness"], "opencode");
+    assert_eq!(report["allow_explicit_harness"], true);
+
+    let shown = vyane(root.path())
+        .args(["--config"])
+        .arg(&trusted)
+        .args(["profile", "show", "review", "--json"])
+        .output()
+        .unwrap();
+    assert_code(&shown, 0, "show review after explicit harness write");
+    let shown_json: Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(shown_json["profile"]["harness"], "opencode");
+    assert_eq!(shown_json["profile"]["allow_explicit_harness"], true);
+
+    // 2. `--project` conflicts with `--allow-explicit-harness` (exit 2), leaving `.vyane/config.toml` untouched.
+    let project = root.path().join(".vyane").join("config.toml");
+    write_fixture(&project);
+    let project_before = fs::read(&project).unwrap();
+    let rejected_project_flag = vyane(root.path())
+        .args([
+            "profile",
+            "write",
+            "--project",
+            "review",
+            "--allow-explicit-harness",
+        ])
+        .output()
+        .unwrap();
+    assert_code(&rejected_project_flag, 2, "project flag conflict");
+    assert_eq!(fs::read(&project).unwrap(), project_before);
+
+    // 3. Passing `--config .vyane/config.toml` (with or without `--dry-run`) is also
+    //    classified as `ProjectUntrusted` and refused exit 2 without touching the file.
+    for dry_run in [false, true] {
+        let mut cmd = vyane(root.path());
+        cmd.args(["--config"]).arg(&project).args([
+            "profile",
+            "write",
+            "review",
+            "--allow-explicit-harness",
+        ]);
+        if dry_run {
+            cmd.arg("--dry-run");
+        }
+        let rejected = cmd.output().unwrap();
+        assert_code(&rejected, 2, "project path via --config");
+        assert!(rejected.stdout.is_empty());
+        assert_eq!(fs::read(&project).unwrap(), project_before);
+    }
+}

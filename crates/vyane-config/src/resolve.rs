@@ -6,15 +6,26 @@
 use std::collections::BTreeMap;
 
 use vyane_core::{
-    AdapterTransport, BoundTarget, EnvPolicy, ErrorKind, GenParams, HarnessKind, ModelId, Result,
-    Sandbox, Target, VyaneError,
+    AdapterTransport, BoundTarget, Endpoint, EnvPolicy, ErrorKind, GenParams, HarnessKind, ModelId,
+    Result, Sandbox, Target, VyaneError,
 };
 use vyane_provider::ProviderRegistry;
 
 use crate::layer::ConfigLayers;
 use crate::model::{
     HarnessPermissionCeiling, NativePermissionCeiling, ProfilePatch, RawFailoverElement,
+    default_cli_protocol_for_harness,
 };
+
+/// One resolved named profile along with its profile-level sandbox defaults,
+/// sandbox ceiling, and explicit-harness admission metadata.
+#[derive(Debug, Clone)]
+pub struct ResolvedProfileTarget {
+    pub bound: BoundTarget,
+    pub sandbox: Option<Sandbox>,
+    pub max_sandbox: Option<Sandbox>,
+    pub allow_explicit_harness: bool,
+}
 
 /// The fully merged config, ready to resolve profiles and failover chains
 /// against. A thin wrapper over [`ConfigLayers`] — kept as a separate type
@@ -67,29 +78,32 @@ impl ResolvedConfig {
         self.resolve_failover_with(name, &real_env_lookup)
     }
 
-    /// Same as [`Self::resolve_profile`], but reads API keys through an
-    /// injected lookup instead of the real process environment. Lets tests
-    /// exercise resolution deterministically without mutating process-global
-    /// state, which the 2024 edition makes `unsafe` and which would race
-    /// across parallel test threads.
-    pub fn resolve_profile_with(
-        &self,
-        name: &str,
-        env_lookup: &dyn Fn(&str) -> Option<String>,
-    ) -> Result<BoundTarget> {
-        let patch = self.profile(name)?;
-        self.resolve_profile_patch(patch, name, env_lookup)
+    /// Resolve one profile by name into a [`ResolvedProfileTarget`], preserving
+    /// its `sandbox`, `max_sandbox`, and `allow_explicit_harness` metadata.
+    pub fn resolve_profile_target(&self, name: &str) -> Result<ResolvedProfileTarget> {
+        self.resolve_profile_target_with(name, &real_env_lookup)
     }
 
-    /// Same as [`Self::resolve_failover`], with an injected env lookup.
-    pub fn resolve_failover_with(
+    /// Same as [`Self::resolve_profile_target`], with an injected env lookup.
+    pub fn resolve_profile_target_with(
         &self,
         name: &str,
         env_lookup: &dyn Fn(&str) -> Option<String>,
-    ) -> Result<Vec<BoundTarget>> {
+    ) -> Result<ResolvedProfileTarget> {
         let patch = self.profile(name)?;
-        let primary = self.resolve_profile_patch(patch, name, env_lookup)?;
-        let mut chain = vec![primary];
+        self.resolve_profile_patch_target(patch, name, env_lookup)
+    }
+
+    /// Resolve a profile's full failover chain together with the primary
+    /// profile's [`ResolvedProfileTarget`] metadata.
+    pub fn resolve_failover_targets_with(
+        &self,
+        name: &str,
+        env_lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<(ResolvedProfileTarget, Vec<BoundTarget>)> {
+        let patch = self.profile(name)?;
+        let primary = self.resolve_profile_patch_target(patch, name, env_lookup)?;
+        let mut chain = vec![primary.bound.clone()];
 
         if let Some(elements) = &patch.failover {
             for element in elements {
@@ -108,31 +122,117 @@ impl ResolvedConfig {
                 chain.push(bound);
             }
         }
-        Ok(chain)
+        Ok((primary, chain))
     }
 
-    fn resolve_profile_patch(
+    /// Same as [`Self::resolve_profile`], but reads API keys through an
+    /// injected lookup instead of the real process environment. Lets tests
+    /// exercise resolution deterministically without mutating process-global
+    /// state, which the 2024 edition makes `unsafe` and which would race
+    /// across parallel test threads.
+    pub fn resolve_profile_with(
+        &self,
+        name: &str,
+        env_lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<BoundTarget> {
+        Ok(self.resolve_profile_target_with(name, env_lookup)?.bound)
+    }
+
+    /// Same as [`Self::resolve_failover`], with an injected env lookup.
+    pub fn resolve_failover_with(
+        &self,
+        name: &str,
+        env_lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Vec<BoundTarget>> {
+        Ok(self.resolve_failover_targets_with(name, env_lookup)?.1)
+    }
+
+    fn resolve_profile_patch_target(
         &self,
         patch: &ProfilePatch,
         profile_name: &str,
         env_lookup: &dyn Fn(&str) -> Option<String>,
-    ) -> Result<BoundTarget> {
-        let provider_id = patch.provider.as_deref().ok_or_else(|| {
-            VyaneError::new(
+    ) -> Result<ResolvedProfileTarget> {
+        if let (Some(sandbox), Some(max_sandbox)) = (patch.sandbox, patch.max_sandbox)
+            && !sandbox.is_within(max_sandbox)
+        {
+            return Err(VyaneError::new(
                 ErrorKind::Config,
-                format!("profile `{profile_name}` has no `provider` set"),
-            )
-        })?;
-        let provider = self.providers.get(provider_id)?;
+                format!(
+                    "profile `{profile_name}` sandbox `{sandbox}` exceeds its configured \
+                     max_sandbox `{max_sandbox}`"
+                ),
+            ));
+        }
 
-        let protocol = patch.protocol.unwrap_or(provider.protocol);
         let harness = parse_harness(patch.harness.as_deref(), profile_name)?;
-        // Sandbox is validated here so profile authors get immediate
-        // feedback on typos, but it is not carried on `Target`/`BoundTarget`
-        // — it belongs to `TaskSpec` at dispatch time (`vyane_core::task`).
-        let _sandbox: Sandbox = patch.sandbox.unwrap_or_default();
-        let model = provider.resolve_model(patch.model.as_ref())?;
-        let endpoint = provider.resolve_endpoint_with(env_lookup)?;
+        if harness.is_none() && patch.protocol_is_cli && patch.protocol.is_none() {
+            return Err(VyaneError::new(
+                ErrorKind::Config,
+                format!(
+                    "profile `{profile_name}` declares `protocol = \"cli\"` and cannot run \
+                     without a CLI harness (`harness = \"none\"`)"
+                ),
+            ));
+        }
+        let provider_id = match patch
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(id) => id,
+            None if harness.is_some() => "local",
+            None => {
+                return Err(VyaneError::new(
+                    ErrorKind::Config,
+                    format!("profile `{profile_name}` has no `provider` set"),
+                ));
+            }
+        };
+
+        let (protocol, model, endpoint) = match self.providers.get(provider_id) {
+            Ok(provider) => {
+                let protocol = match (patch.protocol, patch.protocol_is_cli, harness.as_ref()) {
+                    (Some(explicit), _, _) => explicit,
+                    (None, true, Some(kind)) => default_cli_protocol_for_harness(kind),
+                    _ => provider.protocol,
+                };
+                let model = provider.resolve_model(patch.primary_model())?;
+                let endpoint = provider.resolve_endpoint_with(env_lookup)?;
+                (protocol, model, endpoint)
+            }
+            Err(not_found) => {
+                if provider_id == "local" {
+                    let Some(ref kind) = harness else {
+                        return Err(VyaneError::new(
+                            ErrorKind::Config,
+                            format!(
+                                "profile `{profile_name}` uses `provider = \"local\"` without an \
+                                 HTTP endpoint and cannot run without a CLI harness"
+                            ),
+                        ));
+                    };
+                    let protocol = patch
+                        .protocol
+                        .unwrap_or_else(|| default_cli_protocol_for_harness(kind));
+                    let model = patch
+                        .primary_model()
+                        .cloned()
+                        .unwrap_or_else(|| ModelId::new(""));
+                    let endpoint = Endpoint {
+                        base_url: String::new(),
+                        auth: None,
+                    };
+                    (protocol, model, endpoint)
+                } else {
+                    return Err(not_found);
+                }
+            }
+        };
+
+        patch.validate_model_allowed(profile_name, &model)?;
+
         let params = gen_params_from_patch(patch);
         let transport = transport_for(&harness);
         if transport == AdapterTransport::DirectHttp {
@@ -142,16 +242,21 @@ impl ResolvedConfig {
             )?;
         }
 
-        Ok(BoundTarget {
-            target: Target {
-                provider: vyane_core::ProviderId::new(provider_id.to_string()),
-                protocol,
-                harness,
-                model,
+        Ok(ResolvedProfileTarget {
+            bound: BoundTarget {
+                target: Target {
+                    provider: vyane_core::ProviderId::new(provider_id.to_string()),
+                    protocol,
+                    harness,
+                    model,
+                },
+                transport,
+                endpoint: Some(endpoint),
+                params,
             },
-            transport,
-            endpoint: Some(endpoint),
-            params,
+            sandbox: patch.sandbox,
+            max_sandbox: patch.max_sandbox,
+            allow_explicit_harness: patch.allows_explicit_harness(),
         })
     }
 
@@ -198,7 +303,13 @@ impl ResolvedConfig {
         if bound.target.harness.is_none() {
             return Ok(None);
         }
-        let provider = self.providers.get(bound.target.provider.as_str())?;
+        let provider = match self.providers.get(bound.target.provider.as_str()) {
+            Ok(provider) => provider,
+            Err(_) if bound.target.provider.as_str() == "local" => {
+                return Ok(Some(EnvPolicy::scrubbed()));
+            }
+            Err(err) => return Err(err),
+        };
         let endpoint = bound
             .endpoint
             .as_ref()
@@ -618,5 +729,83 @@ mod tests {
             .unwrap();
         assert_eq!(bound.target.protocol, Protocol::OpenaiChat);
         assert_eq!(bound.transport, AdapterTransport::DirectHttp);
+    }
+
+    #[test]
+    fn resolve_profile_target_preserves_sandbox_allow_explicit_harness_and_local_cli_protocol() {
+        let config = config_from_toml(
+            r#"
+            [profiles.local-agy]
+            provider = "local"
+            protocol = "cli"
+            harness = "agy"
+            model = "gemini-review"
+            sandbox = "read-only"
+            max_sandbox = "read-only"
+            allow_explicit_harness = true
+            allowed_models = ["gemini-review", "gemini-fast"]
+
+            [profiles.local-grok]
+            provider = "local"
+            protocol = "cli"
+            harness = "grok-build"
+            model = "grok-code"
+            sandbox = "write"
+            allow_explicit_harness = true
+            "#,
+        );
+
+        let agy = config
+            .resolve_profile_target_with("local-agy", &|_| None)
+            .expect("implicit local + protocol=cli profile must resolve");
+        assert_eq!(agy.bound.transport, AdapterTransport::CliWrap);
+        assert_eq!(agy.bound.target.provider, ProviderId::new("local"));
+        assert_eq!(agy.bound.target.protocol, Protocol::Gemini);
+        assert_eq!(agy.bound.target.harness, Some(HarnessKind::from("agy")));
+        assert_eq!(agy.bound.target.model, ModelId::new("gemini-review"));
+        assert_eq!(agy.sandbox, Some(Sandbox::ReadOnly));
+        assert_eq!(agy.max_sandbox, Some(Sandbox::ReadOnly));
+        assert!(agy.allow_explicit_harness);
+
+        let grok = config
+            .resolve_profile_target_with("local-grok", &|_| None)
+            .unwrap();
+        assert_eq!(grok.sandbox, Some(Sandbox::Write));
+        assert_eq!(grok.bound.target.protocol, Protocol::OpenaiResponses);
+        assert!(grok.allow_explicit_harness);
+    }
+
+    #[test]
+    fn resolve_profile_rejects_sandbox_exceeding_profile_max_sandbox_and_disallowed_model() {
+        let bad_sandbox = config_from_toml(
+            r#"
+            [profiles.contradictory]
+            provider = "local"
+            protocol = "cli"
+            harness = "grok-build"
+            model = "grok-code"
+            sandbox = "full"
+            max_sandbox = "write"
+            "#,
+        );
+        let err = bad_sandbox
+            .resolve_profile_target_with("contradictory", &|_| None)
+            .expect_err("profile sandbox > max_sandbox must fail closed");
+        assert_eq!(err.kind, ErrorKind::Config);
+
+        let bad_model = config_from_toml(
+            r#"
+            [profiles.locked]
+            provider = "local"
+            protocol = "cli"
+            harness = "agy"
+            model = "unlisted-model"
+            allowed_models = ["gemini-review"]
+            "#,
+        );
+        let err = bad_model
+            .resolve_profile_target_with("locked", &|_| None)
+            .expect_err("model outside allowed_models must fail closed");
+        assert_eq!(err.kind, ErrorKind::Config);
     }
 }

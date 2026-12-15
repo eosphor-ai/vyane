@@ -25,10 +25,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use vyane_core::HarnessKind;
 use vyane_core::securefile::{
     OpenFlags, PRIVATE_FILE_MODE, fsync_directory, make_private, open_nofollow, replace,
 };
 use vyane_core::text::sha256_hex;
+
+use crate::layer::{LayerTrust, classify_config_path_trust};
 
 /// Maximum Unicode scalar values allowed in a model identifier.
 pub const MAX_MODEL_LEN: usize = 200;
@@ -61,6 +64,8 @@ pub struct ProfileEdit {
     pub model: Option<String>,
     pub models: Option<Vec<String>>,
     pub description: Option<String>,
+    pub harness: Option<String>,
+    pub allow_explicit_harness: Option<bool>,
     pub expected_version: Option<String>,
 }
 
@@ -130,9 +135,24 @@ pub fn apply_profile_edit(
             "profile name must be non-empty and free of control characters".to_owned(),
         ));
     }
-    if edit.model.is_none() && edit.models.is_none() && edit.description.is_none() {
+    if edit.model.is_none()
+        && edit.models.is_none()
+        && edit.description.is_none()
+        && edit.harness.is_none()
+        && edit.allow_explicit_harness.is_none()
+    {
         return Err(ProfileWriteError::Validation(
-            "at least one of model, models, or description must be provided".to_owned(),
+            "at least one of model, models, description, harness, or allow_explicit_harness must be provided"
+                .to_owned(),
+        ));
+    }
+
+    if (edit.harness.is_some() || edit.allow_explicit_harness.is_some())
+        && classify_config_path_trust(path) == LayerTrust::ProjectUntrusted
+    {
+        return Err(ProfileWriteError::Validation(
+            "harness and allow_explicit_harness can only be written to a trusted user config file, not project .vyane/config.toml"
+                .to_owned(),
         ));
     }
 
@@ -161,8 +181,21 @@ pub fn apply_profile_edit(
         .as_deref()
         .map(validate_description)
         .transpose()?;
+    let validated_harness = edit
+        .harness
+        .as_deref()
+        .map(validate_harness_name)
+        .transpose()?;
 
     let resolved = resolve_target_path(path, trusted_roots)?;
+    if (validated_harness.is_some() || edit.allow_explicit_harness.is_some())
+        && classify_config_path_trust(&resolved) == LayerTrust::ProjectUntrusted
+    {
+        return Err(ProfileWriteError::Validation(
+            "harness and allow_explicit_harness can only be written to a trusted user config file, not project .vyane/config.toml"
+                .to_owned(),
+        ));
+    }
     let original_bytes = std::fs::read(&resolved)
         .map_err(|err| ProfileWriteError::Io(format!("read {}: {err}", resolved.display())))?;
     let previous_version = sha256_hex(&original_bytes);
@@ -190,6 +223,15 @@ pub fn apply_profile_edit(
 
     if let Some(desc) = validated_description {
         profile_table.insert("description".to_owned(), toml::Value::String(desc));
+    }
+    if let Some(harness) = validated_harness {
+        profile_table.insert("harness".to_owned(), toml::Value::String(harness));
+    }
+    if let Some(allow) = edit.allow_explicit_harness {
+        profile_table.insert(
+            "allow_explicit_harness".to_owned(),
+            toml::Value::Boolean(allow),
+        );
     }
 
     if validated_model.is_some() || validated_models.is_some() {
@@ -389,6 +431,31 @@ fn validate_model_name(raw: &str, location: &str) -> Result<String, ProfileWrite
     if trimmed.chars().count() > MAX_MODEL_LEN {
         return Err(ProfileWriteError::Validation(format!(
             "{location} must be at most {MAX_MODEL_LEN} characters"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_harness_name(raw: &str) -> Result<String, ProfileWriteError> {
+    if contains_control_chars(raw) {
+        return Err(ProfileWriteError::Validation(
+            "harness must not contain control characters or newlines".to_owned(),
+        ));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ProfileWriteError::Validation(
+            "harness must be non-empty".to_owned(),
+        ));
+    }
+    if trimmed.chars().any(|ch| ch.is_ascii_uppercase()) {
+        return Err(ProfileWriteError::Validation(format!(
+            "harness `{trimmed}` must be lowercase"
+        )));
+    }
+    if trimmed != "none" && !HarnessKind::from(trimmed).is_supported_cli() {
+        return Err(ProfileWriteError::Validation(format!(
+            "unsupported harness `{trimmed}`; expected `none` or a supported CLI harness"
         )));
     }
     Ok(trimmed.to_owned())

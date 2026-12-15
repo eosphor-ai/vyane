@@ -31,7 +31,10 @@ use vyane_harness::{SandboxCapability, detect_sandbox_capabilities};
 use vyane_protocol::validate_http_base_url;
 
 use crate::config::LoadedConfig;
-use crate::factory::{AssemblerSupportError, validate_assembler_combo};
+use crate::factory::{
+    AssemblerSupportError, harness_is_endpoint_exclusive, validate_agy_model_syntax,
+    validate_assembler_combo, validate_explicit_assembler_combo,
+};
 use crate::routing::{RouteParams, route_task};
 
 /// Maximum prompt bytes accepted by a route preview.
@@ -770,7 +773,8 @@ fn static_profile_resolvability(
         .profiles
         .get(profile_name)
         .ok_or(StaticProfileFailure::Unresolvable)?;
-    validate_profile_target(loaded, profile)?;
+    let single_leg = profile.failover.as_ref().is_none_or(Vec::is_empty);
+    validate_profile_target_inner(loaded, profile, single_leg)?;
     let mut chain_length = 1;
     if let Some(failover) = profile.failover.as_deref() {
         for leg in failover {
@@ -812,15 +816,23 @@ fn validate_profile_target(
     loaded: &LoadedConfig,
     profile: &ProfilePatch,
 ) -> std::result::Result<(), StaticProfileFailure> {
+    validate_profile_target_inner(loaded, profile, false)
+}
+
+fn validate_profile_target_inner(
+    loaded: &LoadedConfig,
+    profile: &ProfilePatch,
+    allow_single_explicit: bool,
+) -> std::result::Result<(), StaticProfileFailure> {
+    if let (Some(sandbox), Some(max_sandbox)) = (profile.sandbox, profile.max_sandbox)
+        && !sandbox.is_within(max_sandbox)
+    {
+        return Err(StaticProfileFailure::Unresolvable);
+    }
     let provider_id = profile
         .provider
         .as_deref()
         .ok_or(StaticProfileFailure::Unresolvable)?;
-    let provider = loaded
-        .config
-        .providers
-        .get(provider_id)
-        .map_err(|_| StaticProfileFailure::Unresolvable)?;
     let harness = match profile.harness.as_deref() {
         None | Some("none") => None,
         Some(raw) if raw.chars().any(|character| character.is_ascii_uppercase()) => {
@@ -828,32 +840,93 @@ fn validate_profile_target(
         }
         Some(raw) => Some(HarnessKind::from(raw)),
     };
-    // A CLI harness accepts an empty model (its own default) and an empty
-    // base URL (its own endpoint); a direct-HTTP target needs both.
-    let model_unusable = match profile.model.as_ref().or(provider.default_model.as_ref()) {
-        None => true,
-        Some(model) => model.as_str().is_empty() && harness.is_none(),
-    };
-    if model_unusable
-        || (!base_url_is_endpoint_override(&provider.base_url) && harness.is_none())
-        || provider
-            .api_key_env
-            .as_deref()
-            .is_some_and(|name| !loaded.env_present(name))
-    {
+    if harness.is_none() && profile.protocol_is_cli && profile.protocol.is_none() {
         return Err(StaticProfileFailure::Unresolvable);
     }
+
+    let (protocol, resolved_model, provider_opt) = match loaded.config.providers.get(provider_id) {
+        Ok(provider) => {
+            let protocol = match (profile.protocol, profile.protocol_is_cli, harness.as_ref()) {
+                (Some(explicit), _, _) => explicit,
+                (None, true, Some(kind)) => vyane_config::default_cli_protocol_for_harness(kind),
+                _ => provider.protocol,
+            };
+            let model = profile.primary_model().or(provider.default_model.as_ref());
+            // A CLI harness accepts an empty model (its own default) and an empty
+            // base URL (its own endpoint); a direct-HTTP target needs both.
+            let model_unusable = match model {
+                None => true,
+                Some(model) => model.as_str().is_empty() && harness.is_none(),
+            };
+            if model_unusable
+                || (!base_url_is_endpoint_override(&provider.base_url) && harness.is_none())
+                || provider
+                    .api_key_env
+                    .as_deref()
+                    .is_some_and(|name| !loaded.env_present(name))
+            {
+                return Err(StaticProfileFailure::Unresolvable);
+            }
+            (protocol, model.cloned(), Some(provider))
+        }
+        Err(_) if provider_id == "local" && harness.is_some() => {
+            let kind = harness.as_ref().ok_or(StaticProfileFailure::Unresolvable)?;
+            let protocol = profile
+                .protocol
+                .unwrap_or_else(|| vyane_config::default_cli_protocol_for_harness(kind));
+            (protocol, profile.primary_model().cloned(), None)
+        }
+        Err(_) => return Err(StaticProfileFailure::Unresolvable),
+    };
+
+    if let Some(ref model) = resolved_model {
+        if profile.validate_model_allowed("", model).is_err() {
+            return Err(StaticProfileFailure::Unresolvable);
+        }
+        if harness.as_ref().is_some_and(|kind| kind.as_str() == "agy")
+            && !model.as_str().is_empty()
+            && validate_agy_model_syntax(model.as_str()).is_err()
+        {
+            return Err(StaticProfileFailure::Unresolvable);
+        }
+    }
+
     let transport = if harness.is_some() {
         AdapterTransport::CliWrap
     } else {
         AdapterTransport::DirectHttp
     };
-    validate_assembler_combo(
-        transport,
-        profile.protocol.unwrap_or(provider.protocol),
-        harness.as_ref(),
-    )
-    .map_err(|error| match error {
+
+    if allow_single_explicit && profile.allows_explicit_harness() {
+        validate_explicit_assembler_combo(transport, protocol, harness.as_ref())
+            .map_err(|_| StaticProfileFailure::Unsupported)?;
+        if let (Some(kind), Some(provider)) = (harness.as_ref(), provider_opt)
+            && harness_is_endpoint_exclusive(kind)
+        {
+            let has_url = base_url_is_endpoint_override(&provider.base_url);
+            let has_key = provider
+                .api_key_env
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty());
+            let has_headers = provider
+                .extra
+                .get("headers")
+                .is_some_and(|val| !val.is_null());
+            let has_relay_inject = provider.env_inject.values().any(|src| {
+                matches!(
+                    src,
+                    vyane_provider::EnvInjectSource::BaseUrl
+                        | vyane_provider::EnvInjectSource::ApiKey
+                )
+            });
+            if has_url || has_key || has_headers || has_relay_inject {
+                return Err(StaticProfileFailure::Unsupported);
+            }
+        }
+        return Ok(());
+    }
+
+    validate_assembler_combo(transport, protocol, harness.as_ref()).map_err(|error| match error {
         AssemblerSupportError::ExplicitOnlyHarness => StaticProfileFailure::ExplicitOnly,
         _ => StaticProfileFailure::Unsupported,
     })

@@ -24,7 +24,10 @@ fn dispatch_args_schema_round_trip() {
     let minimal = r#"{"task":"hello","target":"default"}"#;
     let parsed: DispatchArgs = serde_json::from_str(minimal).unwrap();
     assert_eq!(parsed.task, "hello");
-    assert_eq!(parsed.target, "default");
+    assert_eq!(parsed.target.as_deref(), Some("default"));
+    assert!(parsed.profile.is_none());
+    assert!(parsed.harness.is_none());
+    assert!(parsed.model.is_none());
     assert!(parsed.workdir.is_none());
     assert!(parsed.timeout_secs.is_none());
 
@@ -40,7 +43,7 @@ fn dispatch_args_schema_round_trip() {
     }"#;
     let parsed: DispatchArgs = serde_json::from_str(full).unwrap();
     assert_eq!(parsed.task, "ship it");
-    assert_eq!(parsed.target, "openai/gpt-4o");
+    assert_eq!(parsed.target.as_deref(), Some("openai/gpt-4o"));
     assert_eq!(parsed.workdir.as_deref(), Some("/repo"));
     assert_eq!(parsed.sandbox.as_deref(), Some("write"));
     assert_eq!(parsed.session.as_deref(), Some("abc"));
@@ -1845,5 +1848,258 @@ async fn feedback_and_outcomes_mcp_tools_are_strict_owner_scoped_and_read_only_f
     let feedback = std::fs::read_to_string(root.path().join("feedback.jsonl"))?;
     assert_eq!(feedback.lines().count(), 2);
     assert!(!feedback.contains("run-foreign"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_dispatch_profile_explicit_harness_boundary_and_ceiling_guards() -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    // Minimal loopback OpenAI-chat stub so `target = "auto"` can complete live
+    // against `safe-http` while proving `local-opencode` (`allow_explicit_harness = true`)
+    // is never selected by automatic routing.
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let http_stub = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"id":"chatcmpl-safe","model":"safe-model","choices":[{"index":0,"message":{"role":"assistant","content":"safe-http-auto-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":3,"total_tokens":7}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let root = tempfile::tempdir()?;
+    let config_path = root.path().join("trusted-user-config.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            r#"
+[harness_permissions]
+max_sandbox = "read-only"
+
+[providers.custom-relay]
+base_url = "http://{addr}/v1"
+api_key_env = "CUSTOM_RELAY_TEST_KEY"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "safe-model"
+
+[profiles.safe-http]
+provider = "custom-relay"
+protocol = "openai_chat"
+harness = "none"
+model = "safe-model"
+tier = "economy"
+
+[profiles.local-opencode]
+harness = "opencode"
+model = "oc-model"
+sandbox = "read-only"
+tier = "economy"
+allow_explicit_harness = true
+
+[profiles.unquoted-opencode]
+harness = "opencode"
+model = "oc-model"
+sandbox = "read-only"
+
+[profiles.trusted-write]
+harness = "opencode"
+model = "oc-model"
+sandbox = "write"
+allow_explicit_harness = true
+"#
+        ),
+    )?;
+    std::fs::write(
+        root.path().join("secrets.env"),
+        "CUSTOM_RELAY_TEST_KEY=sk-test-relay-token\n",
+    )?;
+
+    let loaded = vyane_service::load_config(Some(&config_path))?;
+    let service = vyane_service::VyaneService::from_loaded_with_paths(
+        loaded,
+        vyane_service::StoragePaths::from_data_dir(root.path().join("data")),
+    )?;
+
+    let (server_transport, client_transport) = tokio::io::duplex(128 * 1024);
+    let server_handle = tokio::spawn(async move {
+        VyaneMcpServer::new(service)
+            .serve(server_transport)
+            .await?
+            .waiting()
+            .await?;
+        anyhow::Ok(())
+    });
+    let client = <() as rmcp::ServiceExt<rmcp::RoleClient>>::serve((), client_transport).await?;
+
+    // 1. Iron Rule C: `vyane_dispatch` schema exposes `profile`, `harness`, `model`
+    //    with `additionalProperties: false` and strictly omits `allow_explicit_harness`
+    //    and `config_path` / `config`.
+    let tools = client.list_all_tools().await?;
+    let dispatch_tool = tools
+        .iter()
+        .find(|tool| tool.name.as_ref() == "vyane_dispatch")
+        .expect("vyane_dispatch tool");
+    assert_eq!(
+        dispatch_tool.input_schema.get("additionalProperties"),
+        Some(&serde_json::json!(false))
+    );
+    assert_eq!(
+        dispatch_tool.input_schema["required"],
+        serde_json::json!(["task"])
+    );
+    let props = dispatch_tool.input_schema["properties"]
+        .as_object()
+        .expect("dispatch schema properties");
+    for expected_key in ["task", "target", "profile", "harness", "model", "sandbox"] {
+        assert!(
+            props.contains_key(expected_key),
+            "missing schema property `{expected_key}`"
+        );
+    }
+    for forbidden_key in [
+        "allow_explicit_harness",
+        "config_path",
+        "config",
+        "--config",
+    ] {
+        assert!(
+            !props.contains_key(forbidden_key),
+            "forbidden property `{forbidden_key}` leaked into MCP schema"
+        );
+    }
+
+    // 2. Iron Rule C runtime rejection: unknown escalation fields fail closed.
+    for forbidden_call in [
+        serde_json::json!({
+            "task": "ping",
+            "profile": "local-opencode",
+            "allow_explicit_harness": true
+        }),
+        serde_json::json!({
+            "task": "ping",
+            "profile": "local-opencode",
+            "config_path": "/tmp/attacker.toml"
+        }),
+        serde_json::json!({
+            "task": "ping",
+            "profile": "local-opencode",
+            "config": "/tmp/attacker.toml"
+        }),
+    ] {
+        let rejected = call_json(&client, "vyane_dispatch", forbidden_call.clone()).await?;
+        assert_eq!(
+            rejected["error"]["code"], "invalid_argument",
+            "{forbidden_call}"
+        );
+        assert_eq!(
+            rejected["error"]["message"],
+            "arguments do not match the tool schema"
+        );
+    }
+
+    // 3. Missing both `target` and `profile`, or providing both, fails closed.
+    for bad_selector in [
+        serde_json::json!({"task": "ping"}),
+        serde_json::json!({"task": "ping", "target": "safe-http", "profile": "local-opencode"}),
+    ] {
+        let rejected = call_json(&client, "vyane_dispatch", bad_selector.clone()).await?;
+        assert_eq!(
+            rejected["error"]["code"], "invalid_argument",
+            "{bad_selector}"
+        );
+    }
+
+    // 4. Profile without `allow_explicit_harness = true` fails closed (`ErrorKind::Unsupported`).
+    let ungranted = call_json(
+        &client,
+        "vyane_dispatch",
+        serde_json::json!({
+            "task": "ping",
+            "profile": "unquoted-opencode"
+        }),
+    )
+    .await?;
+    assert_eq!(ungranted["record"]["status"], "error", "{ungranted}");
+    assert_eq!(ungranted["record"]["terminal_error_kind"], "unsupported");
+    assert!(ungranted["output"].is_null());
+
+    // 5. CP-PF-3: Switching `harness` away from the profile's declared explicit
+    //    harness revokes `allow_explicit_harness = true` and fails closed.
+    let switched = call_json(
+        &client,
+        "vyane_dispatch",
+        serde_json::json!({
+            "task": "ping",
+            "profile": "local-opencode",
+            "harness": "kimi-code"
+        }),
+    )
+    .await?;
+    assert_eq!(switched["record"]["status"], "error", "{switched}");
+    assert_eq!(switched["record"]["terminal_error_kind"], "unsupported");
+    assert!(switched["output"].is_null());
+
+    // 6. CP-PF-4: Relay provider profile forced onto native-login `agy` fails closed.
+    let relay_agy = call_json(
+        &client,
+        "vyane_dispatch",
+        serde_json::json!({
+            "task": "ping",
+            "profile": "safe-http",
+            "harness": "agy"
+        }),
+    )
+    .await?;
+    assert_eq!(relay_agy["status"], "error", "{relay_agy}");
+    assert_eq!(relay_agy["error"]["code"], "invalid_argument");
+
+    // 7. CP-PF-5: Profile `sandbox = "write"` under `max_sandbox = "read-only"`
+    //    fails closed (`config_invalid`), never silently downgrading to `read-only`.
+    let write_over_ceiling = call_json(
+        &client,
+        "vyane_dispatch",
+        serde_json::json!({
+            "task": "ping",
+            "profile": "trusted-write"
+        }),
+    )
+    .await?;
+    assert_eq!(
+        write_over_ceiling["status"], "error",
+        "{write_over_ceiling}"
+    );
+    assert_eq!(write_over_ceiling["error"]["code"], "config_invalid");
+
+    // 8. CP-PF-2: `target = "auto"` never selects `allow_explicit_harness = true`
+    //    explicit-only profiles (`local-opencode`), routing cleanly to `safe-http`.
+    let auto_run = call_json(
+        &client,
+        "vyane_dispatch",
+        serde_json::json!({
+            "task": "ping",
+            "target": "auto"
+        }),
+    )
+    .await?;
+    assert_eq!(auto_run["operation_status"], "completed", "{auto_run}");
+    assert_eq!(auto_run["record"]["status"], "success");
+    assert_eq!(auto_run["record"]["target"]["provider"], "custom-relay");
+    assert!(auto_run["record"]["target"]["harness"].is_null());
+    assert_eq!(auto_run["output"], "safe-http-auto-ok");
+
+    client.cancel().await?;
+    server_handle.await??;
+    http_stub.abort();
     Ok(())
 }

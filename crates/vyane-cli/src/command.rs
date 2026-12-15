@@ -731,12 +731,60 @@ fn finish_foreground_dispatch(
     Ok(exit_for_completed_dispatch(status, &persistence))
 }
 
+fn apply_cli_plan_sandbox_and_ceiling(
+    loaded: &LoadedConfig,
+    requested_sandbox: Option<Sandbox>,
+    plan: &vyane_service::DispatchPlan,
+    admit_explicit: bool,
+    task: &mut TaskSpec,
+) -> vyane_core::Result<()> {
+    let effective = requested_sandbox
+        .or(plan.profile_default_sandbox)
+        .unwrap_or(Sandbox::ReadOnly);
+    task.sandbox = effective;
+
+    let has_cli_leg = plan
+        .chain
+        .iter()
+        .any(|target| target.transport == AdapterTransport::CliWrap);
+    if has_cli_leg && !effective.is_within(loaded.harness_sandbox_ceiling()) {
+        return Err(VyaneError::new(
+            ErrorKind::Config,
+            "requested CLI-harness sandbox exceeds configured maximum",
+        ));
+    }
+    if let Some(profile_ceiling) = plan.profile_max_sandbox
+        && !effective.is_within(profile_ceiling)
+    {
+        return Err(VyaneError::new(
+            ErrorKind::Config,
+            format!(
+                "requested sandbox `{effective}` exceeds profile max_sandbox `{profile_ceiling}`"
+            ),
+        ));
+    }
+    if plan.chain.len() == 1
+        && let Some(kind) = plan.chain[0].target.harness.as_ref()
+        && kind.is_known_cli()
+        && (!kind.is_explicit_only() || admit_explicit)
+        && kind.as_str() != "agy"
+        && !kind.capabilities().supports_sandbox(effective)
+    {
+        return Err(VyaneError::new(
+            ErrorKind::Unsupported,
+            format!("harness `{kind}` does not support `{effective}` sandbox"),
+        ));
+    }
+    Ok(())
+}
+
 async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> Result<ExitCode> {
-    let selection = match TargetSelection::from_flags(
+    let (selection, overrides) = match TargetSelection::from_flags(
         args.target.as_deref(),
         args.provider.as_deref(),
         args.model.as_deref(),
         args.profile.as_deref(),
+        args.harness.as_deref(),
     ) {
         Ok(selection) => selection,
         Err(error) => {
@@ -768,6 +816,7 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
             return Ok(ExitCode::from(2));
         }
     };
+    let requested_sandbox = args.sandbox.map(Sandbox::from);
     // Input-phase failures exit 2 (mirroring `check`), so wrappers can tell
     // "fix your invocation/config" apart from "the run failed" (exit 1). This
     // validation runs FIRST — before `--detach` spawns anything — so bad input
@@ -784,7 +833,7 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
             let mut task = vyane_service::build_task_spec(
                 task_text.clone(),
                 args.workdir.clone(),
-                args.sandbox.into(),
+                requested_sandbox.unwrap_or(Sandbox::ReadOnly),
                 args.system.clone(),
                 args.timeout,
                 args.label.clone(),
@@ -802,18 +851,38 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
                 task.session = Some(SessionRef::try_new(session.clone())?);
             }
             task.native_resume = args.resume.clone();
-            let plan = vyane_service::plan_dispatch_with_effort(
+            let plan = vyane_service::plan_dispatch_with_overrides(
                 &loaded,
                 &selector,
+                &overrides,
                 &mut task,
                 args.quota_snapshot.as_deref(),
                 args.effort,
+            )?;
+            apply_cli_plan_sandbox_and_ceiling(
+                &loaded,
+                requested_sandbox,
+                &plan,
+                args.allow_explicit_harness || plan.profile_admits_explicit_harness,
+                &mut task,
             )?;
             vyane_kernel::validate_explicit_native_resume(&task, &plan.chain)?;
             if explicit_harness_failover_rejected(&args, &plan.chain) {
                 bail!(
                     "--allow-explicit-harness requires a single target and cannot be used with failover chains containing explicit-only harnesses"
                 );
+            }
+            if plan.profile_admits_explicit_harness
+                && plan.chain.len() > 1
+                && plan.chain.iter().any(|bound| {
+                    bound
+                        .target
+                        .harness
+                        .as_ref()
+                        .is_some_and(HarnessKind::is_explicit_only)
+                })
+            {
+                bail!("explicit-only harnesses cannot be used inside a multi-leg failover chain");
             }
             Ok((loaded, plan, task))
         });
@@ -824,6 +893,7 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
             return Ok(ExitCode::from(2));
         }
     };
+    let admit_explicit = args.allow_explicit_harness || plan.profile_admits_explicit_harness;
 
     let existing_runtime = if let Some((manifest_path, explicit_target)) = rules_request {
         let rules_target = explicit_target.as_deref().unwrap_or(plan.selector.as_str());
@@ -834,8 +904,10 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
                 let ruled = service.task_from_dispatch(vyane_service::DispatchParams {
                     task: task.prompt.clone(),
                     target: plan.selector.clone(),
+                    harness: overrides.harness.clone(),
+                    model: overrides.model.clone(),
                     workdir: task.workdir.clone(),
-                    sandbox: task.sandbox,
+                    sandbox: Some(task.sandbox),
                     session: None,
                     system: task.system.clone(),
                     timeout_secs: task.timeout.map(|duration| duration.as_secs()),
@@ -871,9 +943,11 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
                 Some(runtime) => runtime,
                 None => Runtime::new(loaded.config.clone(), StoragePaths::resolve()?)?,
             };
-            let prepared = runtime.dispatcher.prepare(&task, plan.chain.clone())?;
-            runtime
-                .dispatcher
+            let explicit = admit_explicit
+                .then(|| explicit_harness_dispatcher(loaded.config.clone(), &runtime));
+            let dispatcher = explicit.as_ref().unwrap_or(&runtime.dispatcher);
+            let prepared = dispatcher.prepare(&task, plan.chain.clone())?;
+            dispatcher
                 .validate_session_admission(&task, &prepared)
                 .await?;
             Ok(prepared)
@@ -904,13 +978,24 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
         let request = DetachedRequest {
             task: task_text,
             target: plan.selector,
+            harness: overrides.harness,
+            model: overrides.model,
+            effective_sandbox: task.sandbox,
         };
         return spawn_detached_dispatch(config_path, frozen, request, target_snapshot, prepared);
     }
 
     let mode = DispatchOutputMode::from_args(&args);
-    let result =
-        run_foreground_dispatch(loaded, existing_runtime, plan.chain, task, &args, mode).await;
+    let result = run_foreground_dispatch(
+        loaded,
+        existing_runtime,
+        plan.chain,
+        task,
+        &args,
+        admit_explicit,
+        mode,
+    )
+    .await;
     if mode == DispatchOutputMode::Events
         && let Err(error) = &result
     {
@@ -927,6 +1012,7 @@ async fn run_foreground_dispatch(
     chain: Vec<BoundTarget>,
     task: TaskSpec,
     args: &DispatchArgs,
+    admit_explicit: bool,
     mode: DispatchOutputMode,
 ) -> Result<ExitCode> {
     // Events mode streams whenever the target can, without needing --stream.
@@ -935,9 +1021,7 @@ async fn run_foreground_dispatch(
         Some(runtime) => runtime,
         None => Runtime::new(loaded.config.clone(), StoragePaths::resolve()?)?,
     };
-    let explicit = args
-        .allow_explicit_harness
-        .then(|| explicit_harness_dispatcher(loaded.config, &runtime));
+    let explicit = admit_explicit.then(|| explicit_harness_dispatcher(loaded.config, &runtime));
     let dispatcher = explicit.as_ref().unwrap_or(&runtime.dispatcher);
     // Built once and shared by both the streaming attempt and the
     // non-streaming fallback below, so a ctrl-c during the streaming path is
@@ -1113,6 +1197,9 @@ async fn run_dispatch_streaming(
 struct DetachedRequest {
     task: String,
     target: String,
+    harness: Option<String>,
+    model: Option<String>,
+    effective_sandbox: Sandbox,
 }
 
 /// Freeze the dispatch request into a one-shot in-memory envelope and spawn a
@@ -1151,8 +1238,10 @@ fn spawn_detached_dispatch(
         run_id: run_id.clone(),
         task: request.task,
         target: request.target,
+        harness: request.harness,
+        model: request.model,
         workdir: args.workdir,
-        sandbox: vyane_core::Sandbox::from(args.sandbox).into(),
+        sandbox: request.effective_sandbox.into(),
         system: args.system,
         timeout_secs: args.timeout,
         labels: args.label,
@@ -1426,22 +1515,55 @@ async fn worker_body(
     let loaded = load_config(config_path.as_deref())
         .with_context(|| format!("load config for {}", args.id))?;
     let mut task = task_from_job(&job)?;
-    task.harness_lifecycle_reporter = Some(detached_harness_reporter(paths.clone()));
     // Reconstruct the exact parent-approved chain. Auto routes replay the same
     // frontier filtering and effort override; explicit routes resolve normally.
-    let chain = if task.labels.get("routing.mode").map(String::as_str) == Some("auto") {
-        vyane_service::replay_recorded_auto_chain(&loaded, &job.target, &task.labels)
-    } else {
-        resolve_target_chain(&loaded, &job.target).and_then(|mut chain| {
-            if let Some(effort) = job.effort {
-                vyane_service::apply_request_effort(&mut chain, effort)?;
-            }
-            Ok(chain)
-        })
+    let (chain, admit_explicit) =
+        if task.labels.get("routing.mode").map(String::as_str) == Some("auto") {
+            vyane_service::replay_recorded_auto_chain(&loaded, &job.target, &task.labels)
+                .map(|chain| (chain, false))
+        } else {
+            let overrides = vyane_service::RequestTargetOverrides {
+                harness: job.harness.clone(),
+                model: job.model.clone(),
+            };
+            vyane_service::resolve_dispatch_chain(&loaded, &job.target, &overrides).and_then(
+            |mut resolved| {
+                if let Some(effort) = job.effort {
+                    vyane_service::apply_request_effort(&mut resolved.chain, effort)?;
+                }
+                if resolved.profile_admits_explicit_harness
+                    && resolved.chain.len() > 1
+                    && resolved.chain.iter().any(|bound| {
+                        bound
+                            .target
+                            .harness
+                            .as_ref()
+                            .is_some_and(HarnessKind::is_explicit_only)
+                    })
+                {
+                    bail!(
+                        "explicit-only harnesses cannot be used inside a multi-leg failover chain"
+                    );
+                }
+                Ok((resolved.chain, resolved.profile_admits_explicit_harness))
+            },
+        )
+        }
+        .with_context(|| format!("resolve config/target for {}", args.id))?;
+    let primary_forbids_lifecycle_pipe = chain.first().is_some_and(|bound| {
+        bound
+            .target
+            .harness
+            .as_ref()
+            .is_some_and(|kind| matches!(kind.as_str(), "agy" | "grok-build"))
+    });
+    if !primary_forbids_lifecycle_pipe {
+        task.harness_lifecycle_reporter = Some(detached_harness_reporter(paths.clone()));
     }
-    .with_context(|| format!("resolve config/target for {}", args.id))?;
     verify_target_snapshot(&job.target_snapshot, &chain, &loaded.config)?;
-    let runtime = Runtime::new(loaded.config, storage)?;
+    let runtime = Runtime::new(loaded.config.clone(), storage)?;
+    let explicit = admit_explicit.then(|| explicit_harness_dispatcher(loaded.config, &runtime));
+    let dispatcher = explicit.as_ref().unwrap_or(&runtime.dispatcher);
     let inherited_pin = match job.capability_plan.as_ref() {
         Some(plan) if plan.requires_inherited_workdir => {
             let canonical_path = plan.canonical_workdir.as_deref().ok_or_else(|| {
@@ -1458,12 +1580,8 @@ async fn worker_body(
         _ => None,
     };
     let prepared = match inherited_pin {
-        Some(pinned) => {
-            runtime
-                .dispatcher
-                .prepare_with_pinned_workdir(&task, chain.clone(), pinned)
-        }
-        None => runtime.dispatcher.prepare(&task, chain.clone()),
+        Some(pinned) => dispatcher.prepare_with_pinned_workdir(&task, chain.clone(), pinned),
+        None => dispatcher.prepare(&task, chain.clone()),
     }
     .with_context(|| format!("re-admit capability plan for {}", args.id))?;
     if let Some(expected) = job.capability_plan.as_ref() {
@@ -1471,8 +1589,7 @@ async fn worker_body(
             .verify_capability_snapshot(expected)
             .with_context(|| format!("verify frozen capability plan for {}", args.id))?;
     }
-    runtime
-        .dispatcher
+    dispatcher
         .validate_session_admission(&task, &prepared)
         .await
         .with_context(|| format!("validate session admission for {}", args.id))?;
@@ -1524,8 +1641,7 @@ async fn worker_body(
 
     // From here, a failure still lands as a terminal `error` (invariant 2): the
     // `?` bubbles up to `run_worker`, which overwrites this `running` file.
-    let outcome = runtime
-        .dispatcher
+    let outcome = dispatcher
         .dispatch_prepared(&task, prepared, cancel)
         .await?;
     let record = outcome.record;
@@ -3390,8 +3506,10 @@ async fn run_broadcast(config_path: Option<PathBuf>, mut args: BroadcastArgs) ->
                 let ruled = service.task_from_dispatch(vyane_service::DispatchParams {
                     task: task.prompt.clone(),
                     target: rules_target.to_owned(),
+                    harness: None,
+                    model: None,
                     workdir: task.workdir.clone(),
-                    sandbox: task.sandbox,
+                    sandbox: Some(task.sandbox),
                     session: None,
                     system: task.system.clone(),
                     timeout_secs: task.timeout.map(|duration| duration.as_secs()),

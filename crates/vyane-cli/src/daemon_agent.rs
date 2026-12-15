@@ -405,8 +405,10 @@ impl DaemonAgentHost {
             .prepare_harness_dispatch(vyane_service::DispatchParams {
                 task: request.task.clone(),
                 target: request.target.clone(),
+                harness: None,
+                model: None,
                 workdir: requested_workdir.clone(),
-                sandbox,
+                sandbox: Some(sandbox),
                 session: None,
                 system: request.system.clone(),
                 timeout_secs: Some(timeout_seconds),

@@ -143,8 +143,10 @@ fn dispatch(target: &str, effort: Option<Effort>, labels: &[&str]) -> DispatchPa
     DispatchParams {
         task: "reply with ok".into(),
         target: target.into(),
+        harness: None,
+        model: None,
         workdir: None,
-        sandbox: Sandbox::ReadOnly,
+        sandbox: Some(Sandbox::ReadOnly),
         session: None,
         system: None,
         timeout_secs: None,

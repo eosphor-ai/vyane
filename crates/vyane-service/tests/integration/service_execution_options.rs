@@ -108,8 +108,10 @@ fn params(target: &str, workdir: &Path, sandbox: Sandbox) -> DispatchParams {
     DispatchParams {
         task: "reply with ok".into(),
         target: target.into(),
+        harness: None,
+        model: None,
         workdir: Some(workdir.to_path_buf()),
-        sandbox,
+        sandbox: Some(sandbox),
         session: Default::default(),
         system: Default::default(),
         timeout_secs: Default::default(),
@@ -799,8 +801,10 @@ fn task_params(
     DispatchParams {
         task: task.to_owned(),
         target: target.to_owned(),
+        harness: None,
+        model: None,
         workdir: Some(workdir.to_path_buf()),
-        sandbox,
+        sandbox: Some(sandbox),
         session: None,
         system: system.map(str::to_owned),
         timeout_secs,
@@ -1507,4 +1511,114 @@ async fn policy_allows_compliant_request() {
         .unwrap();
     assert_eq!(outcome.record.status, RunStatus::Success);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn trusted_named_profile_explicit_harness_and_monotonic_sandbox_ceiling_invariants() {
+    use vyane_config::HarnessPermissionCeiling;
+
+    let data = tempfile::tempdir().unwrap();
+    let profiles = profile_map(vec![
+        (
+            "trusted-write",
+            ProfilePatch {
+                provider: Some("local".into()),
+                protocol_is_cli: true,
+                harness: Some("opencode".into()),
+                model: Some(ModelId::new("review-model")),
+                sandbox: Some(Sandbox::Write),
+                allow_explicit_harness: Some(true),
+                ..Default::default()
+            },
+        ),
+        (
+            "trusted-agy",
+            ProfilePatch {
+                provider: Some("local".into()),
+                protocol_is_cli: true,
+                harness: Some("agy".into()),
+                model: Some(ModelId::new("gemini-review")),
+                sandbox: Some(Sandbox::ReadOnly),
+                allow_explicit_harness: Some(true),
+                tier: Some("economy".into()),
+                ..Default::default()
+            },
+        ),
+    ]);
+
+    let mut config = loaded_config(profiles);
+    // Simulate a managed / host read-only ceiling (`CP-PF-5`).
+    config.config.harness_permission_ceilings = vec![HarnessPermissionCeiling {
+        max_sandbox: Sandbox::ReadOnly,
+    }];
+    let service =
+        VyaneService::from_loaded_with_paths(config, StoragePaths::from_data_dir(data.path()))
+            .unwrap();
+
+    // 1. CP-PF-5: `--profile trusted-write` (omitting explicit `--sandbox`) inherits
+    // `sandbox = "write"` from the profile, which exceeds the read-only host ceiling,
+    // and MUST fail closed with `ErrorKind::Config` rather than silently downgrading!
+    let err = service
+        .dispatch(
+            DispatchParams {
+                task: "edit workspace".into(),
+                target: "profile:trusted-write".into(),
+                sandbox: None,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("profile sandbox=write under read-only ceiling must fail closed");
+    assert_eq!(
+        err.downcast_ref::<VyaneError>().map(|e| e.kind),
+        Some(ErrorKind::Config),
+        "unexpected error: {err:#}"
+    );
+
+    // 2. CP-PF-2: `--target auto` MUST still 100% exclude `allow_explicit_harness = true`
+    // explicit-only harness profiles!
+    let auto_err = service
+        .dispatch(
+            DispatchParams {
+                task: "summarize code".into(),
+                target: "auto".into(),
+                sandbox: None,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("--target auto must never select explicit-only harness profiles");
+    assert!(
+        format!("{auto_err:#}").contains("explicit-only"),
+        "expected explicit-only exclusion error, got: {auto_err:#}"
+    );
+
+    // 3. CP-PF-3: `--profile trusted-agy --harness cursor-cli` without CLI
+    // `allow_explicit_harnesses` revokes the profile grant and fails closed
+    // (`ErrorKind::Unsupported` / explicit-only assembler refusal).
+    let switch_outcome = service
+        .dispatch(
+            DispatchParams {
+                task: "summarize code".into(),
+                target: "profile:trusted-agy".into(),
+                harness: Some("cursor-cli".into()),
+                sandbox: None,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(switch_outcome.record.status, RunStatus::Error);
+    assert!(
+        switch_outcome
+            .record
+            .error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("CLI harness is not supported by this assembler")),
+        "expected explicit-only refusal after harness switch, got: {:?}",
+        switch_outcome.record.error
+    );
 }

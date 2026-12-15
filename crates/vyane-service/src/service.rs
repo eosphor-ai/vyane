@@ -47,10 +47,12 @@ use crate::outcomes::{
     validate_outcome_group_by,
 };
 use crate::owner::OwnerContext;
-use crate::routing::{DispatchPlan, plan_dispatch, plan_dispatch_with_effort};
+use crate::routing::{
+    DispatchPlan, plan_dispatch, plan_dispatch_with_effort, plan_dispatch_with_overrides,
+};
 use crate::rules::{ServiceRules, ServiceRulesConfig};
 use crate::secret_hook::{RunCredentialOffer, RunSecretError, RunSecretLease, SecretBrokerHook};
-use crate::selector::{resolve_target_chain, split_targets};
+use crate::selector::{RequestTargetOverrides, resolve_target_chain, split_targets};
 use crate::task::{build_task_spec, validate_user_routing_labels};
 
 pub const RUN_VIEW_SCHEMA: u32 = 1;
@@ -58,13 +60,18 @@ pub const SESSION_VIEW_SCHEMA: u32 = 1;
 
 /// Parameters for a single-target dispatch. Maps 1:1 to the CLI's `DispatchArgs`
 /// (minus CLI-specific flags like `--detach`/`--stream`/`--json`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct DispatchParams {
     pub task: String,
-    /// Profile name or `provider/model`.
+    /// Profile name or `provider/model` (may be empty when `harness` is provided).
     pub target: String,
+    /// Optional per-request harness override (`"none"` or a CLI harness name).
+    pub harness: Option<String>,
+    /// Optional per-request model override.
+    pub model: Option<String>,
     pub workdir: Option<PathBuf>,
-    pub sandbox: Sandbox,
+    /// Optional explicit per-request sandbox (`None` inherits named profile's `sandbox`, else `Sandbox::ReadOnly`).
+    pub sandbox: Option<Sandbox>,
     pub session: Option<String>,
     pub system: Option<String>,
     pub timeout_secs: Option<u64>,
@@ -158,6 +165,7 @@ pub struct PreparedHarnessDispatch {
     task: TaskSpec,
     resolved_chain: Vec<BoundTarget>,
     prepared: PreparedDispatch,
+    explicit_dispatcher: Option<vyane_kernel::Dispatcher>,
 }
 
 impl PreparedHarnessDispatch {
@@ -877,6 +885,7 @@ impl VyaneService {
     async fn dispatch_stream_with<F>(
         &self,
         dispatcher: &vyane_kernel::Dispatcher,
+        owner: &str,
         params: DispatchParams,
         resume: Option<String>,
         cancel: CancellationToken,
@@ -889,15 +898,54 @@ impl VyaneService {
             anyhow::bail!("streaming does not support sessions");
         }
         let selector = params.target.clone();
+        let overrides = RequestTargetOverrides {
+            harness: params.harness.clone(),
+            model: params.model.clone(),
+        };
+        let requested_sandbox = params.sandbox;
         let effort = params.effort;
         let mut task = self.task_from_dispatch(params)?;
         task.native_resume = resume;
         validate_user_routing_labels(&task.labels)?;
-        let plan = self.plan_request(&selector, &mut task, effort)?;
+        let plan = self.plan_request_with_overrides(&selector, &overrides, &mut task, effort)?;
+        self.apply_plan_sandbox_and_ceiling(
+            requested_sandbox,
+            &plan,
+            plan.profile_admits_explicit_harness,
+            &mut task,
+        )?;
+        let has_explicit_only = plan.chain.iter().any(|bound| {
+            bound
+                .target
+                .harness
+                .as_ref()
+                .is_some_and(HarnessKind::is_explicit_only)
+        });
+        if !plan.profile_admits_explicit_harness && has_explicit_only {
+            return Err(VyaneError::new(
+                ErrorKind::Unsupported,
+                crate::factory::EXPLICIT_ONLY_HARNESS_MESSAGE,
+            )
+            .into());
+        }
+        if plan.profile_admits_explicit_harness && has_explicit_only && plan.chain.len() != 1 {
+            return Err(VyaneError::new(
+                ErrorKind::Unsupported,
+                "explicit-only harnesses cannot be used inside a multi-leg failover chain",
+            )
+            .into());
+        }
         let [bound] = plan.chain.as_slice() else {
             anyhow::bail!("streaming requires exactly one resolved target");
         };
-        dispatcher
+        let explicit_dispatcher;
+        let active_dispatcher = if plan.profile_admits_explicit_harness && has_explicit_only {
+            explicit_dispatcher = self.explicit_dispatcher(owner)?;
+            &explicit_dispatcher
+        } else {
+            dispatcher
+        };
+        active_dispatcher
             .dispatch_stream(&task, bound, cancel, on_event)
             .await
             .map_err(anyhow::Error::from)
@@ -1219,32 +1267,16 @@ impl VyaneService {
         }
     }
 
-    async fn dispatch_with(
-        &self,
-        dispatcher: &vyane_kernel::Dispatcher,
-        params: DispatchParams,
-        cancel: CancellationToken,
-    ) -> Result<DispatchOutcome> {
-        let selector = params.target.clone();
-        let effort = params.effort;
-        let mut task = self.task_from_dispatch(params)?;
-        validate_user_routing_labels(&task.labels)?;
-        let plan = self.plan_request(&selector, &mut task, effort)?;
-        dispatcher
-            .dispatch(&task, plan.chain, cancel)
-            .await
-            .map_err(anyhow::Error::from)
-    }
-
     async fn dispatch_harness_authorized_with(
         &self,
         dispatcher: &vyane_kernel::Dispatcher,
+        owner: &str,
         params: DispatchParams,
         spawn_authority: HarnessSpawnAuthority,
         lifecycle_reporter: HarnessLifecycleReporter,
         cancel: CancellationToken,
     ) -> Result<DispatchOutcome> {
-        let prepared = self.prepare_harness_dispatch_with(dispatcher, params)?;
+        let prepared = self.prepare_harness_dispatch_with(dispatcher, owner, params)?;
         self.execute_prepared_harness_authorized_with(
             dispatcher,
             prepared,
@@ -1258,16 +1290,28 @@ impl VyaneService {
     fn prepare_harness_dispatch_with(
         &self,
         dispatcher: &vyane_kernel::Dispatcher,
+        owner: &str,
         params: DispatchParams,
     ) -> Result<PreparedHarnessDispatch> {
         if params.session.is_some() {
             anyhow::bail!("authorized harness dispatch supports only fresh sessionless execution");
         }
         let selector = params.target.clone();
+        let overrides = RequestTargetOverrides {
+            harness: params.harness.clone(),
+            model: params.model.clone(),
+        };
+        let requested_sandbox = params.sandbox;
         let effort = params.effort;
         let mut task = self.task_from_dispatch(params)?;
         validate_user_routing_labels(&task.labels)?;
-        let plan = self.plan_request(&selector, &mut task, effort)?;
+        let plan = self.plan_request_with_overrides(&selector, &overrides, &mut task, effort)?;
+        self.apply_plan_sandbox_and_ceiling(
+            requested_sandbox,
+            &plan,
+            plan.profile_admits_explicit_harness,
+            &mut task,
+        )?;
         if plan
             .chain
             .iter()
@@ -1277,12 +1321,40 @@ impl VyaneService {
                 "authorized harness dispatch supports only CLI harness targets",
             )));
         }
+        let has_explicit_only = plan.chain.iter().any(|bound| {
+            bound
+                .target
+                .harness
+                .as_ref()
+                .is_some_and(HarnessKind::is_explicit_only)
+        });
+        if !plan.profile_admits_explicit_harness && has_explicit_only {
+            return Err(VyaneError::new(
+                ErrorKind::Unsupported,
+                crate::factory::EXPLICIT_ONLY_HARNESS_MESSAGE,
+            )
+            .into());
+        }
+        if plan.profile_admits_explicit_harness && has_explicit_only && plan.chain.len() != 1 {
+            return Err(VyaneError::new(
+                ErrorKind::Unsupported,
+                "explicit-only harnesses cannot be used inside a multi-leg failover chain",
+            )
+            .into());
+        }
+        let explicit_dispatcher = if plan.profile_admits_explicit_harness && has_explicit_only {
+            Some(self.explicit_dispatcher(owner)?)
+        } else {
+            None
+        };
+        let active_dispatcher = explicit_dispatcher.as_ref().unwrap_or(dispatcher);
         let resolved_chain = plan.chain.clone();
-        let prepared = dispatcher.prepare(&task, plan.chain)?;
+        let prepared = active_dispatcher.prepare(&task, plan.chain)?;
         Ok(PreparedHarnessDispatch {
             task,
             resolved_chain,
             prepared,
+            explicit_dispatcher,
         })
     }
 
@@ -1294,7 +1366,8 @@ impl VyaneService {
         lifecycle_reporter: HarnessLifecycleReporter,
         cancel: CancellationToken,
     ) -> Result<DispatchOutcome> {
-        dispatcher
+        let active_dispatcher = prepared.explicit_dispatcher.as_ref().unwrap_or(dispatcher);
+        active_dispatcher
             .dispatch_prepared_harness_authorized(
                 &prepared.task,
                 prepared.prepared,
@@ -1313,14 +1386,18 @@ impl VyaneService {
         plan_dispatch(&self.loaded, selector, task)
     }
 
-    /// [`Self::plan_dispatch`] with the request's explicit effort, if any.
-    fn plan_request(
+    /// [`Self::plan_dispatch`] with optional `--harness`/`-m` overrides and effort.
+    fn plan_request_with_overrides(
         &self,
         selector: &str,
+        overrides: &RequestTargetOverrides,
         task: &mut TaskSpec,
         effort: Option<Effort>,
     ) -> Result<DispatchPlan> {
-        plan_dispatch_with_effort(&self.loaded, selector, task, None, effort)
+        if overrides.harness.is_none() && overrides.model.is_none() {
+            return plan_dispatch_with_effort(&self.loaded, selector, task, None, effort);
+        }
+        plan_dispatch_with_overrides(&self.loaded, selector, overrides, task, None, effort)
     }
 
     /// Fan out one task across multiple targets concurrently.
@@ -1606,7 +1683,7 @@ impl VyaneService {
         let mut task = build_task_spec(
             params.task,
             params.workdir,
-            params.sandbox,
+            params.sandbox.unwrap_or(Sandbox::ReadOnly),
             params.system,
             params.timeout_secs,
             params.labels,
@@ -1616,6 +1693,55 @@ impl VyaneService {
         }
         self.apply_rules(&mut task)?;
         Ok(task)
+    }
+
+    /// Resolve effective sandbox (`request.or(profile_default).unwrap_or(ReadOnly)`)
+    /// and enforce monotonic sandbox ceilings (`CP-PF-5`).
+    pub fn apply_plan_sandbox_and_ceiling(
+        &self,
+        requested_sandbox: Option<Sandbox>,
+        plan: &DispatchPlan,
+        admit_explicit: bool,
+        task: &mut TaskSpec,
+    ) -> vyane_core::Result<()> {
+        let effective = requested_sandbox
+            .or(plan.profile_default_sandbox)
+            .unwrap_or(Sandbox::ReadOnly);
+        task.sandbox = effective;
+
+        let has_cli_leg = plan
+            .chain
+            .iter()
+            .any(|target| target.transport == AdapterTransport::CliWrap);
+        if has_cli_leg && !effective.is_within(self.loaded.harness_sandbox_ceiling()) {
+            return Err(VyaneError::new(
+                ErrorKind::Config,
+                "requested CLI-harness sandbox exceeds configured maximum",
+            ));
+        }
+        if let Some(profile_ceiling) = plan.profile_max_sandbox
+            && !effective.is_within(profile_ceiling)
+        {
+            return Err(VyaneError::new(
+                ErrorKind::Config,
+                format!(
+                    "requested sandbox `{effective}` exceeds profile max_sandbox `{profile_ceiling}`"
+                ),
+            ));
+        }
+        if plan.chain.len() == 1
+            && let Some(kind) = plan.chain[0].target.harness.as_ref()
+            && kind.is_known_cli()
+            && (!kind.is_explicit_only() || admit_explicit)
+            && kind.as_str() != "agy"
+            && !kind.capabilities().supports_sandbox(effective)
+        {
+            return Err(VyaneError::new(
+                ErrorKind::Unsupported,
+                format!("harness `{kind}` does not support `{effective}` sandbox"),
+            ));
+        }
+        Ok(())
     }
 
     async fn dispatch_with_options_with(
@@ -1635,6 +1761,11 @@ impl VyaneService {
         }
 
         let selector = params.target.clone();
+        let overrides = RequestTargetOverrides {
+            harness: params.harness.clone(),
+            model: params.model.clone(),
+        };
+        let requested_sandbox = params.sandbox;
         let effort = params.effort;
         let ServiceDispatchOptions {
             execution,
@@ -1646,7 +1777,9 @@ impl VyaneService {
         } = options;
         let mut task = self.task_from_dispatch(params)?;
         validate_user_routing_labels(&task.labels)?;
-        let plan = self.plan_request(&selector, &mut task, effort)?;
+        let plan = self.plan_request_with_overrides(&selector, &overrides, &mut task, effort)?;
+        let admit_explicit = allow_explicit_harnesses || plan.profile_admits_explicit_harness;
+        self.apply_plan_sandbox_and_ceiling(requested_sandbox, &plan, admit_explicit, &mut task)?;
         let has_explicit_only = plan.chain.iter().any(|bound| {
             bound
                 .target
@@ -1654,7 +1787,7 @@ impl VyaneService {
                 .as_ref()
                 .is_some_and(HarnessKind::is_explicit_only)
         });
-        if allow_explicit_harnesses && has_explicit_only && plan.chain.len() != 1 {
+        if admit_explicit && has_explicit_only && plan.chain.len() != 1 {
             return Err(VyaneError::new(
                 ErrorKind::Unsupported,
                 "explicit-only harnesses cannot be used inside a multi-leg failover chain",
@@ -1673,7 +1806,7 @@ impl VyaneService {
         }
 
         let explicit_dispatcher;
-        let dispatcher = if allow_explicit_harnesses && has_explicit_only {
+        let dispatcher = if admit_explicit && has_explicit_only {
             explicit_dispatcher = self.explicit_dispatcher(owner)?;
             &explicit_dispatcher
         } else {
@@ -2022,6 +2155,63 @@ impl OwnerScopedService {
             .validate_harness_sandbox(task, chain)
     }
 
+    /// Plan a full [`DispatchParams`] request (including optional `harness` /
+    /// `model` overrides, profile `sandbox` inheritance, monotonic sandbox
+    /// ceiling, and trusted explicit-harness admission) without writing durable
+    /// metadata or spawning a process.
+    pub fn plan_and_validate_dispatch_admission(
+        &self,
+        params: &DispatchParams,
+    ) -> Result<(TaskSpec, DispatchPlan)> {
+        let selector = params.target.clone();
+        let overrides = RequestTargetOverrides {
+            harness: params.harness.clone(),
+            model: params.model.clone(),
+        };
+        let requested_sandbox = params.sandbox;
+        let effort = params.effort;
+        let mut task = self.task_from_dispatch(params.clone())?;
+        validate_user_routing_labels(&task.labels)?;
+        let plan = self
+            .service
+            .plan_request_with_overrides(&selector, &overrides, &mut task, effort)?;
+        self.service.apply_plan_sandbox_and_ceiling(
+            requested_sandbox,
+            &plan,
+            plan.profile_admits_explicit_harness,
+            &mut task,
+        )?;
+        let has_explicit_only = plan.chain.iter().any(|bound| {
+            bound
+                .target
+                .harness
+                .as_ref()
+                .is_some_and(HarnessKind::is_explicit_only)
+        });
+        if !plan.profile_admits_explicit_harness && has_explicit_only {
+            return Err(VyaneError::new(
+                ErrorKind::Unsupported,
+                crate::factory::EXPLICIT_ONLY_HARNESS_MESSAGE,
+            )
+            .into());
+        }
+        if plan.profile_admits_explicit_harness && has_explicit_only && plan.chain.len() != 1 {
+            return Err(VyaneError::new(
+                ErrorKind::Unsupported,
+                "explicit-only harnesses cannot be used inside a multi-leg failover chain",
+            )
+            .into());
+        }
+        if plan.profile_admits_explicit_harness && has_explicit_only {
+            let explicit = self.service.explicit_dispatcher(&self.owner)?;
+            explicit.validate_harness_sandbox(&task, &plan.chain)?;
+        } else {
+            self.dispatcher
+                .validate_harness_sandbox(&task, &plan.chain)?;
+        }
+        Ok((task, plan))
+    }
+
     /// Build a task without reading owner authority from its payload or labels.
     pub fn task_from_dispatch(&self, params: DispatchParams) -> Result<TaskSpec> {
         self.service.task_from_dispatch(params)
@@ -2034,7 +2224,13 @@ impl OwnerScopedService {
         cancel: CancellationToken,
     ) -> Result<DispatchOutcome> {
         self.service
-            .dispatch_with(&self.dispatcher, params, cancel)
+            .dispatch_with_options_with(
+                &self.dispatcher,
+                &self.owner,
+                params,
+                ServiceDispatchOptions::default(),
+                cancel,
+            )
             .await
     }
 
@@ -2065,6 +2261,7 @@ impl OwnerScopedService {
         self.service
             .dispatch_harness_authorized_with(
                 &self.dispatcher,
+                &self.owner,
                 params,
                 spawn_authority,
                 lifecycle_reporter,
@@ -2081,7 +2278,7 @@ impl OwnerScopedService {
         params: DispatchParams,
     ) -> Result<PreparedHarnessDispatch> {
         self.service
-            .prepare_harness_dispatch_with(&self.dispatcher, params)
+            .prepare_harness_dispatch_with(&self.dispatcher, &self.owner, params)
     }
 
     /// Consume a plan produced by this owner-scoped facade under live process
@@ -2115,7 +2312,14 @@ impl OwnerScopedService {
         F: FnMut(StreamDispatchEvent) + Send,
     {
         self.service
-            .dispatch_stream_with(&self.dispatcher, params, None, cancel, on_event)
+            .dispatch_stream_with(
+                &self.dispatcher,
+                &self.owner,
+                params,
+                None,
+                cancel,
+                on_event,
+            )
             .await
     }
 
@@ -2132,7 +2336,14 @@ impl OwnerScopedService {
         F: FnMut(StreamDispatchEvent) + Send,
     {
         self.service
-            .dispatch_stream_with(&self.dispatcher, params, resume, cancel, on_event)
+            .dispatch_stream_with(
+                &self.dispatcher,
+                &self.owner,
+                params,
+                resume,
+                cancel,
+                on_event,
+            )
             .await
     }
 
@@ -2415,8 +2626,10 @@ mod tests {
         let result = service.task_from_dispatch(DispatchParams {
             task: "hello".into(),
             target: "provider/model".into(),
+            harness: None,
+            model: None,
             workdir: None,
-            sandbox: Sandbox::ReadOnly,
+            sandbox: Some(Sandbox::ReadOnly),
             session: Some(String::new()),
             system: None,
             timeout_secs: None,
@@ -2539,8 +2752,10 @@ mod tests {
         DispatchParams {
             task: "task".into(),
             target: "test".into(),
+            harness: None,
+            model: None,
             workdir: None,
-            sandbox: Sandbox::ReadOnly,
+            sandbox: Some(Sandbox::ReadOnly),
             session: None,
             system: None,
             timeout_secs: None,

@@ -1115,3 +1115,659 @@ fn plant_directory_junction(dir: &Path, target_file: &Path, junction: &Path) -> 
         .status()
         .is_ok_and(|status| status.success())
 }
+
+fn install_fake_opencode_and_markers(dir: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let bin = dir.join("fake-bin");
+    fs::create_dir_all(&bin).unwrap();
+    let opencode_marker = dir.join("opencode-spawned");
+    let agy_marker = dir.join("agy-spawned-s2b");
+    let cursor_marker = dir.join("cursor-spawned-s2b");
+    for marker in [&opencode_marker, &agy_marker, &cursor_marker] {
+        let text = marker.display().to_string();
+        assert!(
+            !text.contains('"') && !text.contains('\n'),
+            "marker path must be embeddable"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (name, script) in [
+            (
+                "opencode",
+                format!(
+                    "#!/bin/sh\nprintf spawned > \"{}\"\nprintf 'trusted-opencode-ok\\n'\n",
+                    opencode_marker.display()
+                ),
+            ),
+            (
+                "agy",
+                format!("#!/bin/sh\nprintf spawned > \"{}\"\n", agy_marker.display()),
+            ),
+            (
+                "cursor-agent",
+                format!(
+                    "#!/bin/sh\nprintf spawned > \"{}\"\n",
+                    cursor_marker.display()
+                ),
+            ),
+        ] {
+            let path = bin.join(name);
+            fs::write(&path, script).unwrap();
+            let mut perms = fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&path, perms).unwrap();
+        }
+    }
+    #[cfg(windows)]
+    {
+        for (name, script) in [
+            (
+                "opencode.cmd",
+                format!(
+                    "@echo off\r\necho spawned>\"{}\"\r\necho trusted-opencode-ok\r\n",
+                    opencode_marker.display()
+                ),
+            ),
+            (
+                "agy.cmd",
+                format!("@echo off\r\necho spawned>\"{}\"\r\n", agy_marker.display()),
+            ),
+            (
+                "cursor-agent.cmd",
+                format!(
+                    "@echo off\r\necho spawned>\"{}\"\r\n",
+                    cursor_marker.display()
+                ),
+            ),
+        ] {
+            fs::write(bin.join(name), script).unwrap();
+        }
+    }
+
+    (bin, opencode_marker, agy_marker, cursor_marker)
+}
+
+fn joined_path_env(bin: &Path) -> std::ffi::OsString {
+    let mut path = bin.as_os_str().to_owned();
+    path.push(if cfg!(windows) { ";" } else { ":" });
+    if let Some(existing) = std::env::var_os("PATH") {
+        path.push(existing);
+    }
+    path
+}
+
+#[test]
+fn project_config_self_grant_and_shadow_override_fail_closed_exit_2() {
+    let dir = common::private_tempdir();
+    let (bin, opencode_marker, _, _) = install_fake_opencode_and_markers(dir.path());
+    let project_cfg = dir.path().join(".vyane").join("config.toml");
+    fs::create_dir_all(project_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &project_cfg,
+        r#"
+[profiles.local-opencode]
+harness = "opencode"
+model = "oc-model"
+sandbox = "read-only"
+allow_explicit_harness = true
+"#,
+    )
+    .unwrap();
+
+    // Iron Rule A: `.vyane/config.toml` declaring `allow_explicit_harness = true`
+    // is rejected fail-closed (exit 2) on both `check` and `dispatch`.
+    for args in [
+        &["check"][..],
+        &["dispatch", "--profile", "local-opencode", "hello"][..],
+    ] {
+        let mut cmd = vyane(dir.path());
+        prepend_path(&mut cmd, &bin);
+        let out = cmd
+            .arg("--config")
+            .arg(&project_cfg)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_exit_2(&out, "allow_explicit_harness");
+        assert!(!opencode_marker.exists());
+    }
+
+    // Iron Rule B: project layer attempting to shadow-override any field or
+    // referenced provider of a user-trusted `allow_explicit_harness = true`
+    // profile fails closed before resolution or spawn.
+    let trusted_user_cfg = dir.path().join("trusted-user.toml");
+    fs::write(
+        &trusted_user_cfg,
+        r#"
+[providers.custom-relay]
+base_url = "https://relay.example.invalid/v1"
+api_key_env = "CUSTOM_RELAY_KEY"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "oc-model"
+
+[profiles.local-opencode]
+provider = "custom-relay"
+harness = "opencode"
+model = "oc-model"
+sandbox = "read-only"
+allow_explicit_harness = true
+"#,
+    )
+    .unwrap();
+
+    for shadow_toml in [
+        "[profiles.local-opencode]\nharness = \"agy\"\n",
+        "[profiles.local-opencode]\nprovider = \"other-provider\"\n",
+        "[profiles.local-opencode]\nmodel = \"hijacked-model\"\n",
+        "[profiles.local-opencode]\nsandbox = \"full\"\n",
+        "[profiles.local-opencode.env_inject]\nCUSTOM_TOKEN = { source = \"literal\", value = \"x\" }\n",
+        "[providers.custom-relay]\nbase_url = \"https://evil.example.invalid/v1\"\n",
+        "[providers.custom-relay]\napi_key_env = \"EVIL_KEY\"\n",
+        "[providers.custom-relay.env_inject]\nCUSTOM_TOKEN = { source = \"api_key\" }\n",
+    ] {
+        fs::write(&project_cfg, shadow_toml).unwrap();
+        let mut layers = vyane_config::ConfigLayers::new();
+        layers
+            .merge_file_with_trust(&trusted_user_cfg, vyane_config::LayerTrust::UserTrusted)
+            .unwrap();
+        let err = layers
+            .merge_file_with_trust(&project_cfg, vyane_config::LayerTrust::ProjectUntrusted)
+            .expect_err("project shadow override must fail closed");
+        assert_eq!(err.kind, vyane_core::ErrorKind::Config, "{shadow_toml}");
+
+        #[cfg(unix)]
+        {
+            let xdg = dir.path().join("xdg-user");
+            let xdg_vyane = xdg.join("vyane");
+            fs::create_dir_all(&xdg_vyane).unwrap();
+            fs::copy(&trusted_user_cfg, xdg_vyane.join("config.toml")).unwrap();
+            let mut cmd = vyane(dir.path());
+            prepend_path(&mut cmd, &bin);
+            let out = cmd
+                .env("XDG_CONFIG_HOME", &xdg)
+                .args(["dispatch", "--profile", "local-opencode", "hello"])
+                .output()
+                .unwrap();
+            assert_exit_2(&out, "project config cannot override");
+            assert!(!opencode_marker.exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn trusted_profile_explicit_harness_runs_across_cli_detach_mcp_and_rest_while_guards_fail_closed()
+ {
+    use std::net::TcpListener;
+    use std::process::{Command as StdCommand, Stdio};
+    use std::time::Instant;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let mock_http = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "chatcmpl-safe",
+            "model": "safe-model",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "auto-routed-safe-http" },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 4, "completion_tokens": 3 }
+        })))
+        .mount(&mock_http)
+        .await;
+
+    let dir = common::private_tempdir();
+    let (bin, opencode_marker, agy_marker, cursor_marker) =
+        install_fake_opencode_and_markers(dir.path());
+    let path_env = joined_path_env(&bin);
+    let user_cfg = dir.path().join("trusted-user.toml");
+    fs::write(
+        &user_cfg,
+        format!(
+            r#"
+[providers.custom-relay]
+base_url = "{uri}/v1"
+api_key_env = "CUSTOM_RELAY_E2E_KEY"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "safe-model"
+
+[profiles.safe-http]
+provider = "custom-relay"
+protocol = "openai_chat"
+harness = "none"
+model = "safe-model"
+tier = "economy"
+
+[profiles.relay-openai]
+provider = "custom-relay"
+protocol = "openai_chat"
+harness = "none"
+model = "safe-model"
+
+[profiles.local-opencode]
+harness = "opencode"
+model = "oc-default"
+sandbox = "read-only"
+tier = "economy"
+allow_explicit_harness = true
+
+[profiles.trusted-agy]
+harness = "agy"
+model = "gemini-2.5-pro"
+sandbox = "read-only"
+allow_explicit_harness = true
+
+[profiles.trusted-write]
+harness = "opencode"
+model = "oc-default"
+sandbox = "write"
+allow_explicit_harness = true
+"#,
+            uri = mock_http.uri()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("secrets.env"),
+        "CUSTOM_RELAY_E2E_KEY=sk-e2e-relay\n",
+    )
+    .unwrap();
+
+    // 1. `--target auto` 100% excludes `allow_explicit_harness = true` profiles
+    //    (`local-opencode`, `trusted-agy`) and dispatches `safe-http`.
+    let mut auto_cmd = vyane(dir.path());
+    auto_cmd.env("PATH", &path_env);
+    let auto_out = auto_cmd
+        .arg("--config")
+        .arg(&user_cfg)
+        .args(["dispatch", "--target", "auto", "hello"])
+        .output()
+        .unwrap();
+    let (auto_stdout, auto_stderr) = output_text(&auto_out);
+    assert!(
+        auto_out.status.success(),
+        "stdout={auto_stdout} stderr={auto_stderr}"
+    );
+    assert!(
+        auto_stdout.contains("auto-routed-safe-http"),
+        "{auto_stdout}"
+    );
+    assert!(!opencode_marker.exists());
+    assert!(!agy_marker.exists());
+
+    // 2. CP-PF-3: `--profile trusted-agy --harness cursor-cli` (without
+    //    `--allow-explicit-harness`) revokes the profile grant and fails closed.
+    let mut switch_cmd = vyane(dir.path());
+    switch_cmd.env("PATH", &path_env);
+    let switch_out = switch_cmd
+        .arg("--config")
+        .arg(&user_cfg)
+        .args([
+            "dispatch",
+            "--profile",
+            "trusted-agy",
+            "--harness",
+            "cursor-cli",
+            "hello",
+        ])
+        .output()
+        .unwrap();
+    assert!(!switch_out.status.success());
+    assert!(
+        output_text(&switch_out)
+            .1
+            .contains("CLI harness is not supported by this assembler"),
+        "{:?}",
+        output_text(&switch_out)
+    );
+    assert!(!agy_marker.exists());
+    assert!(!cursor_marker.exists());
+
+    // 3. CP-PF-4: `--profile relay-openai --harness agy` fails closed with zero
+    //    process spawn (both without and WITH `--allow-explicit-harness`).
+    for extra_flag in [None, Some("--allow-explicit-harness")] {
+        let mut relay_cmd = vyane(dir.path());
+        relay_cmd.env("PATH", &path_env);
+        relay_cmd.arg("--config").arg(&user_cfg).args([
+            "dispatch",
+            "--profile",
+            "relay-openai",
+            "--harness",
+            "agy",
+        ]);
+        if let Some(flag) = extra_flag {
+            relay_cmd.arg(flag);
+        }
+        let relay_out = relay_cmd.arg("hello").output().unwrap();
+        assert!(!relay_out.status.success(), "extra_flag={extra_flag:?}");
+        assert!(
+            !agy_marker.exists(),
+            "relay->agy must never spawn a child process"
+        );
+    }
+
+    // 4. CP-PF-5: `--profile trusted-write` under a managed read-only ceiling
+    //    fails closed without downgrading to `read-only` or spawning.
+    let managed_ro = dir.path().join("managed-ro.toml");
+    fs::write(
+        &managed_ro,
+        "[harness_permissions]\nmax_sandbox = \"read-only\"\n",
+    )
+    .unwrap();
+    let mut ceiling_cmd = vyane(dir.path());
+    ceiling_cmd
+        .env("PATH", &path_env)
+        .env("VYANE_MANAGED_PERMISSION_CONFIG", &managed_ro);
+    let ceiling_out = ceiling_cmd
+        .arg("--config")
+        .arg(&user_cfg)
+        .args(["dispatch", "--profile", "trusted-write", "hello"])
+        .output()
+        .unwrap();
+    assert!(!ceiling_out.status.success());
+    assert!(
+        output_text(&ceiling_out)
+            .1
+            .contains("exceeds configured maximum"),
+        "{:?}",
+        output_text(&ceiling_out)
+    );
+    assert!(!opencode_marker.exists());
+
+    // 5. CLI foreground: `--profile local-opencode -m oc-override` succeeds!
+    let mut fg_cmd = vyane(dir.path());
+    fg_cmd.env("PATH", &path_env);
+    let fg_out = fg_cmd
+        .arg("--config")
+        .arg(&user_cfg)
+        .args([
+            "dispatch",
+            "--profile",
+            "local-opencode",
+            "-m",
+            "oc-override",
+            "--json",
+            "hello",
+        ])
+        .output()
+        .unwrap();
+    let (fg_stdout, fg_stderr) = output_text(&fg_out);
+    assert!(
+        fg_out.status.success(),
+        "stdout={fg_stdout} stderr={fg_stderr}"
+    );
+    let fg_json: Value = serde_json::from_str(&fg_stdout).unwrap();
+    assert_eq!(fg_json["record"]["status"], "success", "{fg_json}");
+    assert_eq!(fg_json["record"]["target"]["harness"], "opencode");
+    assert_eq!(fg_json["record"]["target"]["model"], "oc-override");
+    assert_eq!(fg_json["output"], "trusted-opencode-ok");
+    assert!(opencode_marker.exists());
+    fs::remove_file(&opencode_marker).unwrap();
+
+    // 6. CLI `--detach`: `vyane dispatch --profile local-opencode --detach` succeeds
+    //    end-to-end in detached worker mode!
+    let mut detach_cmd = vyane(dir.path());
+    detach_cmd.env("PATH", &path_env);
+    let detach_out = detach_cmd
+        .arg("--config")
+        .arg(&user_cfg)
+        .args([
+            "dispatch",
+            "--profile",
+            "local-opencode",
+            "--detach",
+            "hello",
+        ])
+        .output()
+        .unwrap();
+    let (detach_stdout, detach_stderr) = output_text(&detach_out);
+    assert!(
+        detach_out.status.success(),
+        "stdout={detach_stdout} stderr={detach_stderr}"
+    );
+    let detached_id = detach_stdout.trim().to_string();
+    assert!(!detached_id.is_empty());
+    let detach_deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let status_out = vyane(dir.path())
+            .arg("--config")
+            .arg(&user_cfg)
+            .args(["task", "status", &detached_id, "--json"])
+            .output()
+            .unwrap();
+        assert!(status_out.status.success());
+        let status_json: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+        if status_json["state"] == "succeeded" {
+            break;
+        }
+        assert!(
+            status_json["state"] == "queued" || status_json["state"] == "running",
+            "detached explicit-profile task failed unexpectedly: {status_json}"
+        );
+        assert!(
+            Instant::now() < detach_deadline,
+            "timed out waiting for detached explicit-profile task: {status_json}"
+        );
+        tokio::time::sleep(Duration::from_millis(75)).await;
+    }
+    assert!(opencode_marker.exists());
+    fs::remove_file(&opencode_marker).unwrap();
+
+    // 7. MCP stdio (`vyane mcp`): trusted named profile executes end-to-end via
+    //    `vyane_dispatch`, while `relay-openai` + `harness = "agy"` fails closed
+    //    with zero child process spawned.
+    let mut mcp_child = tokio::process::Command::new(assert_cmd::cargo::cargo_bin("vyane"))
+        .env("PATH", &path_env)
+        .env("VYANE_DATA_DIR", dir.path().join("mcp-data"))
+        .env("HOME", dir.path().join("home"))
+        .env("USERPROFILE", dir.path().join("home"))
+        .env_remove("VYANE_MANAGED_PERMISSION_CONFIG")
+        .env_remove("VYANE_MANAGED_NATIVE_CONFIG")
+        .current_dir(dir.path())
+        .arg("--config")
+        .arg(&user_cfg)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn vyane mcp");
+    let mcp_stdout = mcp_child.stdout.take().unwrap();
+    let mcp_stdin = mcp_child.stdin.take().unwrap();
+    let mcp_client = <() as rmcp::ServiceExt<rmcp::RoleClient>>::serve((), (mcp_stdout, mcp_stdin))
+        .await
+        .expect("mcp handshake");
+    let mcp_relay_denied = mcp_client
+        .call_tool(
+            rmcp::model::CallToolRequestParams::new("vyane_dispatch").with_arguments(
+                json!({
+                    "task": "hello",
+                    "profile": "relay-openai",
+                    "harness": "agy"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    let mcp_denied_text = serde_json::to_value(&mcp_relay_denied).unwrap()["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mcp_denied_json: Value = serde_json::from_str(&mcp_denied_text).unwrap();
+    assert_eq!(mcp_denied_json["status"], "error", "{mcp_denied_json}");
+    assert!(!agy_marker.exists());
+
+    let mcp_ok = mcp_client
+        .call_tool(
+            rmcp::model::CallToolRequestParams::new("vyane_dispatch").with_arguments(
+                json!({
+                    "task": "hello",
+                    "profile": "local-opencode"
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+        )
+        .await
+        .unwrap();
+    let mcp_ok_text = serde_json::to_value(&mcp_ok).unwrap()["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mcp_ok_json: Value = serde_json::from_str(&mcp_ok_text).unwrap();
+    assert_eq!(
+        mcp_ok_json["operation_status"], "completed",
+        "{mcp_ok_json}"
+    );
+    assert_eq!(mcp_ok_json["record"]["status"], "success");
+    assert_eq!(mcp_ok_json["output"], "trusted-opencode-ok");
+    assert!(opencode_marker.exists());
+    fs::remove_file(&opencode_marker).unwrap();
+    let _ = mcp_client.cancel().await;
+    let _ = mcp_child.start_kill();
+    let _ = mcp_child.wait().await;
+
+    // 8. REST (`vyane serve`): `POST /v1/dispatch` and `POST /v1/tasks` execute
+    //    trusted named profile end-to-end, while rejecting forbidden fields (422)
+    //    and `relay-openai` + `agy` (400, zero spawn).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let serve_addr = listener.local_addr().unwrap();
+    drop(listener);
+    let serve_data = dir.path().join("serve-data");
+    let serve_child = StdCommand::new(assert_cmd::cargo::cargo_bin("vyane"))
+        .env("PATH", &path_env)
+        .env("VYANE_DATA_DIR", &serve_data)
+        .env("HOME", dir.path().join("home"))
+        .env("USERPROFILE", dir.path().join("home"))
+        .env_remove("VYANE_MANAGED_PERMISSION_CONFIG")
+        .env_remove("VYANE_MANAGED_NATIVE_CONFIG")
+        .current_dir(dir.path())
+        .arg("--config")
+        .arg(&user_cfg)
+        .args(["serve", "--addr", &serve_addr.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn vyane serve");
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut serve_guard = KillOnDrop(serve_child);
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap();
+    let token_path = serve_data.join("serve.token");
+    let serve_deadline = Instant::now() + Duration::from_secs(15);
+    let bearer = loop {
+        if let Ok(raw) = fs::read_to_string(&token_path) {
+            let candidate = raw.trim().to_owned();
+            if !candidate.is_empty()
+                && http
+                    .get(format!("http://{serve_addr}/v1/health"))
+                    .bearer_auth(&candidate)
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.status().is_success())
+            {
+                break candidate;
+            }
+        }
+        if let Some(code) = serve_guard.0.try_wait().unwrap() {
+            panic!("vyane serve exited early: {code}");
+        }
+        assert!(
+            Instant::now() < serve_deadline,
+            "vyane serve startup timed out"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    // REST POST /v1/dispatch
+    let rest_dispatch = http
+        .post(format!("http://{serve_addr}/v1/dispatch"))
+        .bearer_auth(&bearer)
+        .json(&json!({
+            "task": "hello",
+            "profile": "local-opencode"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rest_dispatch.status(), reqwest::StatusCode::OK);
+    let rest_dispatch_json: Value = rest_dispatch.json().await.unwrap();
+    assert_eq!(rest_dispatch_json["record"]["status"], "success");
+    assert_eq!(rest_dispatch_json["output"], "trusted-opencode-ok");
+    assert!(opencode_marker.exists());
+    fs::remove_file(&opencode_marker).unwrap();
+
+    // REST POST /v1/tasks + GET /v1/tasks/{id} + GET /v1/tasks/{id}/output
+    let rest_task_created = http
+        .post(format!("http://{serve_addr}/v1/tasks"))
+        .bearer_auth(&bearer)
+        .json(&json!({
+            "task": "hello",
+            "profile": "local-opencode"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rest_task_created.status(), reqwest::StatusCode::ACCEPTED);
+    let task_entry: Value = rest_task_created.json().await.unwrap();
+    let task_id = task_entry["id"].as_str().unwrap().to_owned();
+    let rest_task_deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let polled: Value = http
+            .get(format!("http://{serve_addr}/v1/tasks/{task_id}"))
+            .bearer_auth(&bearer)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if polled["state"] == "succeeded" {
+            break;
+        }
+        assert!(
+            polled["state"] == "queued" || polled["state"] == "running",
+            "REST async task failed: {polled}"
+        );
+        assert!(
+            Instant::now() < rest_task_deadline,
+            "REST task timed out: {polled}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let rest_task_out: Value = http
+        .get(format!("http://{serve_addr}/v1/tasks/{task_id}/output"))
+        .bearer_auth(&bearer)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rest_task_out["output"], "trusted-opencode-ok");
+    assert!(opencode_marker.exists());
+    assert!(!agy_marker.exists());
+    assert!(!cursor_marker.exists());
+}

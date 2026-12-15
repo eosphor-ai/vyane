@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! # vyane-service
 //!
 //! The shared service layer that sits between the dispatch kernel and every
@@ -203,7 +205,7 @@ pub use dogfood::{
 pub use factory::{
     ADAPTER_PROVIDER_EXTRA_KEY, AssemblerFactory, CHAT_TRANSPORT_EXTRA_KEY,
     authorized_native_client, authorized_web_fetch_client, authorized_web_search_client,
-    direct_http_client, make_explicit_harness,
+    direct_http_client, make_explicit_harness, validate_agy_model_syntax,
 };
 pub use goal::{
     GOAL_NEXT_ACTION_VIEW_SCHEMA, GoalNextActionKind, GoalNextActionView, GoalNextReasonCode,
@@ -284,13 +286,16 @@ pub use roundtable::{
 pub use routing::{
     CallerExclusionPolicy, DispatchPlan, RouteParams, RouteResult, UnsupportedRequestEffort,
     apply_request_effort, effective_caller_exclusions, override_chain_effort, plan_dispatch,
-    plan_dispatch_with, plan_dispatch_with_effort, replay_recorded_auto_chain,
-    resolve_auto_route_candidate_chains, route_task, route_task_with_exclusions,
-    validate_auto_route_candidates,
+    plan_dispatch_with, plan_dispatch_with_effort, plan_dispatch_with_overrides,
+    replay_recorded_auto_chain, resolve_auto_route_candidate_chains, route_task,
+    route_task_with_exclusions, validate_auto_route_candidates,
 };
 pub use rules::ServiceRulesConfig;
 pub use secret_hook::{RunCredentialOffer, RunSecretError, RunSecretLease};
-pub use selector::{harness_backed_provider, resolve_target_chain, split_targets};
+pub use selector::{
+    RequestTargetOverrides, ResolvedDispatchChain, harness_backed_provider, resolve_dispatch_chain,
+    resolve_target_chain, split_targets,
+};
 pub use service::{
     BroadcastParams, DispatchParams, HarnessStreamParams, HistoryFilter, OwnerScopedService,
     PreparedHarnessDispatch, RUN_VIEW_SCHEMA, RunAttemptOutcomeView, RunAttemptView, RunView,

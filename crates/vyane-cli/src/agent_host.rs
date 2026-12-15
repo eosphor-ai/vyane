@@ -184,12 +184,14 @@ impl AgentRunExecutor for ProcessAgentRunExecutor {
         let params = DispatchParams {
             task: input.prompt.clone(),
             target: input.policy.target.clone(),
+            harness: None,
+            model: None,
             workdir: input.policy.workdir.clone(),
-            sandbox: match input.policy.sandbox {
+            sandbox: Some(match input.policy.sandbox {
                 AgentSpoolSandbox::ReadOnly => Sandbox::ReadOnly,
                 AgentSpoolSandbox::Write => Sandbox::Write,
                 AgentSpoolSandbox::Full => Sandbox::Full,
-            },
+            }),
             session: None,
             system: input.policy.system.clone(),
             timeout_secs: Some(timeout_secs),

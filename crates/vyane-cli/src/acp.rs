@@ -649,8 +649,10 @@ impl PromptRunner for ServiceRunner {
         let params = DispatchParams {
             task: job.prompt,
             target,
+            harness: None,
+            model: None,
             workdir: Some(PathBuf::from(&job.cwd)),
-            sandbox: job.sandbox,
+            sandbox: Some(job.sandbox),
             session: None,
             system: None,
             timeout_secs: None,

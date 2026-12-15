@@ -37,8 +37,10 @@ impl GoalSegmentRuntime for DispatchGoalRuntime {
                 DispatchParams {
                     task: request.prompt,
                     target: self.target.clone(),
+                    harness: None,
+                    model: None,
                     workdir: Some(request.workdir),
-                    sandbox: self.sandbox,
+                    sandbox: Some(self.sandbox),
                     session: None,
                     system: None,
                     timeout_secs: Some(request.timeout.as_secs().max(1)),

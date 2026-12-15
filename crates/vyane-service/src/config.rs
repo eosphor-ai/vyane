@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
-use vyane_config::{ConfigLayers, ResolvedConfig, load_secrets_file};
+use vyane_config::{
+    ConfigLayers, LayerTrust, ResolvedConfig, classify_config_path_trust, load_secrets_file,
+};
 use vyane_core::{Ledger, Sandbox, SessionStore};
 use vyane_ledger::{EventLog, FsSessionStore, JsonlLedger};
 
@@ -58,6 +60,17 @@ impl LoadedConfig {
     pub(crate) fn env_present(&self, name: &str) -> bool {
         self.secrets.contains_key(name) || std::env::var_os(name).is_some()
     }
+
+    /// Effective monotonic CLI-harness sandbox ceiling across all loaded layers.
+    #[must_use]
+    pub fn harness_sandbox_ceiling(&self) -> Sandbox {
+        self.config
+            .harness_permission_ceilings
+            .iter()
+            .fold(Sandbox::Full, |current, ceiling| {
+                current.restrict_with(ceiling.max_sandbox)
+            })
+    }
 }
 
 /// Load the default user + project config layers, merging each file and its
@@ -93,13 +106,14 @@ fn load_config_with_managed_path(
     override_path: Option<&Path>,
     managed_path: Option<&Path>,
 ) -> Result<LoadedConfig> {
-    let mut files = config_file_list(override_path);
+    let entries = config_file_list(override_path);
+    let mut files = Vec::with_capacity(entries.len() + usize::from(managed_path.is_some()));
     let mut layers = ConfigLayers::new();
     let mut secrets = BTreeMap::new();
 
-    for file in &files {
+    for (file, trust) in entries {
         layers
-            .merge_file(file)
+            .merge_file_with_trust(&file, trust)
             .with_context(|| format!("load config {}", file.display()))?;
         if let Some(parent) = file.parent() {
             let path = parent.join(SECRETS_FILE);
@@ -109,6 +123,7 @@ fn load_config_with_managed_path(
                 secrets.insert(key, value);
             }
         }
+        files.push(file);
     }
 
     if let Some(path) = managed_path {
@@ -128,16 +143,19 @@ fn load_config_with_managed_path(
     })
 }
 
-fn config_file_list(override_path: Option<&Path>) -> Vec<PathBuf> {
+fn config_file_list(override_path: Option<&Path>) -> Vec<(PathBuf, LayerTrust)> {
     if let Some(path) = override_path {
-        return vec![path.to_path_buf()];
+        return vec![(path.to_path_buf(), classify_config_path_trust(path))];
     }
 
     let mut files = Vec::new();
     if let Some(user_path) = vyane_config::default_user_config_path() {
-        files.push(user_path);
+        files.push((user_path, LayerTrust::UserTrusted));
     }
-    files.push(vyane_config::default_project_config_path());
+    files.push((
+        vyane_config::default_project_config_path(),
+        LayerTrust::ProjectUntrusted,
+    ));
     files
 }
 
