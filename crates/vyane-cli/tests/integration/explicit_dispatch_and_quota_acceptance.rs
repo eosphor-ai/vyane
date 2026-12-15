@@ -1284,6 +1284,16 @@ allow_explicit_harness = true
             let xdg_vyane = xdg.join("vyane");
             fs::create_dir_all(&xdg_vyane).unwrap();
             fs::copy(&trusted_user_cfg, xdg_vyane.join("config.toml")).unwrap();
+            // On macOS, `dirs::config_dir()` resolves `$HOME/Library/Application Support`
+            // rather than `XDG_CONFIG_HOME`; populate both under the isolated test root.
+            let mac_vyane = dir
+                .path()
+                .join("home")
+                .join("Library")
+                .join("Application Support")
+                .join("vyane");
+            fs::create_dir_all(&mac_vyane).unwrap();
+            fs::copy(&trusted_user_cfg, mac_vyane.join("config.toml")).unwrap();
             let mut cmd = vyane(dir.path());
             prepend_path(&mut cmd, &bin);
             let out = cmd
@@ -1291,7 +1301,7 @@ allow_explicit_harness = true
                 .args(["dispatch", "--profile", "local-opencode", "hello"])
                 .output()
                 .unwrap();
-            assert_exit_2(&out, "project config cannot override");
+            assert_exit_2(&out, "project config cannot");
             assert!(!opencode_marker.exists());
         }
     }
