@@ -2913,6 +2913,7 @@ dependencies = [
  "vyane-protocol",
  "vyane-provider",
  "vyane-router",
+ "vyane-store",
 ]
 
 [[package]]

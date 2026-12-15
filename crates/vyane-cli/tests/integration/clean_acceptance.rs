@@ -1,4 +1,4 @@
-//! `vyane clean` deletes only the local ledger and feedback file.
+//! Retention and explicit ledger/feedback cleanup contracts.
 //!
 //! These tests point `VYANE_DATA_DIR` at a temp directory. They do not use
 //! the default home directory as a required case.
@@ -167,7 +167,7 @@ fn dry_run_and_missing_confirmation_leave_every_file_in_place() {
     seed_acceptance(&layout.data);
     let before = tree(&layout.data);
 
-    let dry = run(&layout, &["clean", "--dry-run"]);
+    let dry = run(&layout, &["clean", "all", "--dry-run"]);
     assert!(dry.status.success(), "{}", stderr(&dry));
     assert_eq!(
         stdout(&dry),
@@ -280,7 +280,7 @@ fn all_removes_the_ledger_its_sidecars_and_feedback_only() {
     let layout = layout();
     seed_rotate(&layout.data);
     let before = tree(&layout.data);
-    let output = run(&layout, &["clean", "--yes"]);
+    let output = run(&layout, &["clean", "all", "--yes"]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(
         stdout(&output),
@@ -331,7 +331,7 @@ fn missing_files_do_not_create_storage() {
     assert_eq!(refused.status.code(), Some(2));
     assert!(!layout.data.exists());
 
-    let dry = run(&layout, &["clean", "--dry-run"]);
+    let dry = run(&layout, &["clean", "all", "--dry-run"]);
     assert!(dry.status.success(), "{}", stderr(&dry));
     assert_eq!(
         stdout(&dry),
@@ -446,4 +446,32 @@ fn history_unlinks_ledger_symlinks_without_deleting_archive_bytes() {
         fs::read(layout.data.join("sessions/keep.json")).unwrap(),
         b"session"
     );
+}
+
+#[test]
+fn default_removes_only_old_rotations_and_preserves_the_ledger() {
+    let layout = layout();
+    seed_rotate(&layout.data);
+    let old = layout.data.join("daemon.log.1");
+    let live = layout.data.join("daemon.log");
+    let recent = layout.data.join("audit.jsonl.1");
+    for path in [&old, &live, &recent] {
+        write(path, b"log");
+    }
+    for path in [&old, &live] {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(31 * 86400))
+            .unwrap();
+    }
+    let before = tree(&layout.data);
+    let dry = run(&layout, &["clean", "--dry-run"]);
+    assert!(dry.status.success(), "{}", stderr(&dry));
+    assert!(stdout(&dry).contains("Would remove logs"));
+    assert_eq!(tree(&layout.data), before);
+    let out = run(&layout, &["clean", "--yes"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_removed(&before, &tree(&layout.data), &["daemon.log.1"]);
 }

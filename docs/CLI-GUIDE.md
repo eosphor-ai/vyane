@@ -1048,32 +1048,38 @@ step and approval fence; there is no decision port, raw dispatch input, retry or
 The crate supplies no concrete queue/execution adapter, so assembly remains
 explicit. See [WP-82](plan/WP-82.md).
 
-## Clean local ledger and feedback
+## Clean local data
 
-`vyane clean` deletes only the live run ledger and the feedback file in the
-Vyane data directory (`VYANE_DATA_DIR`, or the platform data directory when
-that variable is unset). It does not delete `history-archive/`.
+Preview changes with `--dry-run`. Deletion requires `--yes`. Omitting both
+exits with code 2 and leaves every file in place. Targets are relative to the
+Vyane data directory (`VYANE_DATA_DIR` or the platform default).
 
 ```sh
 vyane clean --dry-run
+vyane clean logs --yes
+vyane clean tasks --dry-run
+vyane clean tasks --yes
 vyane clean history --yes
 vyane clean feedback --yes
 vyane clean all --yes
 ```
 
-`what` is `all` (the default), `history`, or `feedback`. `history` removes
-`ledger.jsonl` and a sibling temporary rotate file whose name ends in
-`.rotate` and belongs to that ledger (for example `ledger.jsonl.rotate`).
-`feedback` removes `feedback.jsonl` only. `all` is those two. `audit`,
-`status`, and `benchmark` are rejected.
+- `logs` is the default. It removes rotated `daemon.log` and `audit.jsonl`
+  files at least 30 days old. It leaves current logs alone. Daemon and
+  detached worker tracing and the audit log roll at 10 MiB and keep three
+  numbered backups. Audit queries include retained generations.
+- `tasks` removes known artifacts of completed local detached dispatches
+  and their empty directories after 30 days. Completion metadata and every
+  file must be old enough. Missing metadata, a live controller, a lease,
+  unknown files, links or nested directories prevent cleanup. Task records
+  remain available in SQLite.
+- `history` removes the live `ledger.jsonl` and matching temporary
+  `.rotate` files. `feedback` removes `feedback.jsonl` only. For compatibility,
+  explicit `all` selects these two destructive targets together. Scripts that
+  previously used `vyane clean --yes` to remove both must now specify `all`.
 
-`--dry-run` prints what would be removed and deletes nothing. Without
-`--dry-run`, pass `--yes`. If both are omitted, the command exits 2 and
-leaves every file in place.
-
-`sessions/`, `workflows/`, `worktrees/`, and the goal, task, agent, and
-message SQLite files are not clean targets. A directory is never removed,
-including a `history-archive/` directory that was created by hand.
+Monthly `history-archive/` files, SQLite databases, sessions, worktrees and
+workflows are never targets.
 
 ## REST API
 

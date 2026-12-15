@@ -4,7 +4,7 @@
 //! resident [`SqliteEngine`] instances keyed by canonical database file paths.
 //! Each database gets:
 //!
-//! - a dedicated read-write connection pinned to `PRAGMA synchronous = FULL`
+//! - a dedicated read-write connection with configurable durability (default FULL)
 //!   and WAL journal mode, backed by a lazy writer thread with automatic
 //!   `SAVEPOINT`-isolated group commit;
 //! - a bounded pool of read-only WAL connections (`PRAGMA query_only = ON`,
@@ -38,6 +38,6 @@ pub use path::{
 };
 pub use pragma::{
     BUSY_TIMEOUT, DEFAULT_CACHE_SIZE_KIB, DEFAULT_MAX_READERS, DEFAULT_MAX_WRITE_BATCH,
-    DEFAULT_MMAP_SIZE, DEFAULT_SECURITY_RECHECK_INTERVAL, EngineConfig, application_id,
+    DEFAULT_MMAP_SIZE, DEFAULT_SECURITY_RECHECK_INTERVAL, Durability, EngineConfig, application_id,
     configure_reader_connection, configure_writer_connection, enable_wal, user_version,
 };

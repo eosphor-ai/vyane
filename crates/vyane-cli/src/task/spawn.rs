@@ -7,10 +7,12 @@
 //! process group, so the worker survives the parent exiting and can be
 //! group-signalled later by `task cancel`.
 
-use std::fs::{self, File};
+use std::fs::File;
+use std::io;
 use std::io::Write as _;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use vyane_ledger::audit::{LOG_BYTES, rotate_log};
 
 use anyhow::{Context, Result};
 #[cfg(target_os = "linux")]
@@ -230,26 +232,110 @@ fn terminate_failed_worker(child: &mut Child, pid: i32) {
     let _ = child.wait();
 }
 
-fn open_private_log(path: &Path) -> Result<File> {
-    let mut options = fs::OpenOptions::new();
-    options.create(true).truncate(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-        options.mode(0o600);
-        let file = options
-            .open(path)
-            .with_context(|| format!("create private log {}", path.display()))?;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("chmod private log {}", path.display()))?;
-        Ok(file)
+// Parent-side redirection still catches early startup errors, panics and
+// direct stderr. Once attached, the child's tracing subscriber owns the
+// rolling writer independently of the short-lived parent.
+pub(crate) fn open_private_log(path: &Path) -> Result<File> {
+    let file = open_append(path)?;
+    if file.metadata()?.len() < LOG_BYTES {
+        return Ok(file);
     }
-    #[cfg(not(unix))]
-    {
-        options
-            .open(path)
-            .with_context(|| format!("create private log {}", path.display()))
+    drop(file);
+    rotate_log(path)?;
+    Ok(open_append(path)?)
+}
+
+fn open_append(path: &Path) -> io::Result<File> {
+    use vyane_core::{OpenFlags, PRIVATE_FILE_MODE, make_private_fd, open_nofollow};
+    let file = open_nofollow(
+        path,
+        OpenFlags::WRONLY | OpenFlags::CREAT | OpenFlags::APPEND,
+        PRIVATE_FILE_MODE,
+    )
+    .map_err(io::Error::other)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("invalid log file"));
     }
+    make_private_fd(&file, PRIVATE_FILE_MODE).map_err(io::Error::other)?;
+    Ok(file)
+}
+
+pub(crate) struct RollingLog {
+    path: std::path::PathBuf,
+    file: File,
+}
+
+impl RollingLog {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        Ok(Self {
+            path: path.to_owned(),
+            file: open_private_log(path)?,
+        })
+    }
+}
+
+impl io::Write for RollingLog {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let len = self.file.metadata()?.len();
+        if len > 0 && len.saturating_add(bytes.len() as u64) > LOG_BYTES {
+            rotate_log(&self.path)?;
+            self.file = open_append(&self.path)?;
+        }
+        // A large write_all continues in the next generation. Report only
+        // the actual write so an error cannot cause a partial write to repeat.
+        self.file
+            .write(&bytes[..bytes.len().min(LOG_BYTES as usize)])
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn write_path_task_log_rotates_during_one_worker_lifetime() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("task.log");
+    let mut writer = RollingLog::open(&path).unwrap();
+    for i in 0..5 {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(LOG_BYTES)
+            .unwrap();
+        writer.write_all(&[i]).unwrap();
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), [4]);
+    assert_eq!(
+        dir.path().join("task.log.3").metadata().unwrap().len(),
+        LOG_BYTES
+    );
+    assert!(!dir.path().join("task.log.4").exists());
+    assert_eq!(
+        vyane_core::private_problem(vyane_core::SecureTarget::Path(&path), None, false).unwrap(),
+        None
+    );
+}
+
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn oversized_trace_splits_without_exceeding_a_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("task.log");
+    let mut writer = RollingLog::open(&path).unwrap();
+    writer.write_all(&vec![42; LOG_BYTES as usize + 3]).unwrap();
+    assert_eq!(
+        dir.path().join("task.log.1").metadata().unwrap().len(),
+        LOG_BYTES
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), [42; 3]);
 }
 
 #[cfg(all(test, unix))]

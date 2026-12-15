@@ -22,8 +22,8 @@
 //!
 //! Readers walk committed archive files in month order, then the live file.
 //! `history-archive/.pending/` is the crash log for one rotation, not a set of
-//! ledger rows. After every monthly gzip matches the hash stored before it was
-//! published, `history-archive/.pending/committed.json` records the sha256 and
+//! ledger rows. After every appended member has been synced and verified,
+//! `history-archive/.pending/committed.json` records the sha256 and
 //! byte length of the live prefix those members came from. A live file that
 //! still starts with that prefix drops those bytes on read. A live row that
 //! merely has the same text as some archived row is kept.
@@ -49,9 +49,10 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use vyane_core::{OpenFlags, open_nofollow};
 
 use chrono::{DateTime, Datelike, TimeZone, Utc};
 use serde_json::{Map, Value, json};
@@ -610,9 +611,10 @@ pub fn create_pending(
 
 /// Merge pending segments into monthly gzip files.
 ///
-/// `mode` is the unix permission bits copied onto each gzip file. It is
-/// ignored on non-unix targets. The live file is not modified. A retry whose
-/// gzip already matches the recorded hash does not append the segment again.
+/// New gzip files use the requested Unix mode subject to umask. Existing
+/// files retain their identity and permissions. Recovery verifies the saved
+/// boundary and appended bytes before retrying a torn member. The live file
+/// remains untouched until the commit marker is durable.
 pub fn commit_pending(pending: &PendingRotation, mode: u32) -> Result<()> {
     if pending.segments.is_empty() {
         return Err(VyaneError::new(
@@ -790,35 +792,146 @@ fn validate_complete_manifest(
     })
 }
 
+const APPEND_INTENT_VERSION: u64 = 2;
+
+// Fingerprint a bounded suffix of the old month. Rotation is serialized by
+// the live ledger lock. The fence catches an unexpected boundary on replay
+// without scanning an ever-growing archive for each new member.
+fn boundary_hash(file: &mut File, end: u64) -> Result<String> {
+    let n = end.min(64 * 1024);
+    file.seek(SeekFrom::Start(end - n))?;
+    let mut bytes = vec![0; n as usize];
+    file.read_exact(&mut bytes)?;
+    Ok(sha256_hex(&bytes))
+}
+
+fn archive_changed(path: &Path) -> VyaneError {
+    VyaneError::new(
+        ErrorKind::Io,
+        format!("archive {} changed during rotation", file_label(path)),
+    )
+}
+
 fn merge_segment(committed: &Path, segment: &[u8], intent_path: &Path, mode: u32) -> Result<()> {
     let segment_sha = sha256_hex(segment);
-    if intent_path.is_file() {
-        return merge_with_intent(committed, segment, intent_path, mode, &segment_sha);
-    }
-    let current_raw = read_optional(committed)?;
-    let pre = sha256_hex(&current_raw);
     let member = gzip_member(segment)?;
-    let mut new_raw = current_raw;
-    new_raw.extend_from_slice(&member);
-    let post = sha256_hex(&new_raw);
-    let intent = json!({
-        "post": &post,
-        "pre": pre,
-        "segment_sha256": segment_sha,
-        "version": MANIFEST_VERSION,
-    });
-    atomic_replace(intent_path, &python_bytes(&intent)?, None, "tmp")?;
-    let current = sha256_file(committed)?;
-    if current == post {
-        return Ok(());
+    let member_sha = sha256_hex(&member);
+    let intent = match fs::read(intent_path) {
+        Ok(bytes) => {
+            let intent: Value = serde_json::from_slice(&bytes).map_err(|err| {
+                VyaneError::with_source(ErrorKind::Io, "unreadable archive intent", err)
+            })?;
+            if intent["version"] == MANIFEST_VERSION {
+                // A previous release may have crashed between its intent
+                // and atomic replacement. Finish that one legacy operation.
+                return merge_with_intent(committed, segment, intent_path, mode, &segment_sha);
+            }
+            if intent["version"] != APPEND_INTENT_VERSION
+                || intent["segment_sha256"] != segment_sha
+                || intent["member_sha256"] != member_sha
+                || intent["member_size"] != len_u64(&member)?
+            {
+                return Err(archive_changed(committed));
+            }
+            Some(intent)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let mut existing = match open_nofollow(committed, OpenFlags::RDWR, 0) {
+        Ok(file) if file.metadata()?.is_file() => Some(file),
+        Err(e) if e.io_kind() == Some(std::io::ErrorKind::NotFound) => None,
+        _ => return Err(archive_changed(committed)),
+    };
+    let current = match existing.as_ref() {
+        Some(file) => file.metadata()?.len(),
+        None => 0,
+    };
+    let pre_size = if let Some(intent) = &intent {
+        intent["pre_size"]
+            .as_u64()
+            .ok_or_else(|| archive_changed(committed))?
+    } else {
+        current
+    };
+    let appended = current
+        .checked_sub(pre_size)
+        .filter(|&n| n <= member.len() as u64)
+        .ok_or_else(|| archive_changed(committed))?;
+    let boundary = match &mut existing {
+        Some(file) => boundary_hash(file, pre_size)?,
+        None => sha256_hex(b""),
+    };
+    if let Some(intent) = intent {
+        if intent["boundary_sha256"] != boundary {
+            return Err(archive_changed(committed));
+        }
+    } else {
+        let intent = json!({
+            "version": APPEND_INTENT_VERSION,
+            "pre_size": pre_size,
+            "boundary_sha256": boundary,
+            "member_size": len_u64(&member)?,
+            "member_sha256": member_sha,
+            "segment_sha256": segment_sha,
+        });
+        atomic_replace(intent_path, &python_bytes(&intent)?, None, "tmp")?;
     }
-    if current != pre {
-        return Err(VyaneError::new(
-            ErrorKind::Io,
-            format!("archive {} changed during rotation", file_label(committed)),
-        ));
+    let mut file = match existing {
+        Some(file) => file,
+        None => {
+            let file = open_nofollow(
+                committed,
+                OpenFlags::RDWR | OpenFlags::CREAT | OpenFlags::EXCL,
+                mode,
+            )
+            .map_err(|_| archive_changed(committed))?;
+            #[cfg(windows)]
+            vyane_core::make_private_fd(&file, vyane_core::PRIVATE_FILE_MODE)
+                .map_err(|_| VyaneError::new(ErrorKind::Io, "restrict monthly archive"))?;
+            file
+        }
+    };
+    if !crate::live_file::same_file_nofollow(&file, committed)? || file.metadata()?.len() != current
+    {
+        return Err(archive_changed(committed));
     }
-    atomic_replace(committed, &new_raw, Some(mode), "tmp")
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if file.metadata()?.nlink() != 1 {
+            return Err(archive_changed(committed));
+        }
+    }
+    if appended != 0 {
+        // Only truncate a torn prefix of this exact deterministic member.
+        // Refuse to remove unrelated bytes, even on a malformed intent.
+        let mut tail = vec![0; appended as usize];
+        file.seek(SeekFrom::Start(pre_size))?;
+        file.read_exact(&mut tail)?;
+        if !member.starts_with(&tail) {
+            return Err(archive_changed(committed));
+        }
+        if tail.len() != member.len() {
+            file.set_len(pre_size)?;
+        }
+    }
+    if appended != member.len() as u64 {
+        if file.seek(SeekFrom::End(0))? != pre_size {
+            return Err(archive_changed(committed));
+        }
+        file.write_all(&member)?;
+    }
+    file.sync_all()?;
+    if !crate::live_file::same_file_nofollow(&file, committed)?
+        || file.metadata()?.len().checked_sub(pre_size) != Some(len_u64(&member)?)
+    {
+        return Err(archive_changed(committed));
+    }
+    if let Some(parent) = non_empty_parent(committed) {
+        sync_directory(parent)?;
+    }
+    Ok(())
 }
 
 fn merge_with_intent(
@@ -969,7 +1082,29 @@ fn read_archive_bytes(path: &Path) -> Result<Vec<u8>> {
         .unwrap_or("");
     if name.ends_with(".gz") {
         let file = File::open(path)?;
-        let mut decoder = flate2::read::MultiGzDecoder::new(file);
+        // Bound the decoder to a snapshot. A pending append (including
+        // a torn final member) still belongs to the live prefix until the
+        // whole rotation has a committed marker.
+        let mut visible = file.metadata()?.len();
+        if let (Some(dir), Some(stem)) = (path.parent(), name.strip_suffix(".jsonl.gz")) {
+            let pending = dir.join(PENDING_DIR_NAME);
+            let intent = pending.join(format!("{stem}.intent.json"));
+            if !pending.join(COMMITTED_NAME).try_exists()? && intent.try_exists()? {
+                let data: Value = serde_json::from_slice(&fs::read(intent)?).map_err(|err| {
+                    VyaneError::with_source(ErrorKind::Io, "read archive intent", err)
+                })?;
+                if data["version"] == APPEND_INTENT_VERSION {
+                    visible = data["pre_size"]
+                        .as_u64()
+                        .filter(|&n| n <= visible)
+                        .ok_or_else(|| archive_changed(path))?;
+                    if visible == 0 {
+                        return Ok(Vec::new());
+                    }
+                }
+            }
+        }
+        let mut decoder = flate2::read::MultiGzDecoder::new(file.take(visible));
         let mut out = Vec::new();
         decoder.read_to_end(&mut out).map_err(|err| {
             VyaneError::with_source(ErrorKind::Io, format!("read {}", path.display()), err)
@@ -1397,6 +1532,111 @@ fn sync_directory(_path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+
+    #[test]
+    fn interrupted_month_is_invisible_until_the_marker_and_replays_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = dir.path().join("ledger.jsonl");
+        fs::write(&history, b"moved\nkept\n").unwrap();
+        let pending = create_pending(
+            &history,
+            b"moved\n",
+            &BTreeMap::from([("undated".into(), b"moved\n".to_vec())]),
+        )
+        .unwrap();
+        let month = archive_directory(&history).join("undated.jsonl.gz");
+        let intent = pending.directory.join("undated.intent.json");
+        let previous = gzip_member(b"older\n").unwrap();
+        fs::write(&month, &previous).unwrap();
+        merge_segment(&month, b"moved\n", &intent, 0o600).unwrap();
+        let check = || {
+            assert_eq!(
+                read_record_lines(&history, &RecordRead::default()).unwrap(),
+                ["older", "moved", "kept"]
+            );
+        };
+        check();
+        let complete = fs::read(&month).unwrap();
+        fs::write(&month, &complete[..previous.len() + 3]).unwrap();
+        check();
+        commit_pending(&pending, 0o600).unwrap();
+        check();
+        assert_eq!(fs::read(&month).unwrap(), complete);
+        finish_pending(&history, &pending).unwrap();
+        check();
+        assert_eq!(fs::read(&history).unwrap(), b"kept\n");
+        assert_eq!(fs::read(&month).unwrap(), complete);
+    }
+
+    #[test]
+    fn a_legacy_replace_intent_is_idempotent_before_and_after_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("undated.jsonl.gz");
+        let intent = dir.path().join("undated.intent.json");
+        let old = gzip_member(b"previous\n").unwrap();
+        let segment = b"added\n";
+        fs::write(&path, &old).unwrap();
+        let complete = append_gzip_member(&path, segment).unwrap();
+        fs::write(
+            &intent,
+            python_bytes(&json!({
+                "version": MANIFEST_VERSION,
+                "pre": sha256_hex(&old), "post": sha256_hex(&complete),
+                "segment_sha256": sha256_hex(segment)
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            merge_segment(&path, segment, &intent, 0o600).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), complete);
+        }
+    }
+
+    #[test]
+    fn append_intent_rejects_a_changed_boundary_and_a_different_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("undated.jsonl.gz");
+        let intent = dir.path().join("undated.intent.json");
+        let mut old = gzip_member(b"previous\n").unwrap();
+        fs::write(&path, &old).unwrap();
+        merge_segment(&path, b"added\n", &intent, 0o600).unwrap();
+        assert!(merge_segment(&path, b"other\n", &intent, 0o600).is_err());
+        old[1] ^= 1;
+        fs::write(&path, &old).unwrap();
+        assert!(merge_segment(&path, b"added\n", &intent, 0o600).is_err());
+        assert_eq!(fs::read(&path).unwrap(), old);
+    }
+
+    #[test]
+    fn write_path_merge_keeps_file_identity_and_repairs_partial_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("2026-01.jsonl.gz");
+        let original = gzip_member(b"one\n").unwrap();
+        fs::write(&path, &original).unwrap();
+        let open = fs::File::open(&path).unwrap();
+        let intent = dir.path().join("segment.intent.json");
+        merge_segment(&path, b"two\n", &intent, 0o600).unwrap();
+        assert_eq!(
+            open.metadata().unwrap().len(),
+            path.metadata().unwrap().len()
+        );
+        let complete = fs::read(&path).unwrap();
+        for cut in [
+            original.len(),
+            original.len() + 5,
+            complete.len() - 1,
+            complete.len(),
+        ] {
+            fs::write(&path, &complete[..cut]).unwrap();
+            merge_segment(&path, b"two\n", &intent, 0o600).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), complete);
+        }
+        fs::write(&path, [original.as_slice(), b"foreign"].concat()).unwrap();
+        assert!(merge_segment(&path, b"two\n", &intent, 0o600).is_err());
+        assert!(fs::read(&path).unwrap().ends_with(b"foreign"));
+    }
+
     use std::time::{Duration, Instant};
 
     use super::*;

@@ -1,16 +1,15 @@
-//! `vyane clean` deletes the local run ledger and feedback file.
-//!
-//! `history` removes `ledger.jsonl` and sibling rotate sidecars. The
-//! `history-archive/` directory next to that ledger is never entered or
-//! deleted. Feedback removal is the single `feedback.jsonl` file. Sessions,
-//! workflows, worktrees, and the goal, task, agent, and message databases
-//! are not targets. The command does not read file contents, configuration,
-//! or secrets.
+//! Safe retention targets and explicit ledger/feedback deletion.
+//! Task eligibility comes only from current, read-only SQLite metadata.
+//! Never recurse into unknown directories or delete the monthly archives.
 
+use crate::task::{LOCAL_TASK_OWNER, is_local_dispatch, tasks_root};
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, SystemTime};
+use vyane_ledger::audit::LOG_BACKUPS;
+use vyane_task::{ControllerRef, SqliteTaskStore, TaskOrigin};
 
 use anyhow::{Context, Result, bail};
 use vyane_service::StoragePaths;
@@ -39,8 +38,177 @@ pub fn run(args: CleanArgs) -> Result<ExitCode> {
         return Ok(ExitCode::from(2));
     }
     let paths = StoragePaths::resolve().context("could not resolve the Vyane data directory")?;
+    let cutoff = SystemTime::now() - Duration::from_secs(30 * 86_400);
+    if matches!(args.what, CleanWhat::Tasks) {
+        return clean_tasks(&paths, cutoff, args.dry_run);
+    }
+    if matches!(args.what, CleanWhat::Logs) {
+        return clean_logs(&paths, cutoff, args.dry_run);
+    }
     let plans = plan_targets(&paths, args.what)?;
     apply_plans(&plans, &archive_dir(&paths), args.dry_run)
+}
+
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    meta.file_type().is_symlink()
+}
+
+fn real_dir(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.is_dir() && !is_link(&meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn expired_file(path: &Path, cutoff: SystemTime) -> io::Result<Option<TargetFile>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if is_link(&meta) || !meta.is_file() || meta.modified()? > cutoff {
+        return Ok(None);
+    }
+    Ok(Some(TargetFile {
+        path: path.to_owned(),
+        bytes: meta.len(),
+    }))
+}
+
+fn clean_logs(paths: &StoragePaths, cutoff: SystemTime, dry_run: bool) -> Result<ExitCode> {
+    let mut plan = TargetPlan {
+        name: "logs",
+        files: Vec::new(),
+    };
+    if real_dir(&paths.data_dir)? {
+        #[cfg(windows)]
+        let _pin = vyane_core::pin_directory(&paths.data_dir)?;
+        for base in ["daemon.log", "audit.jsonl"] {
+            for index in 1..=LOG_BACKUPS {
+                let path = paths.data_dir.join(format!("{base}.{index}"));
+                if let Some(file) = expired_file(&path, cutoff)? {
+                    if !dry_run {
+                        delete_target(&path, &archive_dir(paths))?;
+                    }
+                    plan.files.push(file);
+                }
+            }
+        }
+    }
+    if plan.files.is_empty() {
+        write_line("  Nothing to clean.")?;
+    } else {
+        write_line(&removal_line(&plan, dry_run))?;
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn expired_task(paths: &StoragePaths, id: &str, cutoff: SystemTime) -> Result<Option<TargetPlan>> {
+    let Some(record) =
+        SqliteTaskStore::get_readonly(&paths.task_metadata_db_path(), LOCAL_TASK_OWNER, id)?
+    else {
+        return Ok(None);
+    };
+    if !is_local_dispatch(&record, TaskOrigin::CliDetached)
+        || !record.state.is_terminal()
+        || record
+            .finished_at
+            .is_none_or(|at| at > chrono::DateTime::<chrono::Utc>::from(cutoff))
+        || record.lease.is_some()
+    {
+        return Ok(None);
+    }
+    if let Some(controller) = record.controller {
+        match controller {
+            ControllerRef::ProcessGroup { pid, pgid, .. }
+                if !crate::task::proc::pid_alive(pid)
+                    && !crate::task::proc::process_group_alive(pgid) => {}
+            _ => return Ok(None),
+        }
+    }
+    let dir = tasks_root(&paths.data_dir).join(id);
+    if !real_dir(&dir)? {
+        return Ok(None);
+    }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Ok(None);
+        };
+        // A remaining controller or recovery plan may still need attention.
+        // Legacy, user-added and nested artifacts are never swept.
+        if !matches!(name, "output.txt" | "task.log" | ".harness-controller.lock")
+            && !(1..=LOG_BACKUPS).any(|n| name == format!("task.log.{n}"))
+        {
+            return Ok(None);
+        }
+        let Some(file) = expired_file(&entry.path(), cutoff)? else {
+            return Ok(None);
+        };
+        files.push(file);
+    }
+    Ok(Some(TargetPlan {
+        name: "tasks",
+        files,
+    }))
+}
+
+fn clean_tasks(paths: &StoragePaths, cutoff: SystemTime, dry_run: bool) -> Result<ExitCode> {
+    let root = tasks_root(&paths.data_dir);
+    let mut count = 0;
+    if real_dir(&paths.data_dir)? && real_dir(&root)? {
+        #[cfg(windows)]
+        let _root_pin = vyane_core::pin_directory(&root)?;
+        for entry in fs::read_dir(&root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(id) = name.to_str() else {
+                continue;
+            };
+            // Detached submissions use canonical UUIDv7 directory names.
+            if !uuid::Uuid::parse_str(id)
+                .is_ok_and(|v| v.get_version_num() == 7 && v.to_string() == id)
+                || !real_dir(&entry.path())?
+            {
+                continue;
+            }
+            #[cfg(windows)]
+            let pin = vyane_core::pin_directory(entry.path())?;
+            let Some(plan) = expired_task(paths, id, cutoff)? else {
+                continue;
+            };
+            if !dry_run {
+                for file in &plan.files {
+                    if !real_dir(&root)?
+                        || !real_dir(&entry.path())?
+                        || expired_file(&file.path, cutoff)?.is_none()
+                    {
+                        bail!("task files changed during cleanup");
+                    }
+                    delete_target(&file.path, &archive_dir(paths))?;
+                }
+                #[cfg(windows)]
+                drop(pin);
+                // Never recurse, even if a new file appeared during cleanup.
+                fs::remove_dir(entry.path())?;
+            }
+            count += 1;
+            write_line(&format!("{} ({id})", removal_line(&plan, dry_run)))?;
+        }
+    }
+    if count == 0 {
+        write_line("  Nothing to clean.")?;
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn archive_dir(paths: &StoragePaths) -> PathBuf {
@@ -281,6 +449,137 @@ fn write_line(line: &str) -> Result<()> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+
+    #[test]
+    fn task_cleanup_requires_old_terminal_metadata_and_known_expired_files() {
+        use super::{SqliteTaskStore, StoragePaths, TaskOrigin, clean_tasks, tasks_root};
+        use std::{
+            fs,
+            time::{Duration, SystemTime},
+        };
+        use vyane_task::{NewTask, TaskKind, TaskSettlement, TaskStore as _};
+        let temp = crate::test_support::private_tempdir();
+        let paths = StoragePaths::from_data_dir(temp.path());
+        let root = tasks_root(temp.path());
+        let db = paths.task_metadata_db_path();
+        let old = SystemTime::now() - Duration::from_secs(40 * 86400);
+        let cutoff = SystemTime::now() - Duration::from_secs(30 * 86400);
+        let orphan = root.join(uuid::Uuid::now_v7().to_string());
+        fs::create_dir_all(&orphan).unwrap();
+        assert_eq!(
+            clean_tasks(&paths, cutoff, false).unwrap(),
+            std::process::ExitCode::SUCCESS
+        );
+        assert!(!db.exists());
+        let store = SqliteTaskStore::open(&db).unwrap();
+        let mut kept = vec![orphan];
+        let mut finished = None;
+        for case in [
+            "eligible",
+            "queued",
+            "recent",
+            "foreign",
+            "daemon",
+            "unknown",
+            "fresh-file",
+            "nested",
+        ] {
+            let id = uuid::Uuid::now_v7().to_string();
+            let dir = root.join(&id);
+            fs::create_dir(&dir).unwrap();
+            let owner = if case == "foreign" { "other" } else { "local" };
+            let origin = if case == "daemon" {
+                TaskOrigin::Daemon
+            } else {
+                TaskOrigin::CliDetached
+            };
+            let row = store
+                .create(
+                    owner,
+                    NewTask {
+                        id: id.clone(),
+                        kind: TaskKind::Dispatch,
+                        origin,
+                        task_digest: "a".repeat(64),
+                        target_key: "test".into(),
+                        created_at: old.into(),
+                    },
+                )
+                .unwrap();
+            if case != "queued" {
+                store
+                    .settle(
+                        owner,
+                        &id,
+                        row.revision,
+                        row.executor_epoch,
+                        TaskSettlement::Cancelled {
+                            ledger_run_id: None,
+                            persistence: None,
+                        },
+                        if case == "recent" {
+                            chrono::Utc::now()
+                        } else {
+                            old.into()
+                        },
+                    )
+                    .unwrap();
+            }
+            for name in ["task.log", "task.log.1", "output.txt"] {
+                let file = fs::File::create(dir.join(name)).unwrap();
+                if case != "fresh-file" || name != "output.txt" {
+                    file.set_modified(old).unwrap();
+                }
+            }
+            if case == "unknown" {
+                fs::File::create(dir.join("notes"))
+                    .unwrap()
+                    .set_modified(old)
+                    .unwrap();
+            } else if case == "nested" {
+                fs::create_dir(dir.join("child")).unwrap();
+            }
+            if case == "eligible" {
+                finished = Some((dir, id));
+            } else {
+                kept.push(dir);
+            }
+        }
+        drop(store);
+        let (dir, id) = finished.unwrap();
+        let before = fs::read(&db).unwrap();
+        assert_eq!(
+            clean_tasks(&paths, cutoff, true).unwrap(),
+            std::process::ExitCode::SUCCESS
+        );
+        assert!(dir.join("output.txt").exists());
+        assert_eq!(
+            clean_tasks(&paths, cutoff, false).unwrap(),
+            std::process::ExitCode::SUCCESS
+        );
+        assert!(!dir.exists());
+        assert!(kept.iter().all(|path| path.is_dir()));
+        assert!(
+            kept.iter()
+                .skip(1)
+                .all(|path| path.join("task.log").exists())
+        );
+        assert_eq!(before, fs::read(&db).unwrap());
+        assert!(
+            SqliteTaskStore::get_readonly(&db, "local", &id)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn write_path_clean_accepts_explicit_retention_targets() {
+        use clap::Parser as _;
+        for what in ["logs", "tasks"] {
+            assert!(crate::cli::Cli::try_parse_from(["vyane", "clean", what, "--dry-run"]).is_ok());
+        }
+    }
+
     use std::path::Path;
 
     use super::{format_bytes, is_inside_archive, is_ledger_rotate_sidecar};

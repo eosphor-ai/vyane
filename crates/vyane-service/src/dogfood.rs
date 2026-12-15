@@ -2047,10 +2047,12 @@ mod tests {
             DogfoodError::ApprovalRequired
         );
         assert!(path.claimed.is_none());
-        let sqlite = path.kernel.path().to_path_buf();
-        let _ = fs::remove_file(PathBuf::from(format!("{}-wal", sqlite.display())));
-        let _ = fs::remove_file(PathBuf::from(format!("{}-shm", sqlite.display())));
-        fs::write(&sqlite, b"not-a-sqlite-database").unwrap();
+        // Fail the fence query itself. Overwriting an open, mapped SQLite
+        // file can invalidate live pages and is forbidden on Windows.
+        rusqlite::Connection::open(path.kernel.path())
+            .unwrap()
+            .execute_batch("DROP TABLE kernel_lease_fences")
+            .unwrap();
         let err = path.deny_approval(now()).unwrap_err();
         assert!(
             matches!(err, DogfoodError::Kernel(_)),

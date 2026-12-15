@@ -117,7 +117,7 @@ Two consequences:
 | `vyane-harness` | `vyane-protocol` | `Harness` wrapping coding CLIs, additive process-local execution context, pinned-workdir child handoff, process-group control, guarded native filesystem tools, a bounded native turn driver, and an in-process local JSON presence table separate from the message store |
 | `vyane-kernel` | — (traits only) | early execution identity, whole-chain capability admission, prepared dispatch, dispatch / broadcast / failover state machine |
 | `vyane-ledger` | — | JSONL `Ledger`, filesystem `SessionStore` with strict revisioned native-session snapshots/CAS transitions, cost table |
-| `vyane-store` | — | resident SQLite engine shared by every same-process handle on one database file: `synchronous = FULL` WAL writer, bounded read-only reader pool, canonical path keys, and periodic at-rest path/permission rechecks |
+| `vyane-store` | — | resident SQLite engine shared by every same-process handle on one database file: WAL writer with FULL sync by default, bounded read-only reader pool, canonical path keys, and periodic at-rest path/permission rechecks |
 | `vyane-task` | `vyane-store` | owner-qualified SQLite task lifecycle snapshots/events, revision + executor-epoch CAS, transactional schema migration |
 | `vyane-quota` | — (independent leaf crate) | bounded, platform-neutral upstream quota snapshots through optional `QuotaConnector` adapters; no provider endpoint, credential loader, background task or routing action; connector error detail truncated to 1024 bytes |
 | `vyane-goal` | `vyane-store` | owner-scoped SQLite goal snapshots plus immutable lifecycle/progress events; acceptance descriptors are data, not executable checks |
@@ -126,7 +126,7 @@ Two consequences:
 | `vyane-broker` | `vyane-agent`, `vyane-message`, `vyane-ledger` | bounded owner-bound delivery pump, replay-safe adapter boundary, maintenance, body-free message/AgentRun EventLog projectors, and an explicit unwired resident library driver |
 | `vyane-router` | — (independent leaf crate; `serde` only) | target selection / routing policy |
 | `vyane-workflow` | `vyane-kernel`, `vyane-router` | declarative DAG execution, bounded source bundles, atomic journals, and explicit resume |
-| `vyane-service` | `vyane-agent`, `vyane-broker`, `vyane-config`, `vyane-goal`, `vyane-harness`, `vyane-kernel`, `vyane-ledger`, `vyane-message`, `vyane-protocol`, `vyane-provider`, `vyane-router` | shared facade plus principal-derived `OwnerScopedService`, allowlisted run/session views, owner-scoped session control, explicit projection construction, the fresh-sessionless authority bridge, fixed-owner one-shot drivers, a paired in-process backend and its resident library supervisor; ordinary dispatch constructs none of the optional AgentRun components. When automatic routing omits a quota snapshot path, it reads `$XDG_STATE_HOME/aios/quota-snapshot.json` or `~/.local/state/aios/quota-snapshot.json` and may drop a busy subscription profile; a missing or unreadable file matches the unfiltered route, and a named target is not filtered. `vyane quota-snapshot` prints a read-only freshness view of that same file and does not change the filter. `vyane-quota` does not make that decision |
+| `vyane-service` | `vyane-agent`, `vyane-broker`, `vyane-config`, `vyane-goal`, `vyane-harness`, `vyane-kernel`, `vyane-ledger`, `vyane-message`, `vyane-protocol`, `vyane-provider`, `vyane-router`, `vyane-store` | shared facade plus principal-derived `OwnerScopedService`, allowlisted run/session views, owner-scoped session control, explicit projection construction, the fresh-sessionless authority bridge, fixed-owner one-shot drivers, a paired in-process backend and its resident library supervisor; ordinary dispatch constructs none of the optional AgentRun components. When automatic routing omits a quota snapshot path, it reads `$XDG_STATE_HOME/aios/quota-snapshot.json` or `~/.local/state/aios/quota-snapshot.json` and may drop a busy subscription profile; a missing or unreadable file matches the unfiltered route, and a named target is not filtered. `vyane quota-snapshot` prints a read-only freshness view of that same file and does not change the filter. `vyane-quota` does not make that decision |
 | `vyane-mcp` | `vyane-service`, `vyane-workflow`, `vyane-kernel`, `vyane-router`, `rmcp` 3.3 | thirteen base tools plus object-safe workflow-control and background-task ports; it owns no daemon descriptor or credential; stdio dual-era handshake keeps `initialize` on 2025-11-25 and advertises MCP 2026-07-28 through discovery |
 | `vyane-cli` | every other workspace crate except `vyane-provider` (reached through `vyane-config`) and `vyane-store` (reached through the store crates), plus `axum` | assembler: CLI + bearer-authenticated loopback-only REST API + authenticated local workflow daemon + nineteen-tool MCP launcher (13 base tools plus 3 workflow-control tools and 3 background-task tools) with a verified daemon adapter and a detached-task adapter whose cancel runs `vyane task cancel`. By default `vyane acp` is a separate stdio canned stub that does not load config, dispatch, or open storage; `--harness <id|auto>`, `VYANE_ACP_REAL=1`, or `VYANE_ACP_BACKEND=service` opt into the real backend, which loads config and dispatches through the service |
 
@@ -156,6 +156,42 @@ redirects and performs no implicit client retries, leaving the explicit Vyane
 loop as the sole owner of physical attempt numbering. The resident Native
 AgentRun lane currently consumes only the authorized OpenAI Chat path;
 Anthropic Messages typed-turn is not wired there yet.
+
+## Storage durability and recovery
+
+SQLite engines require WAL and default to `Durability::Full`. Kernel effects,
+receipts and approvals keep that default. They share the resident connection
+and commit in immediate transactions, including caller-supplied receipt
+updates. Select `Durability::Normal` only for reconstructible state. It
+retains WAL crash consistency but a power failure can lose recent commits.
+An engine refuses a conflicting durability setting on the same resident
+database. Existing kernel databases must meet the same private file checks
+as the other SQLite stores. Repair overly broad permissions offline.
+
+SQLite auto-checkpoints at 1,000 frames. The group-commit writer also runs a
+passive checkpoint every 256 commits. After 500 ms idle it attempts a
+nonblocking truncate through SQLite, backing off while readers hold a snapshot.
+No application code truncates SQLite sidecars.
+
+Workflow journals keep small answers inline. Steps with about 4 KiB or more
+of output publish a private, immutable `<run>.<sha256>.output` sibling before
+the journal references it. Copy these files together with the journal.
+The journal reader accepts previous inline journals and checks output hashes
+before resume. A crash before publication can leave an unreferenced artifact.
+
+Wake stores still accept a single JSON snapshot. Each path has one writer.
+Subsequent admissions, queue pushes and acknowledgements are synced,
+length-delimited records chained to that checkpoint. Replay ignores an
+incomplete final record and rejects a corrupted complete record. Compaction
+publishes a new checkpoint by atomic replacement. The combined file stays
+within 8 MiB. Older readers cannot load a file containing appended records.
+
+Monthly rotation persists the old file length and a boundary checksum in
+the pending intent before appending one gzip member. A retry recognizes
+a complete member, rewinds an interrupted prefix of that member, and
+rejects conflicting bytes. The commit marker switches readers from the
+live prefix to the archived records. Legacy replacement intents remain
+recoverable.
 
 ## Execution identity and capability admission
 

@@ -4124,7 +4124,7 @@ mod tests {
     fn root_resolution_replaced_cached_sqlite_is_revalidated() {
         let root = tempfile::tempdir().unwrap();
         let receipt_id = "rcpt-replaced-store";
-        let (_store, _) = seed_pending_ask(root.path(), receipt_id, "run-replaced", 1);
+        let (store, _) = seed_pending_ask(root.path(), receipt_id, "run-replaced", 1);
         let adapter = LocalKernelAdapter::new(principal());
         adapter.register_durable_root(root.path());
         let first = adapter.handle(
@@ -4133,6 +4133,9 @@ mod tests {
         );
         assert_eq!(first.error, None);
         let path = root.path().join("kernel.sqlite");
+        // Release the fixture writer before replacing the file. The adapter
+        // must revalidate the remembered path after this store has closed.
+        drop(store);
         fs::remove_file(&path).unwrap();
         seed_unrelated_sqlite(&path, KernelStore::schema_version());
         let before = fs::read(&path).unwrap();

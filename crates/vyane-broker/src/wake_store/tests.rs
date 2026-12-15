@@ -1545,3 +1545,153 @@ fn file_dead_letter_store_summary_matches_queue_and_hides_secrets() {
     assert!(debug.contains("permanent: 1"), "{debug}");
     assert!(debug.contains("uncertain: 1"), "{debug}");
 }
+
+#[test]
+fn write_path_queue_appends_and_recovers_evictions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dead.json");
+    let mut store = FileDeadLetterStore::load(&path, 2).unwrap();
+    let mut previous = vec![];
+    for event in ["one", "two", "three"] {
+        store.push_and_save(dead_letter(event)).unwrap();
+        let next = std::fs::read(&path).unwrap();
+        assert!(next.starts_with(&previous));
+        previous = next;
+    }
+    assert_eq!(
+        FileDeadLetterStore::load(&path, 2).unwrap().list(),
+        store.list()
+    );
+    assert_eq!(
+        FileDeadLetterStore::load(&path, 4).unwrap().list(),
+        store.list()
+    );
+}
+
+#[test]
+fn torn_admission_recovers_last_synced_windows_and_rejects_corruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wake.json");
+    let store = FileWakePolicyStore::new(&path);
+    let mut live = policy();
+    assert!(evaluate(&mut live, "one", at(0)).is_allow());
+    store.save(&live).unwrap();
+    let first = std::fs::read(&path).unwrap();
+    let saved = live.export_state();
+    assert!(evaluate(&mut live, "two", at(1)).is_allow());
+    store.save(&live).unwrap();
+    let mut both = std::fs::read(&path).unwrap();
+    assert!(both.starts_with(&first));
+    for cut in [1, 9, FRAME_HEADER + 1, both.len() - first.len() - 1] {
+        write_raw(&path, &both[..first.len() + cut]);
+        let restart = FileWakePolicyStore::new(&path);
+        assert_eq!(restart.load_state().unwrap(), Some(saved.clone()));
+        restart.save(&live).unwrap();
+        assert_eq!(restart.load_state().unwrap(), Some(live.export_state()));
+    }
+    both[first.len() + FRAME_HEADER + 2] ^= 1;
+    write_raw(&path, &both);
+    assert!(FileWakePolicyStore::new(&path).load_state().is_err());
+}
+
+#[test]
+fn queue_ack_replay_and_compaction_preserve_exact_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue.json");
+    let mut store = FileDeadLetterStore::load(&path, 8).unwrap();
+    let mut compacted = false;
+    let mut len = 0;
+    for i in 0..100 {
+        store.push_and_save(dead_letter(&format!("e{i}"))).unwrap();
+        let size = path.metadata().unwrap().len();
+        compacted |= size < len;
+        len = size;
+    }
+    assert!(compacted);
+    let before = std::fs::read(&path).unwrap();
+    let id = store.list()[2].id;
+    store.remove(id).unwrap().unwrap();
+    let after = std::fs::read(&path).unwrap();
+    assert!(after.starts_with(&before));
+    assert_eq!(
+        FileDeadLetterStore::load(&path, 8).unwrap().list(),
+        store.list()
+    );
+    write_raw(&path, &after[..after.len() - 2]);
+    let mut reopened = FileDeadLetterStore::load(&path, 8).unwrap();
+    assert!(reopened.remove(id).unwrap().is_some());
+    assert_eq!(reopened.list(), store.list());
+}
+
+#[test]
+fn policy_log_replays_fifo_expiry_clock_rollback_and_multiple_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wake.json");
+    let mut allow = WakeAllowlist::new();
+    for target in ["a", "b", "z"] {
+        allow = allow
+            .allow("planner", target, WakeCategory::Decision)
+            .unwrap();
+    }
+    let mut config = WakePolicyConfig::new(allow);
+    config.dedup_capacity = 3;
+    config.dedup_window = Duration::from_secs(7);
+    config.storm_window = Duration::from_secs(5);
+    config.storm_max_events = 3;
+    let mut live = WakePolicy::new(config.clone()).unwrap();
+    let store = FileWakePolicyStore::new(&path);
+    for (i, (target, time)) in [
+        ("z", 0),
+        ("a", 1),
+        ("b", 1),
+        ("a", 0),
+        ("b", 3),
+        ("z", 6),
+        ("a", 7),
+        ("b", 8),
+        ("a", 20),
+        ("b", 21),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let key = format!("entry-{i}");
+        let envelope = envelope(&key, &key);
+        let req = WakeRequest {
+            sender: "planner",
+            target,
+            envelope: &envelope,
+        };
+        assert!(live.evaluate(&req, at(time)).is_allow());
+        store.save(&live).unwrap();
+        let restart = FileWakePolicyStore::new(&path);
+        assert_eq!(restart.load_state().unwrap(), Some(live.export_state()));
+        let mut restored = WakePolicy::new(config.clone()).unwrap();
+        restart.load_into(&mut restored, at(time)).unwrap();
+        assert_eq!(restored.export_state(), live.export_state());
+        assert_eq!(
+            restored.evaluate(&req, at(time)),
+            WakeDecision::Deny {
+                reason: WakeDenyReason::Duplicate
+            }
+        );
+    }
+}
+
+#[test]
+fn queue_append_refuses_a_stale_length_without_losing_the_last_acknowledged_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue.json");
+    let mut store = FileDeadLetterStore::load(&path, 4).unwrap();
+    store.push_and_save(dead_letter("one")).unwrap();
+    let mut stale = FileDeadLetterStore::load(&path, 4).unwrap();
+    store.push_and_save(dead_letter("two")).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(stale.push_and_save(dead_letter("three")).is_err());
+    assert_eq!(stale.len(), 1);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(
+        FileDeadLetterStore::load(&path, 4).unwrap().list(),
+        store.list()
+    );
+}

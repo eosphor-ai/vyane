@@ -8,21 +8,25 @@
 //!   state of a [`WakePolicy`], so a restarted policy still refuses a wake it
 //!   already allowed and still counts recent wakes against the storm window.
 //!
-//! Both write one JSON snapshot file with the same hygiene:
+//! A file starts with a legacy-compatible JSON checkpoint. Subsequent
+//! changes are length-delimited, chained and checksummed. The final
+//! incomplete frame of an interrupted append is never applied. A bounded
+//! log is compacted by atomic checkpoint replacement. As with snapshots,
+//! each path must have a single writer.
 //!
 //! * **Private.** The file is created owner-only through
 //!   [`vyane_core::securefile`] and a load refuses a file that is not private
 //!   to the current user.
 //! * **No symlinks.** A symlink (or Windows junction) at the snapshot path is
 //!   refused on load and on save, and the file is opened without following one.
-//! * **Atomic.** A save writes a new private temporary file in the same
-//!   directory, tightens its permissions, syncs the file, atomically renames
+//! * **Atomic.** An append syncs before delivery. A checkpoint uses a private
+//!   file in the same directory, tightens its permissions, syncs it, renames
 //!   it over the snapshot, and then performs a best-effort parent directory
 //!   `fsync`. The atomic rename is the commit boundary: any failure before
 //!   rename leaves the existing snapshot untouched and rolls back in-memory
 //!   state; once rename succeeds, the new snapshot is committed on disk and a
 //!   parent directory sync failure is logged without rolling back in-memory
-//!   state. A crash leaves either the old or the new snapshot.
+//!   state. A crash leaves either the old or the new checkpoint.
 //! * **Bounded and versioned.** The file size, record counts, and every text
 //!   field are bounded, and the schema name and version must match exactly.
 //! * **Fail-closed.** A malformed, oversized, wrong-version, non-private, or
@@ -40,10 +44,11 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use vyane_core::text::sha256_hex;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Map, Value, json};
@@ -155,15 +160,14 @@ pub enum WakeStoreError {
     Policy(#[from] WakePolicyError),
 }
 
-/// Result of writing a private snapshot across the atomic rename commit
-/// boundary.
+/// Result of syncing a delta or atomically replacing a checkpoint.
 ///
 /// Strictly path-free and secret-free so callers can safely log or export it
 /// in operational telemetry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SnapshotCommitOutcome {
-    /// The atomic rename succeeded and the parent directory `fsync` succeeded.
+    /// A delta was synced or a checkpoint and its directory were synced.
     Committed,
     /// The atomic rename succeeded (so disk holds the new snapshot), but the
     /// subsequent best-effort parent directory `fsync` failed.
@@ -175,14 +179,14 @@ pub enum SnapshotCommitOutcome {
 }
 
 impl SnapshotCommitOutcome {
-    /// True when the parent directory `fsync` also succeeded.
+    /// True for a synced append or a checkpoint whose directory sync succeeded.
     #[must_use]
     pub const fn is_dir_synced(self) -> bool {
         matches!(self, Self::Committed)
     }
 
     /// Coarse I/O error kind when the post-rename parent directory `fsync`
-    /// failed, or `None` when the directory was synced.
+    /// failed, or `None` when no directory sync failed.
     #[must_use]
     pub const fn dir_sync_error_kind(self) -> Option<io::ErrorKind> {
         match self {
@@ -194,7 +198,7 @@ impl SnapshotCommitOutcome {
 
 /// Path-free, secret-free commit observability metrics for a wake store.
 ///
-/// Tracks snapshot saves that crossed the atomic rename commit boundary,
+/// Tracks synced delta and checkpoint commits,
 /// including how often the best-effort post-rename parent directory `fsync`
 /// fell back. Pre-rename failures are not counted as commits.
 ///
@@ -204,7 +208,7 @@ impl SnapshotCommitOutcome {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct WakeStoreMetrics {
-    /// Total snapshot saves whose atomic rename committed on disk.
+    /// Total committed delta and checkpoint saves.
     pub commits_total: u64,
     /// Subset of committed saves where the post-rename parent directory
     /// `fsync` failed.
@@ -264,9 +268,9 @@ impl fmt::Debug for MetricsTracker {
 
 /// Crash-safe file persistence for a bounded [`DeadLetterQueue`].
 ///
-/// The store owns the in-memory queue. Every mutating call saves the whole
-/// snapshot atomically before it returns, so a restart sees exactly the
-/// records that were acknowledged.
+/// The store owns the in-memory queue. A push logs one sanitized record
+/// and its eviction policy. Acknowledgements log removed IDs. The store
+/// syncs each change or a compacted checkpoint before returning.
 ///
 /// Replay is two steps so a crash mid-replay never loses a record:
 /// [`Self::take_for_replay`] returns copies and leaves the records in place,
@@ -276,6 +280,7 @@ impl fmt::Debug for MetricsTracker {
 pub struct FileDeadLetterStore {
     path: PathBuf,
     queue: DeadLetterQueue,
+    position: Mutex<LogPosition>,
     metrics: MetricsTracker,
 }
 
@@ -290,13 +295,33 @@ impl FileDeadLetterStore {
         let path = path.into();
         // Validate capacity before touching the file.
         DeadLetterQueue::new(capacity)?;
-        let queue = match read_private_snapshot(&path)? {
-            None => DeadLetterQueue::new(capacity)?,
-            Some(bytes) => decode_dead_letters(&bytes, capacity)?,
+        let (queue, position) = match read_private_snapshot(&path)? {
+            None => (DeadLetterQueue::new(capacity)?, LogPosition::default()),
+            Some(bytes) => {
+                // Replay the original evictions before applying a new capacity.
+                let (restored, mut position) = replay_log(
+                    &bytes,
+                    |base| decode_dead_letters(base, MAX_DEAD_LETTER_CAPACITY),
+                    apply_queue_change,
+                )?;
+                if restored.len() > capacity {
+                    position = LogPosition::default();
+                }
+                (
+                    DeadLetterQueue::restore(
+                        capacity,
+                        restored.next_id(),
+                        restored.evicted_count(),
+                        restored.list(),
+                    )?,
+                    position,
+                )
+            }
         };
         Ok(Self {
             path,
             queue,
+            position: Mutex::new(position),
             metrics: MetricsTracker::default(),
         })
     }
@@ -360,7 +385,7 @@ impl FileDeadLetterStore {
     /// [`SnapshotCommitOutcome`].
     ///
     /// Follows the same commit boundary as [`Self::save`] and updates
-    /// [`Self::metrics`] only once the atomic rename commits.
+    /// [`Self::metrics`] only after the append or checkpoint commits.
     pub fn save_with_outcome(&self) -> Result<SnapshotCommitOutcome, WakeStoreError> {
         self.save_with(write_private_snapshot)
     }
@@ -371,6 +396,10 @@ impl FileDeadLetterStore {
     {
         let bytes = encode_dead_letters(&self.queue)?;
         let outcome = write_snapshot(&self.path, &bytes)?;
+        *self
+            .position
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = LogPosition::checkpoint(&bytes);
         self.metrics.record(outcome);
         Ok(outcome)
     }
@@ -378,10 +407,8 @@ impl FileDeadLetterStore {
     /// Enqueue `item` (redacting its error summary, evicting the oldest
     /// record when full) and save.
     ///
-    /// When saving fails before the atomic rename commits, the in-memory queue
-    /// is rolled back so memory and disk never disagree. Once the atomic
-    /// rename succeeds, the new snapshot is live on disk and a best-effort
-    /// parent directory `fsync` failure does not roll back in-memory state.
+    /// Restore the queue on a failed append or checkpoint. A directory sync
+    /// warning after checkpoint publication does not undo the commit.
     pub fn push_and_save(
         &mut self,
         item: NewDeadLetter,
@@ -399,9 +426,27 @@ impl FileDeadLetterStore {
         &mut self,
         item: NewDeadLetter,
     ) -> Result<(DeadLetterRecord, SnapshotCommitOutcome), WakeStoreError> {
-        self.push_and_save_with(item, write_private_snapshot)
+        self.push_with(item, |store, record| {
+            let delta =
+                json!({"push":encode_dead_letter(record),"capacity":store.queue.capacity()});
+            store.commit_change(Some(delta))
+        })
     }
 
+    fn commit_change(
+        &self,
+        change: Option<Value>,
+    ) -> Result<SnapshotCommitOutcome, WakeStoreError> {
+        let outcome = self
+            .position
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .persist(&self.path, change, || encode_dead_letters(&self.queue))?;
+        self.metrics.record(outcome);
+        Ok(outcome)
+    }
+
+    #[cfg(test)]
     fn push_and_save_with<F>(
         &mut self,
         item: NewDeadLetter,
@@ -410,9 +455,20 @@ impl FileDeadLetterStore {
     where
         F: FnOnce(&Path, &[u8]) -> Result<SnapshotCommitOutcome, WakeStoreError>,
     {
+        self.push_with(item, |store, _| store.save_with(write_snapshot))
+    }
+
+    fn push_with(
+        &mut self,
+        item: NewDeadLetter,
+        commit: impl FnOnce(&Self, &DeadLetterRecord) -> Result<SnapshotCommitOutcome, WakeStoreError>,
+    ) -> Result<(DeadLetterRecord, SnapshotCommitOutcome), WakeStoreError> {
+        if self.queue.next_id() == u64::MAX {
+            return Err(WakeStoreError::Malformed("exhausted dead-letter ids"));
+        }
         let before = self.snapshot_queue();
         let record = self.queue.push(item);
-        match self.save_with(write_snapshot) {
+        match commit(self, &record) {
             Ok(outcome) => Ok((record, outcome)),
             Err(error) => {
                 self.queue = before;
@@ -437,10 +493,8 @@ impl FileDeadLetterStore {
     /// Remove every record for `event_id` and save. Returns the removed
     /// records, oldest first. Nothing is written when none matched.
     ///
-    /// When saving fails before the atomic rename commits, the records are
-    /// kept in memory as well. Once the atomic rename succeeds, the updated
-    /// snapshot is live on disk and a best-effort parent directory `fsync`
-    /// failure does not roll back in-memory state.
+    /// A failed append or checkpoint keeps the records in memory. A
+    /// directory sync warning after publication does not undo a checkpoint.
     pub fn remove_by_event_id(
         &mut self,
         event_id: &str,
@@ -459,9 +513,28 @@ impl FileDeadLetterStore {
         &mut self,
         event_id: &str,
     ) -> Result<(Vec<DeadLetterRecord>, Option<SnapshotCommitOutcome>), WakeStoreError> {
-        self.remove_by_event_id_with(event_id, write_private_snapshot)
+        let ids: Vec<_> = self
+            .take_for_replay(event_id)
+            .iter()
+            .map(|record| record.id)
+            .collect();
+        self.remove_ids_with(&ids, Self::commit_removal)
     }
 
+    fn commit_removal(
+        &self,
+        removed: &[DeadLetterRecord],
+    ) -> Result<SnapshotCommitOutcome, WakeStoreError> {
+        // Compact immediately when half the queue has been acknowledged.
+        let change = (removed.len() < self.len()).then(|| {
+            json!({
+                "remove":removed.iter().map(|r|r.id).collect::<Vec<_>>()
+            })
+        });
+        self.commit_change(change)
+    }
+
+    #[cfg(test)]
     fn remove_by_event_id_with<F>(
         &mut self,
         event_id: &str,
@@ -475,7 +548,7 @@ impl FileDeadLetterStore {
             .iter()
             .map(|record| record.id)
             .collect();
-        self.remove_ids_with(&ids, write_snapshot)
+        self.remove_ids_with(&ids, |store, _| store.save_with(write_snapshot))
     }
 
     /// Remove the record with `id` and save. Nothing is written when it is
@@ -496,9 +569,11 @@ impl FileDeadLetterStore {
         &mut self,
         id: u64,
     ) -> Result<Option<(DeadLetterRecord, SnapshotCommitOutcome)>, WakeStoreError> {
-        self.remove_with(id, write_private_snapshot)
+        let (removed, outcome) = self.remove_ids_with(&[id], Self::commit_removal)?;
+        Ok(removed.into_iter().next().zip(outcome))
     }
 
+    #[cfg(test)]
     fn remove_with<F>(
         &mut self,
         id: u64,
@@ -507,18 +582,16 @@ impl FileDeadLetterStore {
     where
         F: FnOnce(&Path, &[u8]) -> Result<SnapshotCommitOutcome, WakeStoreError>,
     {
-        let (removed, outcome) = self.remove_ids_with(&[id], write_snapshot)?;
+        let (removed, outcome) =
+            self.remove_ids_with(&[id], |store, _| store.save_with(write_snapshot))?;
         Ok(removed.into_iter().next().zip(outcome))
     }
 
-    fn remove_ids_with<F>(
+    fn remove_ids_with(
         &mut self,
         ids: &[u64],
-        write_snapshot: F,
-    ) -> Result<(Vec<DeadLetterRecord>, Option<SnapshotCommitOutcome>), WakeStoreError>
-    where
-        F: FnOnce(&Path, &[u8]) -> Result<SnapshotCommitOutcome, WakeStoreError>,
-    {
+        commit: impl FnOnce(&Self, &[DeadLetterRecord]) -> Result<SnapshotCommitOutcome, WakeStoreError>,
+    ) -> Result<(Vec<DeadLetterRecord>, Option<SnapshotCommitOutcome>), WakeStoreError> {
         if ids.is_empty() {
             return Ok((Vec::new(), None));
         }
@@ -527,7 +600,7 @@ impl FileDeadLetterStore {
         if removed.is_empty() {
             return Ok((removed, None));
         }
-        match self.save_with(write_snapshot) {
+        match commit(self, &removed) {
             Ok(outcome) => Ok((removed, Some(outcome))),
             Err(error) => {
                 self.queue = before;
@@ -553,9 +626,9 @@ impl FileDeadLetterStore {
 /// policy from configuration, then call [`Self::load_into`]. After each
 /// allowed wake (or on a timer), call [`Self::save`].
 ///
-/// Expired idempotency keys and storm stamps are pruned on save and again on
-/// load against the load-time clock, so the file never grows past what the
-/// policy would still remember.
+/// Each admission records a FIFO change and the affected storm windows.
+/// Expired entries are pruned on replay and disappear from the file when
+/// the next checkpoint replaces the bounded log.
 ///
 /// # Cloning
 ///
@@ -563,11 +636,12 @@ impl FileDeadLetterStore {
 /// at that moment. The copy stores those counters in its own mutex. It does
 /// not share them with the original, and they are not an `Arc<AtomicU64>`.
 /// A later save on either store updates only that store's metrics. The
-/// on-disk snapshot is still the same file, so both stores read and write
-/// one path.
+/// append position and previous state are shared, serializing commits
+/// from clones to the same path.
 #[derive(Debug, Clone)]
 pub struct FileWakePolicyStore {
     path: PathBuf,
+    log: Arc<Mutex<PolicyLog>>,
     metrics: MetricsTracker,
 }
 
@@ -577,6 +651,7 @@ impl FileWakePolicyStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
+            log: Arc::default(),
             metrics: MetricsTracker::default(),
         }
     }
@@ -599,10 +674,20 @@ impl FileWakePolicyStore {
 
     /// Read and validate the snapshot. `None` when the file does not exist.
     pub fn load_state(&self) -> Result<Option<WakePolicyState>, WakeStoreError> {
-        match read_private_snapshot(&self.path)? {
-            None => Ok(None),
-            Some(bytes) => decode_policy_state(&bytes).map(Some),
-        }
+        let mut log = self
+            .log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(bytes) = read_private_snapshot(&self.path)? else {
+            *log = PolicyLog::default();
+            return Ok(None);
+        };
+        let (state, position) = replay_log(&bytes, decode_policy_state, apply_policy_change)?;
+        *log = PolicyLog {
+            position,
+            state: state.clone(),
+        };
+        Ok(Some(state))
     }
 
     /// Restore `policy` from the snapshot as of `now`. Returns `false` and
@@ -623,12 +708,9 @@ impl FileWakePolicyStore {
 
     /// Write the live state of `policy` to disk atomically.
     ///
-    /// Any failure before the atomic rename leaves the existing snapshot
-    /// untouched and returns an error so callers can roll back in-memory
-    /// policy state. Once the atomic rename succeeds, the new snapshot is live
-    /// on disk and a best-effort parent directory `fsync` failure is logged
-    /// without returning an error that would cause callers to falsely roll
-    /// back in-memory state.
+    /// Append one admission or replace the checkpoint for a bulk change.
+    /// A save error prevents delivery. Once published, a checkpoint remains
+    /// committed even when syncing the parent directory reports a warning.
     pub fn save(&self, policy: &WakePolicy) -> Result<(), WakeStoreError> {
         self.save_with_outcome(policy).map(|_| ())
     }
@@ -637,14 +719,26 @@ impl FileWakePolicyStore {
     /// [`SnapshotCommitOutcome`].
     ///
     /// Follows the same commit boundary as [`Self::save`] and updates
-    /// [`Self::metrics`] only once the atomic rename commits.
+    /// [`Self::metrics`] only after the append or checkpoint commits.
     pub fn save_with_outcome(
         &self,
         policy: &WakePolicy,
     ) -> Result<SnapshotCommitOutcome, WakeStoreError> {
-        self.save_with(policy, write_private_snapshot)
+        let state = policy.export_state();
+        let mut log = self
+            .log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let change = policy_change(&log.state, &state);
+        let outcome = log
+            .position
+            .persist(&self.path, change, || encode_policy_state(&state))?;
+        log.state = state;
+        self.metrics.record(outcome);
+        Ok(outcome)
     }
 
+    #[cfg(test)]
     fn save_with<F>(
         &self,
         policy: &WakePolicy,
@@ -653,14 +747,314 @@ impl FileWakePolicyStore {
     where
         F: FnOnce(&Path, &[u8]) -> Result<SnapshotCommitOutcome, WakeStoreError>,
     {
-        let bytes = encode_policy_state(&policy.export_state())?;
+        let state = policy.export_state();
+        let bytes = encode_policy_state(&state)?;
         let outcome = write_snapshot(&self.path, &bytes)?;
+        *self
+            .log
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = PolicyLog {
+            position: LogPosition::checkpoint(&bytes),
+            state,
+        };
         self.metrics.record(outcome);
         Ok(outcome)
     }
 }
 
 // ---------------------------------------------------------------------------
+// Policy deltas
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct PolicyLog {
+    position: LogPosition,
+    state: WakePolicyState,
+}
+
+impl fmt::Debug for PolicyLog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PolicyLog")
+            .field("bytes", &self.position.len)
+            .finish_non_exhaustive()
+    }
+}
+
+fn window_key(entry: &WakeStormEntry) -> (&str, &str) {
+    (&entry.target, entry.category.as_str())
+}
+
+// One admission retains a suffix of the previous FIFO, appends one key,
+// and advances just one storm window. Other windows may expire. Arbitrary
+// state replacement (including a delivery rollback) takes a checkpoint.
+fn policy_change(old: &WakePolicyState, new: &WakePolicyState) -> Option<Value> {
+    let (added, kept) = new.dedup.split_last()?;
+    let high = new.high_water?;
+    if !old
+        .storm
+        .windows(2)
+        .all(|w| window_key(&w[0]) < window_key(&w[1]))
+        || !old.dedup.ends_with(kept)
+        || added.recorded_at != high
+        || old.high_water.is_some_and(|t| t > high)
+    {
+        return None;
+    }
+    let mut changes = Vec::new();
+    let mut previous = old.storm.iter().peekable();
+    for window in &new.storm {
+        let key = window_key(window);
+        while previous.peek().is_some_and(|w| window_key(w) < key) {
+            let (target, category) = window_key(previous.next()?);
+            changes.push(json!({"target":target,"category":category,"keep":0,"add":false}));
+        }
+        let stamps = if previous.peek().is_some_and(|w| window_key(w) == key) {
+            previous.next()?.admitted_at.as_slice()
+        } else {
+            &[]
+        };
+        if stamps == window.admitted_at {
+            continue;
+        }
+        let (keep, add) = if stamps.ends_with(&window.admitted_at) {
+            (window.admitted_at.len(), false)
+        } else {
+            let (last, rest) = window.admitted_at.split_last()?;
+            if *last != high || !stamps.ends_with(rest) {
+                return None;
+            }
+            (rest.len(), true)
+        };
+        changes.push(json!({"target":key.0,"category":key.1,"keep":keep,"add":add}));
+    }
+    for w in previous {
+        changes
+            .push(json!({"target":w.target,"category":w.category.as_str(),"keep":0,"add":false}));
+    }
+    // A full table can expire a key and add a lexically earlier one in the
+    // same admission. Replay removals first to respect the capacity limit.
+    changes.sort_by_key(|change| change["add"] == true);
+    Some(json!({
+        "keep": kept.len(),
+        "sender": added.sender,
+        "idempotency_key": added.idempotency_key,
+        "high_water": timestamp_text(high),
+        "windows": changes,
+    }))
+}
+
+fn apply_policy_change(state: &mut WakePolicyState, change: &Object) -> Result<(), WakeStoreError> {
+    only_keys(
+        change,
+        &["keep", "sender", "idempotency_key", "high_water", "windows"],
+        "policy change",
+    )?;
+    let high = timestamp(change, "high_water")?;
+    let keep = unsigned(change, "keep")?;
+    if keep > state.dedup.len() as u64
+        || keep >= MAX_DEDUP_CAPACITY as u64
+        || state.high_water.is_some_and(|t| t > high)
+    {
+        return Err(WakeStoreError::Malformed("dedup"));
+    }
+    state.dedup.drain(..state.dedup.len() - keep as usize);
+    state.dedup.push(WakeDedupEntry {
+        sender: identifier(change, "sender")?,
+        idempotency_key: identifier(change, "idempotency_key")?,
+        recorded_at: high,
+    });
+    state.high_water = Some(high);
+    for item in array(change, "windows")? {
+        let item = object(item, "window")?;
+        only_keys(item, &["target", "category", "keep", "add"], "window")?;
+        let target = identifier(item, "target")?;
+        let category = WakeCategory::parse(text(item, "category")?)
+            .map_err(|_| WakeStoreError::Malformed("category"))?;
+        let keep = unsigned(item, "keep")?;
+        let add = field(item, "add")?
+            .as_bool()
+            .ok_or(WakeStoreError::Malformed("add"))?;
+        let key = (target.as_str(), category.as_str());
+        let index = match state.storm.binary_search_by(|w| window_key(w).cmp(&key)) {
+            Ok(index) => index,
+            Err(index) if add && state.storm.len() < MAX_STORM_KEYS => {
+                state.storm.insert(
+                    index,
+                    WakeStormEntry {
+                        target,
+                        category,
+                        admitted_at: Vec::new(),
+                    },
+                );
+                index
+            }
+            _ => return Err(WakeStoreError::Malformed("window")),
+        };
+        let stamps = &mut state.storm[index].admitted_at;
+        if keep > stamps.len() as u64 || keep + u64::from(add) > MAX_STORM_EVENTS as u64 {
+            return Err(WakeStoreError::Malformed("admitted_at"));
+        }
+        stamps.drain(..stamps.len() - keep as usize);
+        if add {
+            stamps.push(high);
+        }
+        if stamps.is_empty() {
+            state.storm.remove(index);
+        }
+    }
+    Ok(())
+}
+
+// Incremental file format
+// ---------------------------------------------------------------------------
+
+// An ASCII record separator cannot occur literally inside valid JSON. This
+// leaves existing, possibly pretty-printed checkpoints readable verbatim.
+const FRAME: u8 = 0x1e;
+const MIN_LOG_BYTES: u64 = 64 * 1024;
+const FRAME_HEADER: usize = 1 + 8 + 64;
+
+#[derive(Debug, Default)]
+struct LogPosition {
+    len: u64,
+    base: u64,
+    digest: String,
+    torn: bool,
+}
+
+impl LogPosition {
+    fn checkpoint(bytes: &[u8]) -> Self {
+        Self {
+            len: bytes.len() as u64,
+            base: bytes.len() as u64,
+            digest: sha256_hex(bytes),
+            torn: false,
+        }
+    }
+
+    fn frame(&self, change: Value) -> Result<(Vec<u8>, String), WakeStoreError> {
+        let payload = serde_json::to_vec(&json!({"previous":self.digest,"change":change}))
+            .map_err(|_| WakeStoreError::Malformed("encode"))?;
+        let digest = sha256_hex(&payload);
+        let mut frame = format!("\x1e{:08x}{digest}", payload.len()).into_bytes();
+        frame.extend_from_slice(&payload);
+        frame.push(b'\n');
+        Ok((frame, digest))
+    }
+
+    fn persist(
+        &mut self,
+        path: &Path,
+        delta: Option<Value>,
+        encode: impl FnOnce() -> Result<Vec<u8>, WakeStoreError>,
+    ) -> Result<SnapshotCommitOutcome, WakeStoreError> {
+        // Grow the budget with the live set, so checkpoints amortize over
+        // proportional changes instead of rewriting a large set every N calls.
+        if self.base > 0
+            && !self.torn
+            && self.len - self.base < self.base.max(MIN_LOG_BYTES)
+            && let Some(delta) = delta
+        {
+            let (frame, digest) = self.frame(delta)?;
+            if self.len + frame.len() as u64 <= MAX_WAKE_STORE_FILE_BYTES {
+                append_frame(path, self.len, &frame)?;
+                self.len += frame.len() as u64;
+                self.digest = digest;
+                return Ok(SnapshotCommitOutcome::Committed);
+            }
+        }
+        let bytes = encode()?;
+        let outcome = write_private_snapshot(path, &bytes)?;
+        *self = Self::checkpoint(&bytes);
+        Ok(outcome)
+    }
+}
+
+fn append_frame(path: &Path, expected: u64, frame: &[u8]) -> Result<(), WakeStoreError> {
+    if !check_not_link(path)? {
+        return Err(WakeStoreError::Malformed("missing checkpoint"));
+    }
+    let mut file = open_nofollow(path, OpenFlags::RDWR, 0).map_err(secure_error("open"))?;
+    if !file.metadata().map_err(io_error("stat"))?.is_file() {
+        return Err(WakeStoreError::NotAFile);
+    }
+    if let Some(problem) =
+        private_problem(SecureTarget::File(&file), None, false).map_err(secure_error("check"))?
+    {
+        return Err(WakeStoreError::NotPrivate(problem));
+    }
+    if file.seek(SeekFrom::End(0)).map_err(io_error("seek"))? != expected {
+        return Err(WakeStoreError::Malformed("stale checkpoint"));
+    }
+    if let Err(e) = file.write_all(frame).and_then(|_| file.sync_all()) {
+        file.set_len(expected)
+            .and_then(|_| file.sync_all())
+            .map_err(io_error("rollback"))?;
+        return Err(io_error("append")(e));
+    }
+    Ok(())
+}
+
+fn replay_log<T>(
+    bytes: &[u8],
+    decode: impl FnOnce(&[u8]) -> Result<T, WakeStoreError>,
+    apply: impl Fn(&mut T, &Object) -> Result<(), WakeStoreError>,
+) -> Result<(T, LogPosition), WakeStoreError> {
+    let split = bytes
+        .iter()
+        .position(|b| *b == FRAME)
+        .unwrap_or(bytes.len());
+    let (base, mut log) = bytes.split_at(split);
+    let mut state = decode(base)?;
+    let mut pos = LogPosition::checkpoint(base);
+    let invalid = || WakeStoreError::Malformed("log frame");
+    while !log.is_empty() {
+        if log[0] != FRAME
+            || !log[1..log.len().min(FRAME_HEADER)]
+                .iter()
+                .all(u8::is_ascii_hexdigit)
+        {
+            return Err(invalid());
+        }
+        if log.len() < FRAME_HEADER {
+            pos.torn = true;
+            break;
+        }
+        let size =
+            usize::from_str_radix(std::str::from_utf8(&log[1..9]).map_err(|_| invalid())?, 16)
+                .map_err(|_| invalid())?;
+        if size == 0 || size as u64 > MAX_WAKE_STORE_FILE_BYTES {
+            return Err(invalid());
+        }
+        let end = FRAME_HEADER + size;
+        if log.len() <= end {
+            if log[FRAME_HEADER..]
+                .iter()
+                .any(|b| matches!(*b, FRAME | b'\n'))
+            {
+                return Err(invalid());
+            }
+            pos.torn = true;
+            break;
+        }
+        let payload = &log[FRAME_HEADER..end];
+        let digest = sha256_hex(payload);
+        if log[end] != b'\n' || digest.as_bytes() != &log[9..FRAME_HEADER] {
+            return Err(invalid());
+        }
+        let wrapper: Object = serde_json::from_slice(payload).map_err(|_| invalid())?;
+        only_keys(&wrapper, &["previous", "change"], "log")?;
+        if text(&wrapper, "previous")? != pos.digest {
+            return Err(invalid());
+        }
+        apply(&mut state, object(field(&wrapper, "change")?, "change")?)?;
+        pos.digest = digest;
+        pos.len += (end + 1) as u64;
+        log = &log[end + 1..];
+    }
+    Ok((state, pos))
+}
+
 // File I/O
 // ---------------------------------------------------------------------------
 
@@ -933,8 +1327,7 @@ fn timestamp(object: &Object, key: &'static str) -> Result<DateTime<Utc>, WakeSt
 }
 
 fn to_bytes(value: &Value) -> Result<Vec<u8>, WakeStoreError> {
-    let mut bytes =
-        serde_json::to_vec_pretty(value).map_err(|_| WakeStoreError::Malformed("encode"))?;
+    let mut bytes = serde_json::to_vec(value).map_err(|_| WakeStoreError::Malformed("encode"))?;
     bytes.push(b'\n');
     Ok(bytes)
 }
@@ -968,37 +1361,35 @@ const ENVELOPE_KEYS: [&str; 8] = [
     "summary",
 ];
 
+fn encode_dead_letter(record: &DeadLetterRecord) -> Value {
+    let envelope = &record.envelope;
+    json!({
+        "id": record.id,
+        "sender": record.sender,
+        "target": record.target,
+        "transport_idempotency_key": record.transport_idempotency_key,
+        "envelope": {
+            "idempotency_key": envelope.idempotency_key,
+            "message_kind": WAKE_MESSAGE_KIND,
+            "event_id": envelope.event_id,
+            "event_type": envelope.event_type,
+            "source_label": envelope.source_label,
+            "occurred_at": timestamp_text(envelope.occurred_at),
+            "category": envelope.category.as_str(),
+            "summary": envelope.summary,
+        },
+        "attempts": record.attempts,
+        "failure_class": record.failure_class.as_str(),
+        "last_error_code": record.last_error_code,
+        // Records only enter the queue redacted; redact again so a
+        // snapshot can never carry a raw credential.
+        "last_error_summary": redact_error_summary(&record.last_error_summary),
+        "dead_lettered_at": timestamp_text(record.dead_lettered_at),
+    })
+}
 fn encode_dead_letters(queue: &DeadLetterQueue) -> Result<Vec<u8>, WakeStoreError> {
-    let records: Vec<Value> = queue
-        .list()
-        .iter()
-        .map(|record| {
-            let envelope = &record.envelope;
-            json!({
-                "id": record.id,
-                "sender": record.sender,
-                "target": record.target,
-                "transport_idempotency_key": record.transport_idempotency_key,
-                "envelope": {
-                    "idempotency_key": envelope.idempotency_key,
-                    "message_kind": WAKE_MESSAGE_KIND,
-                    "event_id": envelope.event_id,
-                    "event_type": envelope.event_type,
-                    "source_label": envelope.source_label,
-                    "occurred_at": timestamp_text(envelope.occurred_at),
-                    "category": envelope.category.as_str(),
-                    "summary": envelope.summary,
-                },
-                "attempts": record.attempts,
-                "failure_class": record.failure_class.as_str(),
-                "last_error_code": record.last_error_code,
-                // Records only enter the queue redacted; redact again so a
-                // snapshot can never carry a raw credential.
-                "last_error_summary": redact_error_summary(&record.last_error_summary),
-                "dead_lettered_at": timestamp_text(record.dead_lettered_at),
-            })
-        })
-        .collect();
+    let records: Vec<Value> = queue.list().iter().map(encode_dead_letter).collect();
+
     to_bytes(&json!({
         "schema": DEAD_LETTER_STORE_SCHEMA,
         "version": DEAD_LETTER_STORE_VERSION,
@@ -1006,6 +1397,39 @@ fn encode_dead_letters(queue: &DeadLetterQueue) -> Result<Vec<u8>, WakeStoreErro
         "evicted_count": queue.evicted_count(),
         "records": records,
     }))
+}
+
+fn apply_queue_change(queue: &mut DeadLetterQueue, change: &Object) -> Result<(), WakeStoreError> {
+    if let Some(raw) = change.get("push") {
+        only_keys(change, &["push", "capacity"], "push")?;
+        let record = decode_dead_letter(raw)?;
+        let capacity = unsigned(change, "capacity")?;
+        if capacity == 0
+            || capacity > MAX_DEAD_LETTER_CAPACITY as u64
+            || record.id != queue.next_id()
+            || record.id == u64::MAX
+        {
+            return Err(WakeStoreError::Malformed("push"));
+        }
+        // Resize only when the original writer changed its capacity. Replay
+        // of a run of ordinary pushes stays linear in the number of records.
+        if queue.capacity() != capacity as usize {
+            *queue = DeadLetterQueue::restore(
+                capacity as usize,
+                queue.next_id(),
+                queue.evicted_count(),
+                queue.list(),
+            )?;
+        }
+        queue.push(record.into());
+    } else {
+        only_keys(change, &["remove"], "remove")?;
+        for id in array(change, "remove")? {
+            let id = id.as_u64().ok_or(WakeStoreError::Malformed("id"))?;
+            queue.remove(id).ok_or(WakeStoreError::Malformed("id"))?;
+        }
+    }
+    Ok(())
 }
 
 fn decode_dead_letters(bytes: &[u8], capacity: usize) -> Result<DeadLetterQueue, WakeStoreError> {

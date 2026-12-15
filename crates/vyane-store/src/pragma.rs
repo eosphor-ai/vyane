@@ -24,12 +24,21 @@ pub const DEFAULT_MAX_WRITE_BATCH: usize = 32;
 /// re-validation regardless of this interval.
 pub const DEFAULT_SECURITY_RECHECK_INTERVAL: Duration = Duration::from_millis(20);
 
-/// Tuning options for a resident [`crate::SqliteEngine`].
-///
-/// Write durability is fixed at `PRAGMA synchronous = FULL` and cannot be
-/// weakened through configuration.
+/// WAL commit durability. Both modes preserve database consistency on crash.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Durability {
+    /// Sync the WAL on every commit, including group commits.
+    #[default]
+    Full,
+    /// Sync at checkpoints. A power loss can roll back recent commits.
+    /// Only use for reconstructible state, never for effect receipts.
+    Normal,
+}
+
+/// Tuning options for a resident SQLite engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineConfig {
+    pub durability: Durability,
     pub busy_timeout: Duration,
     pub mmap_size: i64,
     pub cache_size_kib: i64,
@@ -41,6 +50,7 @@ pub struct EngineConfig {
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
+            durability: Durability::Full,
             busy_timeout: BUSY_TIMEOUT,
             mmap_size: DEFAULT_MMAP_SIZE,
             cache_size_kib: DEFAULT_CACHE_SIZE_KIB,
@@ -51,16 +61,21 @@ impl Default for EngineConfig {
     }
 }
 
-/// Configure a read-write connection with mandatory durability and performance
-/// pragmas.
-///
-/// `PRAGMA synchronous = FULL` and `PRAGMA foreign_keys = ON` are always
-/// enforced.
+/// Configure a writer. Refuse to apply a weaker sync policy outside WAL.
 pub fn configure_writer_connection(connection: &Connection, config: &EngineConfig) -> Result<()> {
     connection.busy_timeout(config.busy_timeout)?;
+    let sync = match config.durability {
+        Durability::Full => "FULL",
+        Durability::Normal => {
+            enable_wal_with_timeout(connection, config.busy_timeout)?;
+            "NORMAL"
+        }
+    };
     connection.execute_batch(&format!(
         "PRAGMA foreign_keys = ON;
-         PRAGMA synchronous = FULL;
+         PRAGMA synchronous = {sync};
+         PRAGMA wal_autocheckpoint = 1000;
+         PRAGMA journal_size_limit = 4194304;
          PRAGMA temp_store = MEMORY;
          PRAGMA cache_size = {};",
         config.cache_size_kib
@@ -68,6 +83,22 @@ pub fn configure_writer_connection(connection: &Connection, config: &EngineConfi
     if config.mmap_size > 0 {
         // Advisory: SQLite clamps mmap_size to platform limits or 0 when disabled.
         let _ = connection.pragma_update(None, "mmap_size", config.mmap_size);
+    }
+    Ok(())
+}
+
+// Store hooks may tune connections, but cannot silently downgrade their profile.
+pub(crate) fn verify_writer(connection: &Connection, config: &EngineConfig) -> Result<()> {
+    let mode: String = connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+    let sync: i64 = connection.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+    let expected = match config.durability {
+        Durability::Full => 2,
+        Durability::Normal => 1,
+    };
+    if !mode.eq_ignore_ascii_case("wal") || sync != expected {
+        return Err(StoreError::InvalidInput(
+            "writer WAL durability mismatch".into(),
+        ));
     }
     Ok(())
 }

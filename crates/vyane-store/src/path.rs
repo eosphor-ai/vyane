@@ -417,8 +417,8 @@ fn ensure_parent_directory(parent: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-pub(crate) fn ensure_open_parent_directory(path: &Path) -> Result<()> {
-    ensure_parent_directory(database_parent(path))
+pub(crate) fn validate_existing_parent(path: &Path) -> Result<()> {
+    validate_private_directory(database_parent(path))
 }
 
 #[cfg(unix)]
@@ -902,8 +902,15 @@ pub fn validate_database_files_strict(path: &Path) -> Result<()> {
 
 #[cfg(windows)]
 pub fn validate_database_files(path: &Path) -> Result<()> {
-    let mut parent_non_private: Option<bool> = None;
     validate_database_file(path, true, &mut |_| SidecarModePolicy::Strict)?;
+    validate_after_commit(path)
+}
+
+// The main file was checked before COMMIT and remains pinned by SQLite
+// on Windows. Only the sidecars can have been created by this commit.
+#[cfg(windows)]
+pub(crate) fn validate_after_commit(path: &Path) -> Result<()> {
+    let mut parent_non_private: Option<bool> = None;
     let mut tighten_sidecar_policy = |db_path: &Path| {
         let non_private =
             *parent_non_private.get_or_insert_with(|| parent_has_non_private_mode(db_path));
@@ -1079,4 +1086,9 @@ pub fn validate_database_files(_path: &Path) -> Result<()> {
 #[cfg(not(any(unix, windows)))]
 pub fn validate_database_files_strict(_path: &Path) -> Result<()> {
     Ok(())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn validate_after_commit(path: &Path) -> Result<()> {
+    validate_database_files(path)
 }

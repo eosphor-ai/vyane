@@ -5,7 +5,7 @@
 //!
 //! * [`WakePolicy`] + [`FileWakePolicyStore`] enforce the fail-closed
 //!   allowlist, idempotency deduplication, and storm (cooldown) limits across
-//!   restarts. Updated policy state is persisted atomically before calling the
+//!   restarts. Policy deltas are synced before calling the
 //!   sink so an immediate restart cannot trigger a duplicate wake storm.
 //! * [`RetryingWakeSink`] + [`WakeSleeper`] run bounded exponential retries
 //!   for transient sink failures while failing fast on permanent or uncertain
@@ -301,9 +301,9 @@ impl WakeReplayOutcome {
 /// Path-free, secret-free commit observability for both stores behind a
 /// [`DurableWakeService`].
 ///
-/// Each field is a [`WakeStoreMetrics`] snapshot counting saves that crossed
-/// the atomic rename commit boundary on this service instance, including how
-/// often the best-effort post-rename parent directory `fsync` fell back.
+/// Each field counts synced appends and published checkpoints on this
+/// service instance. A separate counter tracks directory sync warnings
+/// after a checkpoint rename.
 /// Counters start at zero when the service is opened and are not persisted.
 /// The type holds only counters and coarse outcome tags, so it is safe to
 /// log or export as telemetry.
@@ -527,8 +527,8 @@ impl DurableWakeService {
             }
         };
 
-        // Persist updated dedup/storm state before calling the sink so an
-        // immediate restart cannot re-admit the same wake.
+        // Sync the admission (or its compacted checkpoint) before delivery.
+        // Both dedup and cooldown are one log record, including on restart.
         if let Err(error) = self.policy_store.save(&self.policy) {
             self.restore_policy_snapshot(prior_state);
             return Err(DurableWakeError::Store(error));
@@ -709,6 +709,52 @@ impl DurableWakeService {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+
+    #[tokio::test]
+    async fn write_path_wake_appends_before_delivery_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(&dir, 4);
+        let mut service = DurableWakeService::open(config.clone(), at(0)).unwrap();
+        let sink = ScriptedSink::new(vec![]);
+        let mut previous = Vec::new();
+        for id in ["one", "two", "three", "four"] {
+            let env = envelope(id, id);
+            let request = WakeRequest {
+                sender: "planner",
+                target: "reviewer",
+                envelope: &env,
+            };
+            assert!(matches!(
+                service
+                    .dispatch(&request, at(0), sink.clone())
+                    .await
+                    .unwrap(),
+                WakeServiceOutcome::Delivered { .. }
+            ));
+            let next = std::fs::read(config.policy_store_path()).unwrap();
+            assert!(next.starts_with(&previous));
+            previous = next;
+        }
+        drop(service);
+        let mut reopened = DurableWakeService::open(config, at(1)).unwrap();
+        for id in ["one", "four", "five"] {
+            let env = envelope(id, id);
+            let request = WakeRequest {
+                sender: "planner",
+                target: "reviewer",
+                envelope: &env,
+            };
+            assert!(matches!(
+                reopened
+                    .dispatch(&request, at(1), sink.clone())
+                    .await
+                    .unwrap(),
+                WakeServiceOutcome::Denied(_)
+            ));
+        }
+        assert_eq!(sink.calls(), 4);
+    }
+
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, PoisonError};
@@ -1438,6 +1484,7 @@ mod tests {
         // Restore the policy file; evt-2 can now be dispatched cleanly.
         std::fs::remove_dir(&policy_path).unwrap();
         std::fs::write(&policy_path, saved_bytes).unwrap();
+        vyane_core::make_private(&policy_path, Some(vyane_core::PRIVATE_FILE_MODE)).unwrap();
         let out = service
             .dispatch(&req2, at(3), Arc::clone(&ok_sink) as Arc<dyn WakeSink>)
             .await
