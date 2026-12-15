@@ -2020,7 +2020,8 @@ allow_explicit_harness = true
         );
     }
 
-    // 4. Profile without `allow_explicit_harness = true` fails closed (`ErrorKind::Unsupported`).
+    // 4. Profile without `allow_explicit_harness = true` fails closed (`ErrorKind::Unsupported`)
+    //    at pre-dispatch admission before recording a run or spawning.
     let ungranted = call_json(
         &client,
         "vyane_dispatch",
@@ -2030,12 +2031,11 @@ allow_explicit_harness = true
         }),
     )
     .await?;
-    assert_eq!(ungranted["record"]["status"], "error", "{ungranted}");
-    assert_eq!(ungranted["record"]["terminal_error_kind"], "unsupported");
-    assert!(ungranted["output"].is_null());
+    assert_eq!(ungranted["status"], "error", "{ungranted}");
+    assert_eq!(ungranted["error"]["code"], "invalid_argument");
 
-    // 5. CP-PF-3: Switching `harness` away from the profile's declared explicit
-    //    harness revokes `allow_explicit_harness = true` and fails closed.
+    // 5. CP-PF-3 / MUST-3: Switching `harness` away from the profile's declared
+    //    CLI harness fails closed on the remote MCP boundary.
     let switched = call_json(
         &client,
         "vyane_dispatch",
@@ -2046,9 +2046,8 @@ allow_explicit_harness = true
         }),
     )
     .await?;
-    assert_eq!(switched["record"]["status"], "error", "{switched}");
-    assert_eq!(switched["record"]["terminal_error_kind"], "unsupported");
-    assert!(switched["output"].is_null());
+    assert_eq!(switched["status"], "error", "{switched}");
+    assert_eq!(switched["error"]["code"], "invalid_argument");
 
     // 6. CP-PF-4: Relay provider profile forced onto native-login `agy` fails closed.
     let relay_agy = call_json(
@@ -2101,5 +2100,142 @@ allow_explicit_harness = true
     client.cancel().await?;
     server_handle.await??;
     http_stub.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn must_2_m5_must_3_and_suggestion_6_mcp_guards() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let config_path = root.path().join("trusted-mcp-m5.toml");
+    // No `[harness_permissions]` ceiling here so profile `sandbox` / `max_sandbox`
+    // ceilings (MUST-2 & M5) are exercised directly without host-level masking.
+    std::fs::write(
+        &config_path,
+        r#"
+[providers.custom-relay]
+base_url = "http://127.0.0.1:9/v1"
+api_key_env = "CUSTOM_RELAY_MCP_M5_KEY"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "safe-model"
+
+[profiles.safe-http]
+provider = "custom-relay"
+protocol = "openai_chat"
+harness = "none"
+model = "safe-model"
+
+[profiles.ro-no-max]
+harness = "opencode"
+model = "oc-model"
+sandbox = "read-only"
+allow_explicit_harness = true
+
+[profiles.ro-max-write]
+harness = "opencode"
+model = "oc-model"
+sandbox = "read-only"
+max_sandbox = "write"
+allow_explicit_harness = true
+"#,
+    )?;
+    std::fs::write(
+        root.path().join("secrets.env"),
+        "CUSTOM_RELAY_MCP_M5_KEY=sk-test-mcp\n",
+    )?;
+
+    let loaded = vyane_service::load_config(Some(&config_path))?;
+    let service = vyane_service::VyaneService::from_loaded_with_paths(
+        loaded,
+        vyane_service::StoragePaths::from_data_dir(root.path().join("data")),
+    )?;
+
+    let (server_transport, client_transport) = tokio::io::duplex(128 * 1024);
+    let server_handle = tokio::spawn(async move {
+        VyaneMcpServer::new(service)
+            .serve(server_transport)
+            .await?
+            .waiting()
+            .await?;
+        anyhow::Ok(())
+    });
+    let client = <() as rmcp::ServiceExt<rmcp::RoleClient>>::serve((), client_transport).await?;
+
+    // MUST-2: `ro-no-max` (`sandbox = "read-only"`, no `max_sandbox`) rejects `write` and `full`.
+    for sandbox in ["write", "full"] {
+        let res = call_json(
+            &client,
+            "vyane_dispatch",
+            serde_json::json!({
+                "task": "ping",
+                "profile": "ro-no-max",
+                "sandbox": sandbox
+            }),
+        )
+        .await?;
+        assert_eq!(res["status"], "error", "{sandbox}: {res}");
+        assert_eq!(res["error"]["code"], "config_invalid", "{sandbox}: {res}");
+    }
+
+    // M5 killer: `ro-max-write` (`sandbox = "read-only"`, `max_sandbox = "write"`) rejects `full` with `config_invalid`.
+    let m5_full = call_json(
+        &client,
+        "vyane_dispatch",
+        serde_json::json!({
+            "task": "ping",
+            "profile": "ro-max-write",
+            "sandbox": "full"
+        }),
+    )
+    .await?;
+    assert_eq!(m5_full["status"], "error", "{m5_full}");
+    assert_eq!(m5_full["error"]["code"], "config_invalid", "{m5_full}");
+
+    // MUST-3 (P1): Bare `harness` without `target` or `profile` is rejected for builtin harnesses too.
+    for builtin in ["claude-code", "codex-cli"] {
+        let p1 = call_json(
+            &client,
+            "vyane_dispatch",
+            serde_json::json!({
+                "task": "ping",
+                "harness": builtin,
+                "model": "any-model-x"
+            }),
+        )
+        .await?;
+        assert_eq!(p1["status"], "error", "{builtin}: {p1}");
+        assert_eq!(p1["error"]["code"], "invalid_argument", "{builtin}: {p1}");
+    }
+
+    // MUST-3 (P1b): HTTP profile + `harness = "codex-cli"` is rejected.
+    let p1b = call_json(
+        &client,
+        "vyane_dispatch",
+        serde_json::json!({
+            "task": "ping",
+            "profile": "safe-http",
+            "harness": "codex-cli"
+        }),
+    )
+    .await?;
+    assert_eq!(p1b["status"], "error", "{p1b}");
+    assert_eq!(p1b["error"]["code"], "invalid_argument", "{p1b}");
+
+    // Suggestion #6: Unapproved `model` override on `allow_explicit_harness = true` profile fails closed.
+    let bad_model = call_json(
+        &client,
+        "vyane_dispatch",
+        serde_json::json!({
+            "task": "ping",
+            "profile": "ro-no-max",
+            "model": "unapproved-expensive-model"
+        }),
+    )
+    .await?;
+    assert_eq!(bad_model["status"], "error", "{bad_model}");
+    assert_eq!(bad_model["error"]["code"], "config_invalid", "{bad_model}");
+
+    client.cancel().await?;
+    server_handle.await??;
     Ok(())
 }

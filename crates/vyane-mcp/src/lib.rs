@@ -1384,6 +1384,9 @@ impl VyaneMcpServer {
             labels,
             effort,
         };
+        if let Err(error) = self.service.plan_and_validate_dispatch_admission(&params) {
+            return Ok(error_json(classify_service_error(&error)));
+        }
         match self.service.dispatch(params, cancel).await {
             Ok(outcome) => {
                 let payload = DispatchToolOutput {
@@ -2310,23 +2313,15 @@ fn validate_dispatch_inputs(args: &DispatchArgs) -> std::result::Result<(), Safe
         .profile
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
-    let has_harness = args
-        .harness
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
     if args.profile.as_deref().is_some_and(|s| s.trim().is_empty()) {
         return Err(SafeToolError::invalid_argument("profile must not be empty"));
     }
-    if args
-        .target
-        .as_deref()
-        .is_some_and(|s| s.trim().is_empty() && !has_harness)
-    {
+    if args.target.as_deref().is_some_and(|s| s.trim().is_empty()) {
         return Err(SafeToolError::invalid_argument("target must not be empty"));
     }
-    if !has_target && !has_profile && !has_harness {
+    if !has_target && !has_profile {
         return Err(SafeToolError::invalid_argument(
-            "dispatch requires target, profile, or harness",
+            "dispatch requires target or profile",
         ));
     }
     validate_optional_execution_text(args.workdir.as_deref(), MAX_EXECUTION_WORKDIR_BYTES)?;

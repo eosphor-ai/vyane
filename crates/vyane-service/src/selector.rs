@@ -32,6 +32,20 @@ pub struct RequestTargetOverrides {
     pub model: Option<String>,
 }
 
+/// Authority boundary of the caller requesting target + override resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchCallerOrigin {
+    /// Remote or programmatic boundary (MCP, REST, ACP, background agent):
+    /// forbids bare `harness` zero-config synthesis, forbids rewriting a
+    /// profile or `provider/model` onto a different CLI harness, and restricts
+    /// `model` overrides on `allow_explicit_harness = true` profiles to
+    /// `allowed_models` or the profile's own configured `model`/`models`.
+    RemoteBoundary,
+    /// Local CLI operator (`vyane dispatch`) or detached worker replaying an
+    /// admitted CLI request.
+    LocalCli { allow_explicit_harness_flag: bool },
+}
+
 /// Resolved target chain plus profile sandbox defaults, sandbox ceiling, and
 /// explicit-harness admission provenance.
 #[derive(Debug, Clone)]
@@ -103,11 +117,21 @@ fn validate_overridden_target(
     Ok(())
 }
 
-/// Unified target + override resolution shared across CLI, MCP, REST, and detached workers.
+/// Unified target + override resolution under [`DispatchCallerOrigin::RemoteBoundary`].
 pub fn resolve_dispatch_chain(
     loaded: &LoadedConfig,
     raw: &str,
     overrides: &RequestTargetOverrides,
+) -> Result<ResolvedDispatchChain> {
+    resolve_dispatch_chain_with_origin(loaded, raw, overrides, DispatchCallerOrigin::RemoteBoundary)
+}
+
+/// Unified target + override resolution shared across CLI, MCP, REST, and detached workers.
+pub fn resolve_dispatch_chain_with_origin(
+    loaded: &LoadedConfig,
+    raw: &str,
+    overrides: &RequestTargetOverrides,
+    origin: DispatchCallerOrigin,
 ) -> Result<ResolvedDispatchChain> {
     let parsed_harness = parse_harness_override(overrides.harness.as_deref())?;
     let parsed_model = parse_model_override(overrides.model.as_deref())?;
@@ -129,6 +153,25 @@ pub fn resolve_dispatch_chain(
             }
             Some(ParsedHarnessOverride::Cli(kind)) => kind,
         };
+        match origin {
+            DispatchCallerOrigin::RemoteBoundary => {
+                return Err(VyaneError::unsupported(
+                    "standalone harness selection without a named profile is not permitted",
+                )
+                .into());
+            }
+            DispatchCallerOrigin::LocalCli {
+                allow_explicit_harness_flag: false,
+            } => {
+                return Err(VyaneError::unsupported(
+                    "standalone `--harness` without a named profile requires `--allow-explicit-harness`",
+                )
+                .into());
+            }
+            DispatchCallerOrigin::LocalCli {
+                allow_explicit_harness_flag: true,
+            } => {}
+        }
         let protocol = default_cli_protocol_for_harness(&kind);
         let model = parsed_model.unwrap_or_else(|| ModelId::new(""));
         let selector = if model.as_str().is_empty() {
@@ -171,11 +214,34 @@ pub fn resolve_dispatch_chain(
             profile_name,
             parsed_harness,
             parsed_model,
+            origin,
         );
     }
 
     // Case 3: Explicit `target:<provider>/<model>` or `<provider>/<model>` selector.
     if raw.starts_with("target:") || parse_provider_model(raw).is_some() {
+        if parsed_harness.is_some() {
+            match (origin, parsed_harness.as_ref()) {
+                (DispatchCallerOrigin::RemoteBoundary, _) => {
+                    return Err(VyaneError::unsupported(
+                        "overriding harness on a provider/model selector is not permitted; use a named profile",
+                    )
+                    .into());
+                }
+                (
+                    DispatchCallerOrigin::LocalCli {
+                        allow_explicit_harness_flag: false,
+                    },
+                    Some(ParsedHarnessOverride::Cli(_)),
+                ) => {
+                    return Err(VyaneError::unsupported(
+                        "overriding `--harness` onto a CLI harness requires `--allow-explicit-harness`",
+                    )
+                    .into());
+                }
+                _ => {}
+            }
+        }
         if parsed_model.is_some() {
             let has_inline_model = raw
                 .strip_prefix("target:")
@@ -234,7 +300,7 @@ pub fn resolve_dispatch_chain(
     }
 
     // Case 4: Bare profile name.
-    resolve_named_profile_chain(loaded, raw, raw, parsed_harness, parsed_model)
+    resolve_named_profile_chain(loaded, raw, raw, parsed_harness, parsed_model, origin)
 }
 
 fn resolve_named_profile_chain(
@@ -243,6 +309,7 @@ fn resolve_named_profile_chain(
     profile_name: &str,
     parsed_harness: Option<ParsedHarnessOverride>,
     parsed_model: Option<ModelId>,
+    origin: DispatchCallerOrigin,
 ) -> Result<ResolvedDispatchChain> {
     if parsed_harness.is_none() && parsed_model.is_none() {
         let (primary, chain) = loaded
@@ -275,6 +342,31 @@ fn resolve_named_profile_chain(
 
     if let Some(ref new_model) = parsed_model {
         orig_patch.validate_model_allowed(profile_name, new_model)?;
+        if origin == DispatchCallerOrigin::RemoteBoundary
+            && orig_patch.allows_explicit_harness()
+            && orig_patch.allowed_models.is_none()
+        {
+            let matches_declared = orig_patch
+                .model
+                .as_ref()
+                .is_some_and(|pinned| pinned.as_str() == new_model.as_str())
+                || orig_patch.models.as_ref().is_some_and(|roster| {
+                    roster
+                        .iter()
+                        .any(|pinned| pinned.as_str() == new_model.as_str())
+                });
+            if !matches_declared {
+                return Err(VyaneError::new(
+                    ErrorKind::Config,
+                    format!(
+                        "remote model override `{}` on explicit-harness profile `{profile_name}` \
+                         requires `allowed_models` or must match the profile's configured `model`/`models`",
+                        new_model.as_str()
+                    ),
+                )
+                .into());
+            }
+        }
         patched.model = Some(new_model.clone());
     }
 
@@ -282,11 +374,50 @@ fn resolve_named_profile_chain(
     if let Some(harness_override) = parsed_harness {
         match harness_override {
             ParsedHarnessOverride::DirectHttp => {
+                if orig_patch.protocol_is_cli
+                    || orig_patch.provider.as_deref().unwrap_or("local") == "local"
+                {
+                    return Err(VyaneError::new(
+                        ErrorKind::Config,
+                        format!(
+                            "profile `{profile_name}` uses a CLI-only runtime and cannot run with `harness = \"none\"`"
+                        ),
+                    )
+                    .into());
+                }
                 patched.harness = Some("none".to_owned());
             }
             ParsedHarnessOverride::Cli(kind) => {
+                if original_harness.as_ref() != Some(&kind) {
+                    match origin {
+                        DispatchCallerOrigin::RemoteBoundary => {
+                            return Err(VyaneError::unsupported(format!(
+                                "overriding profile `{profile_name}` onto CLI harness `{kind}` is not permitted"
+                            ))
+                            .into());
+                        }
+                        DispatchCallerOrigin::LocalCli {
+                            allow_explicit_harness_flag: false,
+                        } => {
+                            let detail = if kind.is_explicit_only() {
+                                format!(
+                                    "{}; overriding profile `{profile_name}` onto `{kind}` requires `--allow-explicit-harness`",
+                                    crate::factory::EXPLICIT_ONLY_HARNESS_MESSAGE
+                                )
+                            } else {
+                                format!(
+                                    "overriding profile `{profile_name}` onto CLI harness `{kind}` requires `--allow-explicit-harness`"
+                                )
+                            };
+                            return Err(VyaneError::unsupported(detail).into());
+                        }
+                        DispatchCallerOrigin::LocalCli {
+                            allow_explicit_harness_flag: true,
+                        } => {}
+                    }
+                }
                 patched.harness = Some(kind.as_str().to_owned());
-                if patched.provider.as_deref() == Some("local") {
+                if patched.provider.as_deref().unwrap_or("local") == "local" {
                     patched.protocol = None;
                     patched.protocol_is_cli = true;
                 }
@@ -469,13 +600,12 @@ fn resolve_temp_profile(
     profile: &str,
     loaded: &LoadedConfig,
 ) -> Result<Vec<BoundTarget>> {
-    let mut layers = ConfigLayers {
-        providers: loaded.config.providers.clone(),
-        profiles: loaded.config.profiles.clone(),
-        native_permission_ceilings: loaded.config.native_permission_ceilings.clone(),
-        harness_permission_ceilings: loaded.config.harness_permission_ceilings.clone(),
-        model_rates: loaded.config.model_rates.clone(),
-    };
+    let mut layers = ConfigLayers::new();
+    layers.providers = loaded.config.providers.clone();
+    layers.profiles = loaded.config.profiles.clone();
+    layers.native_permission_ceilings = loaded.config.native_permission_ceilings.clone();
+    layers.harness_permission_ceilings = loaded.config.harness_permission_ceilings.clone();
+    layers.model_rates = loaded.config.model_rates.clone();
     layers.merge(&root)?;
     let config: ResolvedConfig = layers.into();
     Ok(vec![config.resolve_profile_with(profile, &|key| {
@@ -613,14 +743,35 @@ mod tests {
             Some(vyane_core::ErrorKind::Config)
         );
 
-        // 4. CP-PF-3: `--profile trusted-agy --harness cursor-cli` invalidates
-        // the profile's `allow_explicit_harness = true` grant!
-        let switched = resolve_dispatch_chain(
+        // 4. CP-PF-3: Remote boundary and CLI without `--allow-explicit-harness`
+        // reject switching `--profile trusted-agy --harness cursor-cli` outright,
+        // and even with CLI `--allow-explicit-harness` the profile's own
+        // `profile_admits_explicit_harness` grant is revoked!
+        let remote_switched = resolve_dispatch_chain(
             &loaded,
             "profile:trusted-agy",
             &RequestTargetOverrides {
                 harness: Some("cursor-cli".into()),
                 model: None,
+            },
+        )
+        .expect_err("remote boundary must reject switching profile onto another CLI harness");
+        assert_eq!(
+            remote_switched
+                .downcast_ref::<vyane_core::VyaneError>()
+                .map(|e| e.kind),
+            Some(vyane_core::ErrorKind::Unsupported)
+        );
+
+        let switched = resolve_dispatch_chain_with_origin(
+            &loaded,
+            "profile:trusted-agy",
+            &RequestTargetOverrides {
+                harness: Some("cursor-cli".into()),
+                model: None,
+            },
+            DispatchCallerOrigin::LocalCli {
+                allow_explicit_harness_flag: true,
             },
         )
         .unwrap();
@@ -637,13 +788,17 @@ mod tests {
             Some("cursor-cli")
         );
 
-        // 5. CP-PF-4: `--profile relay-openai --harness agy` fails closed before spawn!
-        let relay_to_agy = resolve_dispatch_chain(
+        // 5. CP-PF-4: `--profile relay-openai --harness agy` fails closed before spawn,
+        // even when local CLI passes `--allow-explicit-harness`!
+        let relay_to_agy = resolve_dispatch_chain_with_origin(
             &loaded,
             "profile:relay-openai",
             &RequestTargetOverrides {
                 harness: Some("agy".into()),
                 model: None,
+            },
+            DispatchCallerOrigin::LocalCli {
+                allow_explicit_harness_flag: true,
             },
         )
         .expect_err("relay profile forced onto agy must fail closed");

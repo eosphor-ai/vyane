@@ -58,6 +58,110 @@ use crate::task::{build_task_spec, validate_user_routing_labels};
 pub const RUN_VIEW_SCHEMA: u32 = 1;
 pub const SESSION_VIEW_SCHEMA: u32 = 1;
 
+/// Unified pre-dispatch adjudication result for effective sandbox inheritance,
+/// monotonic sandbox ceilings, single-leg capability prechecks, and multi-leg
+/// explicit-only harness rejection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdjudicatedDispatchPlan {
+    pub effective_sandbox: Sandbox,
+    pub admit_explicit: bool,
+    pub has_explicit_only: bool,
+}
+
+impl AdjudicatedDispatchPlan {
+    /// Fail closed with [`ErrorKind::Unsupported`] when the resolved chain
+    /// names an explicit-only harness without explicit admission.
+    pub fn require_explicit_admitted(self) -> vyane_core::Result<()> {
+        if !self.admit_explicit && self.has_explicit_only {
+            return Err(VyaneError::new(
+                ErrorKind::Unsupported,
+                crate::factory::EXPLICIT_ONLY_HARNESS_MESSAGE,
+            ));
+        }
+        Ok(())
+    }
+
+    /// True when the caller must route through [`crate::factory::ExplicitAssemblerFactory`].
+    #[must_use]
+    pub const fn uses_explicit_assembler(self) -> bool {
+        self.admit_explicit && self.has_explicit_only
+    }
+}
+
+/// Single source of truth for effective sandbox inheritance (`CP-PF-5`),
+/// monotonic sandbox ceilings (`Managed Ceiling ∩ [harness_permissions].max_sandbox
+/// ∩ profile_effective_ceiling ∩ HarnessCapabilities`, `MUST-2`), and
+/// explicit-only multi-leg failover rejection across CLI foreground, CLI
+/// `--detach` (both parent precheck and worker re-verification), MCP, and REST.
+pub fn adjudicate_dispatch_plan(
+    loaded: &LoadedConfig,
+    plan: &DispatchPlan,
+    requested_sandbox: Option<Sandbox>,
+    caller_allows_explicit: bool,
+    task: &mut TaskSpec,
+) -> vyane_core::Result<AdjudicatedDispatchPlan> {
+    let effective = requested_sandbox
+        .or(plan.profile_default_sandbox)
+        .unwrap_or(Sandbox::ReadOnly);
+    task.sandbox = effective;
+
+    let admit_explicit = caller_allows_explicit || plan.profile_admits_explicit_harness;
+    let has_explicit_only = plan.chain.iter().any(|bound| {
+        bound
+            .target
+            .harness
+            .as_ref()
+            .is_some_and(HarnessKind::is_explicit_only)
+    });
+
+    let has_cli_leg = plan
+        .chain
+        .iter()
+        .any(|target| target.transport == AdapterTransport::CliWrap);
+    if has_cli_leg && !effective.is_within(loaded.harness_sandbox_ceiling()) {
+        return Err(VyaneError::new(
+            ErrorKind::Config,
+            "requested CLI-harness sandbox exceeds configured maximum",
+        ));
+    }
+    if let Some(profile_ceiling) = plan.profile_max_sandbox
+        && !effective.is_within(profile_ceiling)
+    {
+        return Err(VyaneError::new(
+            ErrorKind::Config,
+            format!(
+                "requested sandbox `{effective}` exceeds profile max_sandbox `{profile_ceiling}`"
+            ),
+        ));
+    }
+    // Defer `agy` sandbox rejection to kernel `Dispatcher::prepare` capability
+    // admission so chat-only `agy` surfaces structured capability diagnostics
+    // (`local_editing_unavailable` / `workdir_pinning_unavailable`) before spawn.
+    if plan.chain.len() == 1
+        && let Some(kind) = plan.chain[0].target.harness.as_ref()
+        && kind.is_known_cli()
+        && (!kind.is_explicit_only() || admit_explicit)
+        && kind.as_str() != "agy"
+        && !kind.capabilities().supports_sandbox(effective)
+    {
+        return Err(VyaneError::new(
+            ErrorKind::Unsupported,
+            format!("harness `{kind}` does not support `{effective}` sandbox"),
+        ));
+    }
+    if admit_explicit && has_explicit_only && plan.chain.len() != 1 {
+        return Err(VyaneError::new(
+            ErrorKind::Unsupported,
+            "explicit-only harnesses cannot be used inside a multi-leg failover chain",
+        ));
+    }
+    Ok(AdjudicatedDispatchPlan {
+        effective_sandbox: effective,
+        admit_explicit,
+        has_explicit_only,
+    })
+}
+
 /// Parameters for a single-target dispatch. Maps 1:1 to the CLI's `DispatchArgs`
 /// (minus CLI-specific flags like `--detach`/`--stream`/`--json`).
 #[derive(Debug, Clone, Default)]
@@ -777,6 +881,16 @@ impl VyaneService {
         check_config(&self.loaded)
     }
 
+    /// Plan and validate side-effect-free dispatch admission under the default
+    /// single-user `"local"` scope without writing durable metadata or spawning.
+    pub fn plan_and_validate_dispatch_admission(
+        &self,
+        params: &DispatchParams,
+    ) -> Result<(TaskSpec, DispatchPlan)> {
+        self.scope(OwnerContext::single_user_local())
+            .plan_and_validate_dispatch_admission(params)
+    }
+
     /// Dispatch a single task to a resolved chain, producing one recorded run.
     ///
     /// The caller supplies the cancellation token so front-ends can wire their
@@ -908,38 +1022,14 @@ impl VyaneService {
         task.native_resume = resume;
         validate_user_routing_labels(&task.labels)?;
         let plan = self.plan_request_with_overrides(&selector, &overrides, &mut task, effort)?;
-        self.apply_plan_sandbox_and_ceiling(
-            requested_sandbox,
-            &plan,
-            plan.profile_admits_explicit_harness,
-            &mut task,
-        )?;
-        let has_explicit_only = plan.chain.iter().any(|bound| {
-            bound
-                .target
-                .harness
-                .as_ref()
-                .is_some_and(HarnessKind::is_explicit_only)
-        });
-        if !plan.profile_admits_explicit_harness && has_explicit_only {
-            return Err(VyaneError::new(
-                ErrorKind::Unsupported,
-                crate::factory::EXPLICIT_ONLY_HARNESS_MESSAGE,
-            )
-            .into());
-        }
-        if plan.profile_admits_explicit_harness && has_explicit_only && plan.chain.len() != 1 {
-            return Err(VyaneError::new(
-                ErrorKind::Unsupported,
-                "explicit-only harnesses cannot be used inside a multi-leg failover chain",
-            )
-            .into());
-        }
+        let verdict =
+            adjudicate_dispatch_plan(&self.loaded, &plan, requested_sandbox, false, &mut task)?;
+        verdict.require_explicit_admitted()?;
         let [bound] = plan.chain.as_slice() else {
             anyhow::bail!("streaming requires exactly one resolved target");
         };
         let explicit_dispatcher;
-        let active_dispatcher = if plan.profile_admits_explicit_harness && has_explicit_only {
+        let active_dispatcher = if verdict.uses_explicit_assembler() {
             explicit_dispatcher = self.explicit_dispatcher(owner)?;
             &explicit_dispatcher
         } else {
@@ -1306,12 +1396,8 @@ impl VyaneService {
         let mut task = self.task_from_dispatch(params)?;
         validate_user_routing_labels(&task.labels)?;
         let plan = self.plan_request_with_overrides(&selector, &overrides, &mut task, effort)?;
-        self.apply_plan_sandbox_and_ceiling(
-            requested_sandbox,
-            &plan,
-            plan.profile_admits_explicit_harness,
-            &mut task,
-        )?;
+        let verdict =
+            adjudicate_dispatch_plan(&self.loaded, &plan, requested_sandbox, false, &mut task)?;
         if plan
             .chain
             .iter()
@@ -1321,28 +1407,8 @@ impl VyaneService {
                 "authorized harness dispatch supports only CLI harness targets",
             )));
         }
-        let has_explicit_only = plan.chain.iter().any(|bound| {
-            bound
-                .target
-                .harness
-                .as_ref()
-                .is_some_and(HarnessKind::is_explicit_only)
-        });
-        if !plan.profile_admits_explicit_harness && has_explicit_only {
-            return Err(VyaneError::new(
-                ErrorKind::Unsupported,
-                crate::factory::EXPLICIT_ONLY_HARNESS_MESSAGE,
-            )
-            .into());
-        }
-        if plan.profile_admits_explicit_harness && has_explicit_only && plan.chain.len() != 1 {
-            return Err(VyaneError::new(
-                ErrorKind::Unsupported,
-                "explicit-only harnesses cannot be used inside a multi-leg failover chain",
-            )
-            .into());
-        }
-        let explicit_dispatcher = if plan.profile_admits_explicit_harness && has_explicit_only {
+        verdict.require_explicit_admitted()?;
+        let explicit_dispatcher = if verdict.uses_explicit_assembler() {
             Some(self.explicit_dispatcher(owner)?)
         } else {
             None
@@ -1704,44 +1770,8 @@ impl VyaneService {
         admit_explicit: bool,
         task: &mut TaskSpec,
     ) -> vyane_core::Result<()> {
-        let effective = requested_sandbox
-            .or(plan.profile_default_sandbox)
-            .unwrap_or(Sandbox::ReadOnly);
-        task.sandbox = effective;
-
-        let has_cli_leg = plan
-            .chain
-            .iter()
-            .any(|target| target.transport == AdapterTransport::CliWrap);
-        if has_cli_leg && !effective.is_within(self.loaded.harness_sandbox_ceiling()) {
-            return Err(VyaneError::new(
-                ErrorKind::Config,
-                "requested CLI-harness sandbox exceeds configured maximum",
-            ));
-        }
-        if let Some(profile_ceiling) = plan.profile_max_sandbox
-            && !effective.is_within(profile_ceiling)
-        {
-            return Err(VyaneError::new(
-                ErrorKind::Config,
-                format!(
-                    "requested sandbox `{effective}` exceeds profile max_sandbox `{profile_ceiling}`"
-                ),
-            ));
-        }
-        if plan.chain.len() == 1
-            && let Some(kind) = plan.chain[0].target.harness.as_ref()
-            && kind.is_known_cli()
-            && (!kind.is_explicit_only() || admit_explicit)
-            && kind.as_str() != "agy"
-            && !kind.capabilities().supports_sandbox(effective)
-        {
-            return Err(VyaneError::new(
-                ErrorKind::Unsupported,
-                format!("harness `{kind}` does not support `{effective}` sandbox"),
-            ));
-        }
-        Ok(())
+        adjudicate_dispatch_plan(&self.loaded, plan, requested_sandbox, admit_explicit, task)
+            .map(|_| ())
     }
 
     async fn dispatch_with_options_with(
@@ -1778,22 +1808,13 @@ impl VyaneService {
         let mut task = self.task_from_dispatch(params)?;
         validate_user_routing_labels(&task.labels)?;
         let plan = self.plan_request_with_overrides(&selector, &overrides, &mut task, effort)?;
-        let admit_explicit = allow_explicit_harnesses || plan.profile_admits_explicit_harness;
-        self.apply_plan_sandbox_and_ceiling(requested_sandbox, &plan, admit_explicit, &mut task)?;
-        let has_explicit_only = plan.chain.iter().any(|bound| {
-            bound
-                .target
-                .harness
-                .as_ref()
-                .is_some_and(HarnessKind::is_explicit_only)
-        });
-        if admit_explicit && has_explicit_only && plan.chain.len() != 1 {
-            return Err(VyaneError::new(
-                ErrorKind::Unsupported,
-                "explicit-only harnesses cannot be used inside a multi-leg failover chain",
-            )
-            .into());
-        }
+        let verdict = adjudicate_dispatch_plan(
+            &self.loaded,
+            &plan,
+            requested_sandbox,
+            allow_explicit_harnesses,
+            &mut task,
+        )?;
         enforce_pre_dispatch_security(
             owner,
             &task,
@@ -1806,7 +1827,7 @@ impl VyaneService {
         }
 
         let explicit_dispatcher;
-        let dispatcher = if admit_explicit && has_explicit_only {
+        let dispatcher = if verdict.uses_explicit_assembler() {
             explicit_dispatcher = self.explicit_dispatcher(owner)?;
             &explicit_dispatcher
         } else {
@@ -2175,34 +2196,15 @@ impl OwnerScopedService {
         let plan = self
             .service
             .plan_request_with_overrides(&selector, &overrides, &mut task, effort)?;
-        self.service.apply_plan_sandbox_and_ceiling(
-            requested_sandbox,
+        let verdict = adjudicate_dispatch_plan(
+            &self.service.loaded,
             &plan,
-            plan.profile_admits_explicit_harness,
+            requested_sandbox,
+            false,
             &mut task,
         )?;
-        let has_explicit_only = plan.chain.iter().any(|bound| {
-            bound
-                .target
-                .harness
-                .as_ref()
-                .is_some_and(HarnessKind::is_explicit_only)
-        });
-        if !plan.profile_admits_explicit_harness && has_explicit_only {
-            return Err(VyaneError::new(
-                ErrorKind::Unsupported,
-                crate::factory::EXPLICIT_ONLY_HARNESS_MESSAGE,
-            )
-            .into());
-        }
-        if plan.profile_admits_explicit_harness && has_explicit_only && plan.chain.len() != 1 {
-            return Err(VyaneError::new(
-                ErrorKind::Unsupported,
-                "explicit-only harnesses cannot be used inside a multi-leg failover chain",
-            )
-            .into());
-        }
-        if plan.profile_admits_explicit_harness && has_explicit_only {
+        verdict.require_explicit_admitted()?;
+        if verdict.uses_explicit_assembler() {
             let explicit = self.service.explicit_dispatcher(&self.owner)?;
             explicit.validate_harness_sandbox(&task, &plan.chain)?;
         } else {

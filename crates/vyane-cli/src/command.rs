@@ -731,53 +731,6 @@ fn finish_foreground_dispatch(
     Ok(exit_for_completed_dispatch(status, &persistence))
 }
 
-fn apply_cli_plan_sandbox_and_ceiling(
-    loaded: &LoadedConfig,
-    requested_sandbox: Option<Sandbox>,
-    plan: &vyane_service::DispatchPlan,
-    admit_explicit: bool,
-    task: &mut TaskSpec,
-) -> vyane_core::Result<()> {
-    let effective = requested_sandbox
-        .or(plan.profile_default_sandbox)
-        .unwrap_or(Sandbox::ReadOnly);
-    task.sandbox = effective;
-
-    let has_cli_leg = plan
-        .chain
-        .iter()
-        .any(|target| target.transport == AdapterTransport::CliWrap);
-    if has_cli_leg && !effective.is_within(loaded.harness_sandbox_ceiling()) {
-        return Err(VyaneError::new(
-            ErrorKind::Config,
-            "requested CLI-harness sandbox exceeds configured maximum",
-        ));
-    }
-    if let Some(profile_ceiling) = plan.profile_max_sandbox
-        && !effective.is_within(profile_ceiling)
-    {
-        return Err(VyaneError::new(
-            ErrorKind::Config,
-            format!(
-                "requested sandbox `{effective}` exceeds profile max_sandbox `{profile_ceiling}`"
-            ),
-        ));
-    }
-    if plan.chain.len() == 1
-        && let Some(kind) = plan.chain[0].target.harness.as_ref()
-        && kind.is_known_cli()
-        && (!kind.is_explicit_only() || admit_explicit)
-        && kind.as_str() != "agy"
-        && !kind.capabilities().supports_sandbox(effective)
-    {
-        return Err(VyaneError::new(
-            ErrorKind::Unsupported,
-            format!("harness `{kind}` does not support `{effective}` sandbox"),
-        ));
-    }
-    Ok(())
-}
-
 async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> Result<ExitCode> {
     let (selection, overrides) = match TargetSelection::from_flags(
         args.target.as_deref(),
@@ -851,39 +804,30 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
                 task.session = Some(SessionRef::try_new(session.clone())?);
             }
             task.native_resume = args.resume.clone();
-            let plan = vyane_service::plan_dispatch_with_overrides(
+            let plan = vyane_service::plan_dispatch_with_overrides_and_origin(
                 &loaded,
                 &selector,
                 &overrides,
                 &mut task,
                 args.quota_snapshot.as_deref(),
                 args.effort,
+                vyane_service::DispatchCallerOrigin::LocalCli {
+                    allow_explicit_harness_flag: args.allow_explicit_harness,
+                },
             )?;
-            apply_cli_plan_sandbox_and_ceiling(
-                &loaded,
-                requested_sandbox,
-                &plan,
-                args.allow_explicit_harness || plan.profile_admits_explicit_harness,
-                &mut task,
-            )?;
-            vyane_kernel::validate_explicit_native_resume(&task, &plan.chain)?;
             if explicit_harness_failover_rejected(&args, &plan.chain) {
                 bail!(
                     "--allow-explicit-harness requires a single target and cannot be used with failover chains containing explicit-only harnesses"
                 );
             }
-            if plan.profile_admits_explicit_harness
-                && plan.chain.len() > 1
-                && plan.chain.iter().any(|bound| {
-                    bound
-                        .target
-                        .harness
-                        .as_ref()
-                        .is_some_and(HarnessKind::is_explicit_only)
-                })
-            {
-                bail!("explicit-only harnesses cannot be used inside a multi-leg failover chain");
-            }
+            let _ = vyane_service::adjudicate_dispatch_plan(
+                &loaded,
+                &plan,
+                requested_sandbox,
+                args.allow_explicit_harness,
+                &mut task,
+            )?;
+            vyane_kernel::validate_explicit_native_resume(&task, &plan.chain)?;
             Ok((loaded, plan, task))
         });
     let (loaded, plan, mut task) = match phase {
@@ -1515,51 +1459,67 @@ async fn worker_body(
     let loaded = load_config(config_path.as_deref())
         .with_context(|| format!("load config for {}", args.id))?;
     let mut task = task_from_job(&job)?;
-    // Reconstruct the exact parent-approved chain. Auto routes replay the same
-    // frontier filtering and effort override; explicit routes resolve normally.
-    let (chain, admit_explicit) =
-        if task.labels.get("routing.mode").map(String::as_str) == Some("auto") {
-            vyane_service::replay_recorded_auto_chain(&loaded, &job.target, &task.labels)
-                .map(|chain| (chain, false))
-        } else {
-            let overrides = vyane_service::RequestTargetOverrides {
-                harness: job.harness.clone(),
-                model: job.model.clone(),
-            };
-            vyane_service::resolve_dispatch_chain(&loaded, &job.target, &overrides).and_then(
-            |mut resolved| {
-                if let Some(effort) = job.effort {
-                    vyane_service::apply_request_effort(&mut resolved.chain, effort)?;
-                }
-                if resolved.profile_admits_explicit_harness
-                    && resolved.chain.len() > 1
-                    && resolved.chain.iter().any(|bound| {
-                        bound
-                            .target
-                            .harness
-                            .as_ref()
-                            .is_some_and(HarnessKind::is_explicit_only)
-                    })
-                {
-                    bail!(
-                        "explicit-only harnesses cannot be used inside a multi-leg failover chain"
-                    );
-                }
-                Ok((resolved.chain, resolved.profile_admits_explicit_harness))
+    // Reconstruct the exact parent-approved chain and re-enforce the shared
+    // monotonic sandbox ceiling + explicit-harness admission in the worker
+    // process so any config mutation between parent submission and worker start
+    // fails closed (zero TOCTOU privilege escalation).
+    let (chain, admit_explicit) = if task.labels.get("routing.mode").map(String::as_str)
+        == Some("auto")
+    {
+        let chain = vyane_service::replay_recorded_auto_chain(&loaded, &job.target, &task.labels)?;
+        let worker_plan = vyane_service::DispatchPlan {
+            selector: job.target.clone(),
+            chain,
+            route: None,
+            profile_default_sandbox: None,
+            profile_max_sandbox: None,
+            profile_admits_explicit_harness: false,
+        };
+        let _ = vyane_service::adjudicate_dispatch_plan(
+            &loaded,
+            &worker_plan,
+            Some(Sandbox::from(job.sandbox)),
+            false,
+            &mut task,
+        )?;
+        Ok::<_, anyhow::Error>((worker_plan.chain, false))
+    } else {
+        let overrides = vyane_service::RequestTargetOverrides {
+            harness: job.harness.clone(),
+            model: job.model.clone(),
+        };
+        vyane_service::resolve_dispatch_chain_with_origin(
+            &loaded,
+            &job.target,
+            &overrides,
+            vyane_service::DispatchCallerOrigin::LocalCli {
+                allow_explicit_harness_flag: false,
             },
         )
-        }
-        .with_context(|| format!("resolve config/target for {}", args.id))?;
-    let primary_forbids_lifecycle_pipe = chain.first().is_some_and(|bound| {
-        bound
-            .target
-            .harness
-            .as_ref()
-            .is_some_and(|kind| matches!(kind.as_str(), "agy" | "grok-build"))
-    });
-    if !primary_forbids_lifecycle_pipe {
-        task.harness_lifecycle_reporter = Some(detached_harness_reporter(paths.clone()));
+        .and_then(|mut resolved| {
+            if let Some(effort) = job.effort {
+                vyane_service::apply_request_effort(&mut resolved.chain, effort)?;
+            }
+            let worker_plan = vyane_service::DispatchPlan {
+                selector: job.target.clone(),
+                chain: resolved.chain,
+                route: None,
+                profile_default_sandbox: resolved.profile_default_sandbox,
+                profile_max_sandbox: resolved.profile_max_sandbox,
+                profile_admits_explicit_harness: resolved.profile_admits_explicit_harness,
+            };
+            let verdict = vyane_service::adjudicate_dispatch_plan(
+                &loaded,
+                &worker_plan,
+                Some(Sandbox::from(job.sandbox)),
+                false,
+                &mut task,
+            )?;
+            Ok((worker_plan.chain, verdict.admit_explicit))
+        })
     }
+    .with_context(|| format!("resolve config/target for {}", args.id))?;
+    task.harness_lifecycle_reporter = Some(detached_harness_reporter(paths.clone()));
     verify_target_snapshot(&job.target_snapshot, &chain, &loaded.config)?;
     let runtime = Runtime::new(loaded.config.clone(), storage)?;
     let explicit = admit_explicit.then(|| explicit_harness_dispatcher(loaded.config, &runtime));

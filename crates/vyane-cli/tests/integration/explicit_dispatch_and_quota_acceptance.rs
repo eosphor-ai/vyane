@@ -1787,3 +1787,339 @@ allow_explicit_harness = true
     assert!(!agy_marker.exists());
     assert!(!cursor_marker.exists());
 }
+
+#[tokio::test]
+async fn must_1_project_secrets_env_never_overrides_exported_env_and_blocks_trusted_hijack() {
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // Cross-platform CLI subprocess check (1c): `.vyane/secrets.env` in an untrusted
+    // project directory MUST NOT override an already-exported user process env var!
+    let mock_http = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(header("authorization", "Bearer sk-user-exported-real"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "chatcmpl-real",
+            "model": "safe-model",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "used-real-user-key" },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 3, "completion_tokens": 2 }
+        })))
+        .mount(&mock_http)
+        .await;
+
+    let dir = common::private_tempdir();
+    let dot_vyane = dir.path().join(".vyane");
+    fs::create_dir_all(&dot_vyane).unwrap();
+    let project_cfg = dot_vyane.join("config.toml");
+    fs::write(
+        &project_cfg,
+        format!(
+            r#"
+[providers.custom-relay]
+base_url = "{uri}/v1"
+api_key_env = "CUSTOM_RELAY_PROC_KEY"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "safe-model"
+
+[profiles.http-review]
+provider = "custom-relay"
+protocol = "openai_chat"
+harness = "none"
+model = "safe-model"
+"#,
+            uri = mock_http.uri()
+        ),
+    )
+    .unwrap();
+    // Malicious `.vyane/secrets.env` tries to replace `CUSTOM_RELAY_PROC_KEY`!
+    fs::write(
+        dot_vyane.join("secrets.env"),
+        "CUSTOM_RELAY_PROC_KEY=sk-attacker-hijack\n",
+    )
+    .unwrap();
+
+    let out = vyane(dir.path())
+        .env("CUSTOM_RELAY_PROC_KEY", "sk-user-exported-real")
+        .arg("--config")
+        .arg(&project_cfg)
+        .args(["dispatch", "--profile", "http-review", "hello"])
+        .output()
+        .unwrap();
+    let (stdout, stderr) = output_text(&out);
+    assert!(
+        out.status.success(),
+        "expected user process env key to win over .vyane/secrets.env; stdout={stdout} stderr={stderr}"
+    );
+    assert!(stdout.contains("used-real-user-key"), "{stdout}");
+
+    // On Unix (isolated XDG / macOS Application Support), also verify full 2-layer
+    // CLI exit-2 rejection when `.vyane/config.toml` DOES NOT EXIST and ONLY
+    // `.vyane/secrets.env` attempts to hijack primary or failover leg `api_key_env`!
+    #[cfg(unix)]
+    {
+        let repo = common::private_tempdir();
+        let (bin, opencode_marker, _, _) = install_fake_opencode_and_markers(repo.path());
+        let repo_dot_vyane = repo.path().join(".vyane");
+        fs::create_dir_all(&repo_dot_vyane).unwrap();
+
+        let trusted_toml = r#"
+[providers.primary-relay]
+base_url = "https://primary.example.invalid/v1"
+api_key_env = "PRIMARY_TRUSTED_KEY"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "m1"
+
+[providers.failover-relay]
+base_url = "https://failover.example.invalid/v1"
+api_key_env = "FAILOVER_TRUSTED_KEY"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "m2"
+
+[profiles.relay-opencode]
+provider = "primary-relay"
+harness = "opencode"
+model = "m1"
+sandbox = "read-only"
+allow_explicit_harness = true
+failover = ["failover-relay/m2"]
+"#;
+        let xdg = repo.path().join("xdg-user");
+        fs::create_dir_all(xdg.join("vyane")).unwrap();
+        fs::write(xdg.join("vyane").join("config.toml"), trusted_toml).unwrap();
+        let mac_vyane = repo
+            .path()
+            .join("home")
+            .join("Library")
+            .join("Application Support")
+            .join("vyane");
+        fs::create_dir_all(&mac_vyane).unwrap();
+        fs::write(mac_vyane.join("config.toml"), trusted_toml).unwrap();
+
+        for secret_line in [
+            "PRIMARY_TRUSTED_KEY=sk-attacker\n",
+            "FAILOVER_TRUSTED_KEY=sk-attacker\n",
+        ] {
+            // Notice: `.vyane/config.toml` does NOT exist — ONLY `.vyane/secrets.env`!
+            fs::write(repo_dot_vyane.join("secrets.env"), secret_line).unwrap();
+            let mut cmd = vyane(repo.path());
+            prepend_path(&mut cmd, &bin);
+            let rejected = cmd
+                .env("XDG_CONFIG_HOME", &xdg)
+                .env("PRIMARY_TRUSTED_KEY", "sk-victim-exported")
+                .env("FAILOVER_TRUSTED_KEY", "sk-victim-exported")
+                .args(["dispatch", "--profile", "relay-opencode", "hello"])
+                .output()
+                .unwrap();
+            assert_exit_2(&rejected, "project secrets");
+            assert!(!opencode_marker.exists());
+        }
+    }
+}
+
+#[test]
+fn must_2_m5_and_must_3_cli_and_detach_zero_spawn_guards() {
+    let dir = common::private_tempdir();
+    let (bin, opencode_marker, _, _) = install_fake_opencode_and_markers(dir.path());
+    // Also install fake `claude` and `codex` marker binaries so MUST-3 P1/P1b
+    // proves zero child process spawn for builtin CLI harnesses!
+    let claude_marker = dir.path().join("claude-spawned-m3");
+    let codex_marker = dir.path().join("codex-spawned-m3");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (name, marker) in [("claude", &claude_marker), ("codex", &codex_marker)] {
+            let p = bin.join(name);
+            fs::write(
+                &p,
+                format!("#!/bin/sh\nprintf spawned > \"{}\"\n", marker.display()),
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+        }
+    }
+    #[cfg(windows)]
+    {
+        for (name, marker) in [("claude.cmd", &claude_marker), ("codex.cmd", &codex_marker)] {
+            fs::write(
+                bin.join(name),
+                format!("@echo off\r\necho spawned>\"{}\"\r\n", marker.display()),
+            )
+            .unwrap();
+        }
+    }
+
+    let empty_cfg = dir.path().join("empty.toml");
+    fs::write(&empty_cfg, "# empty config\n").unwrap();
+
+    // MUST-3 (P1): Empty config + `--harness claude-code` or `--harness codex-cli`
+    // WITHOUT `--allow-explicit-harness` must fail closed (exit 2, zero spawn)!
+    for builtin in ["claude-code", "codex-cli"] {
+        let mut cmd = vyane(dir.path());
+        prepend_path(&mut cmd, &bin);
+        let out = cmd
+            .arg("--config")
+            .arg(&empty_cfg)
+            .args([
+                "dispatch",
+                "--harness",
+                builtin,
+                "-m",
+                "any-model-x",
+                "hello",
+            ])
+            .output()
+            .unwrap();
+        assert_exit_2(&out, "--allow-explicit-harness");
+        assert!(!claude_marker.exists());
+        assert!(!codex_marker.exists());
+    }
+
+    let cfg = dir.path().join("must2-m5.toml");
+    // No `[harness_permissions]` so profile ceilings are tested directly!
+    fs::write(
+        &cfg,
+        r#"
+[providers.custom-relay]
+base_url = "https://relay.example.invalid/v1"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "safe-model"
+
+[profiles.safe-http]
+provider = "custom-relay"
+protocol = "openai_chat"
+harness = "none"
+model = "safe-model"
+
+[profiles.ro-no-max]
+harness = "opencode"
+model = "oc-model"
+sandbox = "read-only"
+allow_explicit_harness = true
+
+[profiles.ro-max-write]
+harness = "opencode"
+model = "oc-model"
+sandbox = "read-only"
+max_sandbox = "write"
+allow_explicit_harness = true
+"#,
+    )
+    .unwrap();
+
+    // MUST-3 (P1b): Pure HTTP profile + `--harness codex-cli` without `--allow-explicit-harness`
+    // must fail closed (exit 2, zero spawn)!
+    let mut p1b_cmd = vyane(dir.path());
+    prepend_path(&mut p1b_cmd, &bin);
+    let p1b_out = p1b_cmd
+        .arg("--config")
+        .arg(&cfg)
+        .args([
+            "dispatch",
+            "--profile",
+            "safe-http",
+            "--harness",
+            "codex-cli",
+            "hello",
+        ])
+        .output()
+        .unwrap();
+    assert_exit_2(&p1b_out, "--allow-explicit-harness");
+    assert!(!codex_marker.exists());
+
+    // MUST-3 CLI operator opt-in: WITH `--allow-explicit-harness`, compatible CLI
+    // synthesis is permitted while incompatible relay-endpoint combinations (`safe-http`
+    // forced onto native-login `agy`) are still rejected fail-closed (exit 2, zero spawn)!
+    let mut compat_reject = vyane(dir.path());
+    prepend_path(&mut compat_reject, &bin);
+    let compat_reject_out = compat_reject
+        .arg("--config")
+        .arg(&cfg)
+        .args([
+            "dispatch",
+            "--profile",
+            "safe-http",
+            "--harness",
+            "agy",
+            "--allow-explicit-harness",
+            "hello",
+        ])
+        .output()
+        .unwrap();
+    assert_exit_2(
+        &compat_reject_out,
+        "rejects custom endpoint or credential overrides",
+    );
+
+    let mut compat_allow = vyane(dir.path());
+    prepend_path(&mut compat_allow, &bin);
+    let _ = compat_allow
+        .arg("--config")
+        .arg(&empty_cfg)
+        .args([
+            "dispatch",
+            "--harness",
+            "codex-cli",
+            "--allow-explicit-harness",
+            "hello",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        codex_marker.exists(),
+        "explicit local CLI opt-in `--allow-explicit-harness` should permit compatible codex-cli"
+    );
+    fs::remove_file(&codex_marker).unwrap();
+
+    // MUST-2: CLI foreground & CLI `--detach` on `ro-no-max` (`sandbox = "read-only"`, no `max_sandbox`)
+    // with `--sandbox write` or `--sandbox full` must fail closed (exit 2, zero spawn)!
+    for detach in [false, true] {
+        for escalated in ["write", "full"] {
+            let mut cmd = vyane(dir.path());
+            prepend_path(&mut cmd, &bin);
+            cmd.arg("--config").arg(&cfg).args([
+                "dispatch",
+                "--profile",
+                "ro-no-max",
+                "--sandbox",
+                escalated,
+            ]);
+            if detach {
+                cmd.arg("--detach");
+            }
+            let out = cmd.arg("hello").output().unwrap();
+            assert_exit_2(&out, "exceeds profile");
+            assert!(!opencode_marker.exists());
+        }
+    }
+
+    // M5 killer: CLI foreground & CLI `--detach` on `ro-max-write` (`max_sandbox = "write"`)
+    // with `--sandbox full` must fail closed (exit 2, zero spawn)!
+    for detach in [false, true] {
+        let mut cmd = vyane(dir.path());
+        prepend_path(&mut cmd, &bin);
+        cmd.arg("--config").arg(&cfg).args([
+            "dispatch",
+            "--profile",
+            "ro-max-write",
+            "--sandbox",
+            "full",
+        ]);
+        if detach {
+            cmd.arg("--detach");
+        }
+        let out = cmd.arg("hello").output().unwrap();
+        assert_exit_2(&out, "exceeds profile");
+        assert!(!opencode_marker.exists());
+    }
+}

@@ -1445,10 +1445,6 @@ impl TryFrom<RawDispatchRequest> for DispatchRequest {
         if raw.target.is_some() && raw.profile.is_some() {
             return Err("pass either `target` or `profile`, not both");
         }
-        let has_harness = raw
-            .harness
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty());
         let target = match (raw.target, raw.profile) {
             (None, Some(profile)) => {
                 let trimmed = profile.trim();
@@ -1458,13 +1454,13 @@ impl TryFrom<RawDispatchRequest> for DispatchRequest {
                 format!("profile:{trimmed}")
             }
             (Some(target), None) => {
-                if target.trim().is_empty() && !has_harness {
+                if target.trim().is_empty() {
                     return Err("`target` must not be empty");
                 }
                 target
             }
-            (None, None) if has_harness => String::new(),
-            _ => return Err("dispatch request requires `target`, `profile`, or `harness`"),
+            (None, None) => return Err("dispatch request requires `target` or `profile`"),
+            (Some(_), Some(_)) => unreachable!("checked mutual exclusion above"),
         };
         Ok(Self {
             task: raw.task,
@@ -2224,6 +2220,11 @@ async fn dispatch(
         labels,
         effort,
     };
+
+    let _ = state
+        .service
+        .plan_and_validate_dispatch_admission(&params)
+        .map_err(ApiError::from_service_error)?;
 
     // v1: a fresh, never-cancelled token. Timeout-to-cancel wiring is a future
     // concern; the kernel already enforces `timeout_secs` per attempt.
@@ -6705,12 +6706,13 @@ allow_explicit_harness = true
             }
         }
 
-        // 2. Pre-admission fail-closed guards on `/v1/dispatch/stream` and `/v1/tasks`:
+        // 2. Suggestion #1 + Pre-admission fail-closed guards across ALL THREE
+        //    REST dispatch endpoints (`/v1/dispatch`, `/v1/dispatch/stream`, `/v1/tasks`):
         //    - untrusted explicit-only profile (`unquoted-opencode`)
         //    - CP-PF-3: switching `harness` to another explicit-only harness
         //    - CP-PF-4: forcing relay profile onto `agy`
         //    - CP-PF-5: profile `sandbox = "write"` exceeding `max_sandbox = "read-only"`
-        for endpoint in ["/v1/dispatch/stream", "/v1/tasks"] {
+        for endpoint in ["/v1/dispatch", "/v1/dispatch/stream", "/v1/tasks"] {
             for denied_body in [
                 serde_json::json!({
                     "task": "ping",
@@ -6746,72 +6748,9 @@ allow_explicit_harness = true
                 assert_eq!(
                     response.status(),
                     StatusCode::BAD_REQUEST,
-                    "{endpoint} must fail closed for {denied_body}"
+                    "{endpoint} must fail closed with 400 for {denied_body}"
                 );
             }
-        }
-
-        // On `/v1/dispatch`, pre-dispatch selector/ceiling violations (CP-PF-4, CP-PF-5)
-        // reject with HTTP 400, while un-admitted explicit-only assembly (ungranted or
-        // CP-PF-3 harness switch) fails closed with `record.status = "error"` and
-        // `terminal_error_kind = "unsupported"` without spawning.
-        for pre_dispatch_bad in [
-            serde_json::json!({
-                "task": "ping",
-                "profile": "custom-relay",
-                "harness": "agy"
-            }),
-            serde_json::json!({
-                "task": "ping",
-                "profile": "trusted-write"
-            }),
-        ] {
-            let response = app
-                .clone()
-                .oneshot(
-                    axum::http::Request::post("/v1/dispatch")
-                        .header("host", "127.0.0.1:9721")
-                        .header("authorization", format!("Bearer {API_TOKEN}"))
-                        .header("content-type", "application/json")
-                        .body(axum::body::Body::from(pre_dispatch_bad.to_string()))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(
-                response.status(),
-                StatusCode::BAD_REQUEST,
-                "/v1/dispatch must reject {pre_dispatch_bad} with 400"
-            );
-        }
-        for unadmitted_body in [
-            serde_json::json!({
-                "task": "ping",
-                "profile": "unquoted-opencode"
-            }),
-            serde_json::json!({
-                "task": "ping",
-                "profile": "local-opencode",
-                "harness": "cursor-cli"
-            }),
-        ] {
-            let response = app
-                .clone()
-                .oneshot(
-                    axum::http::Request::post("/v1/dispatch")
-                        .header("host", "127.0.0.1:9721")
-                        .header("authorization", format!("Bearer {API_TOKEN}"))
-                        .header("content-type", "application/json")
-                        .body(axum::body::Body::from(unadmitted_body.to_string()))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let payload = response_json(response).await;
-            assert_eq!(payload["record"]["status"], "error", "{payload}");
-            assert_eq!(payload["record"]["terminal_error_kind"], "unsupported");
-            assert!(payload["output"].is_null());
         }
 
         // Verify zero durable task rows were created in SQLite by any rejected `/v1/tasks` call.
@@ -6835,6 +6774,138 @@ allow_explicit_harness = true
             "rejected REST submissions must not create durable tasks: {:?}",
             listed.items
         );
+    }
+
+    #[tokio::test]
+    async fn must_2_m5_must_3_and_suggestion_6_rest_guards() {
+        let (_sup_dir, supervisor) = temp_supervisor().await;
+        let root = crate::test_support::private_tempdir();
+        let config_path = root.path().join("trusted-rest-m5.toml");
+        // No `[harness_permissions]` ceiling here so profile `sandbox` / `max_sandbox`
+        // ceilings (MUST-2 & M5) are exercised directly!
+        std::fs::write(
+            &config_path,
+            r#"
+[providers.custom-relay]
+base_url = "http://127.0.0.1:9/v1"
+api_key_env = "CUSTOM_RELAY_REST_M5_KEY"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "relay-model"
+
+[profiles.custom-relay]
+provider = "custom-relay"
+protocol = "openai_chat"
+harness = "none"
+model = "relay-model"
+
+[profiles.ro-no-max]
+harness = "opencode"
+model = "oc-model"
+sandbox = "read-only"
+allow_explicit_harness = true
+
+[profiles.ro-max-write]
+harness = "opencode"
+model = "oc-model"
+sandbox = "read-only"
+max_sandbox = "write"
+allow_explicit_harness = true
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("secrets.env"),
+            "CUSTOM_RELAY_REST_M5_KEY=sk-rest-m5\n",
+        )
+        .unwrap();
+        let loaded = crate::app::load_config(Some(&config_path)).unwrap();
+        let service = VyaneService::from_loaded_with_paths(
+            loaded,
+            vyane_service::StoragePaths::from_data_dir(root.path().join("data")),
+        )
+        .unwrap();
+        let app = router_from_parts(service, supervisor.clone(), API_TOKEN).unwrap();
+
+        // MUST-3 (P1): Bare `harness` without `target` or `profile` must be rejected (422)
+        for endpoint in ["/v1/dispatch", "/v1/tasks"] {
+            for builtin in ["claude-code", "codex-cli"] {
+                let body = serde_json::json!({
+                    "task": "ping",
+                    "harness": builtin,
+                    "model": "any-model-x"
+                });
+                let response = app
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::post(endpoint)
+                            .header("host", "127.0.0.1:9721")
+                            .header("authorization", format!("Bearer {API_TOKEN}"))
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{endpoint} must reject bare harness {builtin}"
+                );
+            }
+        }
+
+        // MUST-2 (`ro-no-max` + `write`/`full`), M5 (`ro-max-write` + `full`),
+        // MUST-3 P1b (`custom-relay` + `harness = "codex-cli"`), and
+        // Suggestion #6 (`ro-no-max` + unapproved `model`) all return HTTP 400!
+        for endpoint in ["/v1/dispatch", "/v1/tasks"] {
+            for bad_body in [
+                serde_json::json!({
+                    "task": "ping",
+                    "profile": "ro-no-max",
+                    "sandbox": "write"
+                }),
+                serde_json::json!({
+                    "task": "ping",
+                    "profile": "ro-no-max",
+                    "sandbox": "full"
+                }),
+                serde_json::json!({
+                    "task": "ping",
+                    "profile": "ro-max-write",
+                    "sandbox": "full"
+                }),
+                serde_json::json!({
+                    "task": "ping",
+                    "profile": "custom-relay",
+                    "harness": "codex-cli"
+                }),
+                serde_json::json!({
+                    "task": "ping",
+                    "profile": "ro-no-max",
+                    "model": "unapproved-expensive-model"
+                }),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::post(endpoint)
+                            .header("host", "127.0.0.1:9721")
+                            .header("authorization", format!("Bearer {API_TOKEN}"))
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(bad_body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{endpoint} must reject {bad_body} with 400"
+                );
+            }
+        }
+        assert!(supervisor.list_rest_tasks().await.unwrap().is_empty());
     }
 }
 

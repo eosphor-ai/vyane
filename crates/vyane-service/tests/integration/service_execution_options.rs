@@ -1595,10 +1595,9 @@ async fn trusted_named_profile_explicit_harness_and_monotonic_sandbox_ceiling_in
         "expected explicit-only exclusion error, got: {auto_err:#}"
     );
 
-    // 3. CP-PF-3: `--profile trusted-agy --harness cursor-cli` without CLI
-    // `allow_explicit_harnesses` revokes the profile grant and fails closed
-    // (`ErrorKind::Unsupported` / explicit-only assembler refusal).
-    let switch_outcome = service
+    // 3. CP-PF-3 + MUST-3: `--profile trusted-agy --harness cursor-cli` on the
+    // service boundary fails closed up front (`ErrorKind::Unsupported`).
+    let switch_err = service
         .dispatch(
             DispatchParams {
                 task: "summarize code".into(),
@@ -1610,15 +1609,168 @@ async fn trusted_named_profile_explicit_harness_and_monotonic_sandbox_ceiling_in
             CancellationToken::new(),
         )
         .await
-        .unwrap();
-    assert_eq!(switch_outcome.record.status, RunStatus::Error);
-    assert!(
-        switch_outcome
-            .record
-            .error
-            .as_deref()
-            .is_some_and(|msg| msg.contains("CLI harness is not supported by this assembler")),
-        "expected explicit-only refusal after harness switch, got: {:?}",
-        switch_outcome.record.error
+        .expect_err("switching profile onto another CLI harness must fail closed");
+    assert_eq!(
+        switch_err.downcast_ref::<VyaneError>().map(|e| e.kind),
+        Some(ErrorKind::Unsupported),
+        "expected Unsupported refusal after harness switch, got: {switch_err:#}"
+    );
+}
+
+#[tokio::test]
+async fn must_2_m5_must_3_p1_p1b_and_suggestion_6_service_guards() {
+    let data = tempfile::tempdir().unwrap();
+    let profiles = profile_map(vec![
+        (
+            "ro-implicit-cap",
+            ProfilePatch {
+                provider: Some("local".into()),
+                protocol_is_cli: true,
+                harness: Some("opencode".into()),
+                model: Some(ModelId::new("oc-default")),
+                sandbox: Some(Sandbox::ReadOnly),
+                allow_explicit_harness: Some(true),
+                ..Default::default()
+            },
+        ),
+        (
+            "ro-burst-write",
+            ProfilePatch {
+                provider: Some("local".into()),
+                protocol_is_cli: true,
+                harness: Some("opencode".into()),
+                model: Some(ModelId::new("oc-default")),
+                models: Some(vec![ModelId::new("oc-default"), ModelId::new("oc-alt")]),
+                sandbox: Some(Sandbox::ReadOnly),
+                max_sandbox: Some(Sandbox::Write),
+                allow_explicit_harness: Some(true),
+                ..Default::default()
+            },
+        ),
+        (
+            "http-relay",
+            ProfilePatch {
+                provider: Some(PROVIDER_NAME.into()),
+                protocol: Some(Protocol::OpenaiChat),
+                harness: Some("none".into()),
+                model: Some(ModelId::new(MODEL_NAME)),
+                ..Default::default()
+            },
+        ),
+    ]);
+
+    // Deliberately leave `harness_permission_ceilings` EMPTY (host ceiling = Full)
+    // so profile-level `sandbox` ceiling (MUST-2) and `max_sandbox` ceiling (M5)
+    // are tested in isolation without a host read-only ceiling masking them!
+    let config = loaded_config(profiles);
+    let service =
+        VyaneService::from_loaded_with_paths(config, StoragePaths::from_data_dir(data.path()))
+            .unwrap();
+    let scoped = service.scope(OwnerContext::single_user_local());
+
+    // MUST-2: `sandbox = "read-only"` without `max_sandbox` caps requests at ReadOnly.
+    for escalated in [Sandbox::Write, Sandbox::Full] {
+        let err = scoped
+            .plan_and_validate_dispatch_admission(&DispatchParams {
+                task: "escalate".into(),
+                target: "profile:ro-implicit-cap".into(),
+                sandbox: Some(escalated),
+                ..Default::default()
+            })
+            .expect_err("request exceeding profile sandbox=read-only must fail closed");
+        assert_eq!(
+            err.downcast_ref::<VyaneError>().map(|e| e.kind),
+            Some(ErrorKind::Config),
+            "{escalated}: {err:#}"
+        );
+    }
+
+    // M5 killer: `sandbox = "read-only"` + `max_sandbox = "write"` admits `Write`
+    // at the profile-ceiling layer (Note: `validate_harness_sandbox` runs without
+    // opening `PinnedWorkdir`), while `Full` MUST fail closed with `ErrorKind::Config`!
+    let (write_task, _) = scoped
+        .plan_and_validate_dispatch_admission(&DispatchParams {
+            task: "allowed burst write".into(),
+            target: "profile:ro-burst-write".into(),
+            sandbox: Some(Sandbox::Write),
+            ..Default::default()
+        })
+        .expect("sandbox=write within max_sandbox=write must pass admission");
+    assert_eq!(write_task.sandbox, Sandbox::Write);
+
+    let full_err = scoped
+        .plan_and_validate_dispatch_admission(&DispatchParams {
+            task: "forbidden full".into(),
+            target: "profile:ro-burst-write".into(),
+            sandbox: Some(Sandbox::Full),
+            ..Default::default()
+        })
+        .expect_err("sandbox=full exceeding max_sandbox=write must fail closed (kills M5)");
+    assert_eq!(
+        full_err.downcast_ref::<VyaneError>().map(|e| e.kind),
+        Some(ErrorKind::Config),
+        "{full_err:#}"
+    );
+
+    // MUST-3 (Probe P1): Empty selector + builtin `claude-code` / `codex-cli` must fail closed!
+    for builtin in ["claude-code", "codex-cli"] {
+        let p1_err = scoped
+            .plan_and_validate_dispatch_admission(&DispatchParams {
+                task: "probe p1".into(),
+                target: String::new(),
+                harness: Some(builtin.into()),
+                model: Some("any-model-x".into()),
+                ..Default::default()
+            })
+            .expect_err(
+                "zero-config builtin harness synthesis must fail closed on remote boundary",
+            );
+        assert!(
+            p1_err.downcast_ref::<VyaneError>().is_some(),
+            "{builtin}: {p1_err:#}"
+        );
+    }
+
+    // MUST-3 (Probe P1b): Pure HTTP profile + `harness = "codex-cli"` must fail closed!
+    let p1b_err = scoped
+        .plan_and_validate_dispatch_admission(&DispatchParams {
+            task: "probe p1b".into(),
+            target: "profile:http-relay".into(),
+            harness: Some("codex-cli".into()),
+            ..Default::default()
+        })
+        .expect_err("rewriting an HTTP profile onto a CLI harness must fail closed");
+    assert_eq!(
+        p1b_err.downcast_ref::<VyaneError>().map(|e| e.kind),
+        Some(ErrorKind::Unsupported),
+        "{p1b_err:#}"
+    );
+
+    // Suggestion #6: Remote `model` override on `allow_explicit_harness = true` profile
+    // without `allowed_models` permits only the profile's own `model`/`models` entries.
+    let (_, alt_plan) = scoped
+        .plan_and_validate_dispatch_admission(&DispatchParams {
+            task: "listed roster model".into(),
+            target: "profile:ro-burst-write".into(),
+            model: Some("oc-alt".into()),
+            ..Default::default()
+        })
+        .expect("model listed in profile `models` roster must be accepted");
+    assert_eq!(alt_plan.chain[0].target.model.as_str(), "oc-alt");
+
+    let unapproved_model_err = scoped
+        .plan_and_validate_dispatch_admission(&DispatchParams {
+            task: "expensive model swap".into(),
+            target: "profile:ro-burst-write".into(),
+            model: Some("unapproved-frontier-model".into()),
+            ..Default::default()
+        })
+        .expect_err("remote model override outside profile model/models must fail closed");
+    assert_eq!(
+        unapproved_model_err
+            .downcast_ref::<VyaneError>()
+            .map(|e| e.kind),
+        Some(ErrorKind::Config),
+        "{unapproved_model_err:#}"
     );
 }

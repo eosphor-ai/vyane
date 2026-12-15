@@ -29,7 +29,10 @@ use vyane_router::{
 };
 
 use crate::config::LoadedConfig;
-use crate::selector::{RequestTargetOverrides, resolve_dispatch_chain, resolve_target_chain};
+use crate::selector::{
+    DispatchCallerOrigin, RequestTargetOverrides, resolve_dispatch_chain,
+    resolve_dispatch_chain_with_origin, resolve_target_chain,
+};
 
 /// Parameters for routing a task. The task text is the primary input; the rest
 /// are optional signals that can override the inferred complexity.
@@ -193,7 +196,7 @@ pub fn plan_dispatch_with_effort(
 }
 
 /// Plan a dispatch with optional per-request `--harness` / `-m/--model` overrides
-/// and optional explicit effort.
+/// and optional explicit effort under [`DispatchCallerOrigin::RemoteBoundary`].
 pub fn plan_dispatch_with_overrides(
     loaded: &LoadedConfig,
     selector: &str,
@@ -201,6 +204,28 @@ pub fn plan_dispatch_with_overrides(
     task: &mut TaskSpec,
     quota_snapshot: Option<&Path>,
     effort: Option<Effort>,
+) -> Result<DispatchPlan> {
+    plan_dispatch_with_overrides_and_origin(
+        loaded,
+        selector,
+        overrides,
+        task,
+        quota_snapshot,
+        effort,
+        DispatchCallerOrigin::RemoteBoundary,
+    )
+}
+
+/// Plan a dispatch with optional per-request `--harness` / `-m/--model` overrides,
+/// optional explicit effort, and an explicit [`DispatchCallerOrigin`].
+pub fn plan_dispatch_with_overrides_and_origin(
+    loaded: &LoadedConfig,
+    selector: &str,
+    overrides: &RequestTargetOverrides,
+    task: &mut TaskSpec,
+    quota_snapshot: Option<&Path>,
+    effort: Option<Effort>,
+    origin: DispatchCallerOrigin,
 ) -> Result<DispatchPlan> {
     if selector.eq_ignore_ascii_case("auto") {
         if overrides.harness.is_some() || overrides.model.is_some() {
@@ -211,7 +236,7 @@ pub fn plan_dispatch_with_overrides(
         }
         return plan_dispatch_with_effort(loaded, selector, task, quota_snapshot, effort);
     }
-    let mut resolved = resolve_dispatch_chain(loaded, selector, overrides)?;
+    let mut resolved = resolve_dispatch_chain_with_origin(loaded, selector, overrides, origin)?;
     if let Some(effort) = effort {
         apply_request_effort(&mut resolved.chain, effort)?;
     }

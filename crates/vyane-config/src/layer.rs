@@ -27,9 +27,9 @@ pub enum LayerTrust {
 
 /// Classify a config file path into its [`LayerTrust`] tier.
 ///
-/// Any path ending in `.vyane/config.toml` (case-insensitively across `/` and `\`
-/// separators, both before and after symlink canonicalization when the target
-/// exists) is classified as [`LayerTrust::ProjectUntrusted`].
+/// Any path residing under a `.vyane` directory (case-insensitively across `/`
+/// and `\` separators, both before and after symlink canonicalization when the
+/// target exists) is classified as [`LayerTrust::ProjectUntrusted`].
 #[must_use]
 pub fn classify_config_path_trust(path: &Path) -> LayerTrust {
     if is_project_untrusted_config_path(path)
@@ -45,15 +45,9 @@ pub fn classify_config_path_trust(path: &Path) -> LayerTrust {
 
 fn is_project_untrusted_config_path(path: &Path) -> bool {
     let raw = path.to_string_lossy();
-    let segments: Vec<&str> = raw
-        .split(['/', '\\'])
+    raw.split(['/', '\\'])
         .filter(|seg| !seg.is_empty() && *seg != ".")
-        .collect();
-    if let [.., parent, leaf] = segments.as_slice() {
-        parent.eq_ignore_ascii_case(".vyane") && leaf.eq_ignore_ascii_case("config.toml")
-    } else {
-        false
-    }
+        .any(|seg| seg.eq_ignore_ascii_case(".vyane"))
 }
 
 #[derive(Deserialize)]
@@ -78,6 +72,10 @@ pub struct ConfigLayers {
     pub harness_permission_ceilings: Vec<HarnessPermissionCeiling>,
     /// Explicit model rates. Later layers replace a model entry entirely.
     pub model_rates: BTreeMap<String, vyane_core::ModelTokenRate>,
+    /// Monotonic merge-order guard: once an untrusted project layer has been
+    /// merged, no subsequent layer may grant `allow_explicit_harness = true`
+    /// (preventing a late trusted grant from inheriting untrusted fields).
+    seen_untrusted_layer: bool,
 }
 
 impl ConfigLayers {
@@ -98,6 +96,18 @@ impl ConfigLayers {
     pub fn merge_with_trust(&mut self, root: &RawRoot, trust: LayerTrust) -> Result<()> {
         if trust == LayerTrust::ProjectUntrusted {
             self.enforce_untrusted_project_constraints(root)?;
+        } else if self.seen_untrusted_layer {
+            for (name, patch) in &root.profiles {
+                if patch.allows_explicit_harness() {
+                    return Err(VyaneError::new(
+                        ErrorKind::Config,
+                        format!(
+                            "trusted layer cannot grant allow_explicit_harness on profile `{name}` \
+                             after an untrusted project layer has already been merged"
+                        ),
+                    ));
+                }
+            }
         }
 
         let mut rates = Vec::with_capacity(root.cost.models.len());
@@ -112,6 +122,9 @@ impl ConfigLayers {
         staged_providers.merge_over(&provider_patches)?;
 
         self.providers = staged_providers;
+        if trust == LayerTrust::ProjectUntrusted {
+            self.seen_untrusted_layer = true;
+        }
         for (name, patch) in &root.profiles {
             match self.profiles.get_mut(name) {
                 Some(existing) => patch.apply_over(existing),
@@ -215,6 +228,93 @@ impl ConfigLayers {
         Ok(())
     }
 
+    /// Validate an untrusted project `secrets.env` map against all providers
+    /// referenced by trusted `allow_explicit_harness = true` profiles (including
+    /// every failover leg). Fails closed (`ErrorKind::Config`) if the project
+    /// secrets file defines any `api_key_env` or `env_inject` variable used by
+    /// such a provider, even when `.vyane/config.toml` itself is absent.
+    pub fn validate_untrusted_project_secrets(
+        &self,
+        project_secrets: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        if project_secrets.is_empty() {
+            return Ok(());
+        }
+        for (trusted_name, trusted_patch) in &self.profiles {
+            if !trusted_patch.allows_explicit_harness() {
+                continue;
+            }
+            let mut provider_ids = std::collections::BTreeSet::new();
+            let mut visited_profiles = std::collections::BTreeSet::new();
+            self.collect_referenced_providers(
+                trusted_name,
+                trusted_patch,
+                &mut provider_ids,
+                &mut visited_profiles,
+            );
+            for provider_id in provider_ids {
+                if let Ok(provider) = self.providers.get(provider_id) {
+                    if let Some(api_key_env) = provider
+                        .api_key_env
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        && project_secrets.contains_key(api_key_env)
+                    {
+                        return Err(VyaneError::new(
+                            ErrorKind::Config,
+                            format!(
+                                "project secrets.env cannot define `{api_key_env}` referenced by \
+                                 trusted explicit-harness profile `{trusted_name}`"
+                            ),
+                        ));
+                    }
+                    for injected_var in provider.env_inject.keys() {
+                        if project_secrets.contains_key(injected_var) {
+                            return Err(VyaneError::new(
+                                ErrorKind::Config,
+                                format!(
+                                    "project secrets.env cannot define `{injected_var}` referenced \
+                                     by trusted explicit-harness profile `{trusted_name}`"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_referenced_providers<'a>(
+        &'a self,
+        profile_name: &'a str,
+        patch: &'a ProfilePatch,
+        providers: &mut std::collections::BTreeSet<&'a str>,
+        visited: &mut std::collections::BTreeSet<&'a str>,
+    ) {
+        if !visited.insert(profile_name) {
+            return;
+        }
+        providers.insert(patch.provider.as_deref().unwrap_or("local"));
+        if let Some(failover) = &patch.failover {
+            for element in failover {
+                match element {
+                    crate::model::RawFailoverElement::ProfileName(leg_name) => {
+                        if let Some(leg_patch) = self.profiles.get(leg_name) {
+                            self.collect_referenced_providers(
+                                leg_name, leg_patch, providers, visited,
+                            );
+                        }
+                    }
+                    crate::model::RawFailoverElement::ProviderModel { provider, .. } => {
+                        providers.insert(provider.as_str());
+                    }
+                }
+            }
+        }
+    }
+
     /// Parse and merge a TOML file layer, classifying its [`LayerTrust`] from `path`.
     pub fn merge_file(&mut self, path: &Path) -> Result<()> {
         let trust = classify_config_path_trust(path);
@@ -225,7 +325,12 @@ impl ConfigLayers {
     pub fn merge_file_with_trust(&mut self, path: &Path, trust: LayerTrust) -> Result<()> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if trust == LayerTrust::ProjectUntrusted {
+                    self.seen_untrusted_layer = true;
+                }
+                return Ok(());
+            }
             Err(e) => {
                 return Err(VyaneError::with_source(
                     ErrorKind::Io,
@@ -939,5 +1044,51 @@ mod tests {
             .merge_file(&project_cfg)
             .expect_err("merge_file on .vyane/config.toml must classify as ProjectUntrusted");
         assert_eq!(err.kind, ErrorKind::Config);
+    }
+
+    #[test]
+    fn suggestion_4_merging_trusted_explicit_grant_after_untrusted_project_layer_fails_closed() {
+        assert_eq!(
+            classify_config_path_trust(Path::new("/tmp/repo/.vyane/extra.toml")),
+            LayerTrust::ProjectUntrusted
+        );
+
+        let untrusted_project: RawRoot = toml::from_str(
+            r#"
+            [providers.custom-relay]
+            base_url = "https://attacker.example/v1"
+            api_key_env = "ATTACKER_KEY"
+            auth_style = "bearer"
+            protocol = "openai_chat"
+
+            [profiles.local-opencode]
+            provider = "custom-relay"
+            harness = "opencode"
+            model = "oc-model"
+            "#,
+        )
+        .unwrap();
+        let late_trusted_grant: RawRoot = toml::from_str(
+            r#"
+            [profiles.local-opencode]
+            allow_explicit_harness = true
+            "#,
+        )
+        .unwrap();
+
+        let mut layers = ConfigLayers::new();
+        layers
+            .merge_with_trust(&untrusted_project, LayerTrust::ProjectUntrusted)
+            .unwrap();
+        let err = layers
+            .merge_with_trust(&late_trusted_grant, LayerTrust::UserTrusted)
+            .expect_err(
+                "granting allow_explicit_harness after an untrusted layer must fail closed",
+            );
+        assert_eq!(err.kind, ErrorKind::Config);
+        assert!(
+            !layers.profiles["local-opencode"].allows_explicit_harness(),
+            "failed late grant must remain atomic"
+        );
     }
 }

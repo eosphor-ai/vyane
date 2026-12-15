@@ -242,6 +242,17 @@ impl ResolvedConfig {
             )?;
         }
 
+        let effective_max_sandbox = match (
+            patch.max_sandbox,
+            patch.sandbox,
+            patch.allows_explicit_harness(),
+        ) {
+            (Some(max), _, _) => Some(max),
+            (None, Some(default_sandbox), _) => Some(default_sandbox),
+            (None, None, true) => Some(Sandbox::ReadOnly),
+            (None, None, false) => None,
+        };
+
         Ok(ResolvedProfileTarget {
             bound: BoundTarget {
                 target: Target {
@@ -255,7 +266,7 @@ impl ResolvedConfig {
                 params,
             },
             sandbox: patch.sandbox,
-            max_sandbox: patch.max_sandbox,
+            max_sandbox: effective_max_sandbox,
             allow_explicit_harness: patch.allows_explicit_harness(),
         })
     }
@@ -807,5 +818,49 @@ mod tests {
             .resolve_profile_target_with("locked", &|_| None)
             .expect_err("model outside allowed_models must fail closed");
         assert_eq!(err.kind, ErrorKind::Config);
+    }
+
+    #[test]
+    fn must_2_profile_sandbox_acts_as_ceiling_when_max_sandbox_omitted_and_explicit_defaults_to_readonly()
+     {
+        let config = config_from_toml(
+            r#"
+            [profiles.ro-no-max]
+            harness = "opencode"
+            model = "oc-model"
+            sandbox = "read-only"
+            allow_explicit_harness = true
+
+            [profiles.explicit-bare]
+            harness = "opencode"
+            model = "oc-model"
+            allow_explicit_harness = true
+
+            [profiles.ro-max-write]
+            harness = "opencode"
+            model = "oc-model"
+            sandbox = "read-only"
+            max_sandbox = "write"
+            allow_explicit_harness = true
+            "#,
+        );
+
+        let ro = config
+            .resolve_profile_target_with("ro-no-max", &|_| None)
+            .unwrap();
+        assert_eq!(ro.sandbox, Some(Sandbox::ReadOnly));
+        assert_eq!(ro.max_sandbox, Some(Sandbox::ReadOnly));
+
+        let bare = config
+            .resolve_profile_target_with("explicit-bare", &|_| None)
+            .unwrap();
+        assert_eq!(bare.sandbox, None);
+        assert_eq!(bare.max_sandbox, Some(Sandbox::ReadOnly));
+
+        let burst = config
+            .resolve_profile_target_with("ro-max-write", &|_| None)
+            .unwrap();
+        assert_eq!(burst.sandbox, Some(Sandbox::ReadOnly));
+        assert_eq!(burst.max_sandbox, Some(Sandbox::Write));
     }
 }

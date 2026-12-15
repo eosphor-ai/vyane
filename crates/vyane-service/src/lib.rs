@@ -287,20 +287,23 @@ pub use routing::{
     CallerExclusionPolicy, DispatchPlan, RouteParams, RouteResult, UnsupportedRequestEffort,
     apply_request_effort, effective_caller_exclusions, override_chain_effort, plan_dispatch,
     plan_dispatch_with, plan_dispatch_with_effort, plan_dispatch_with_overrides,
-    replay_recorded_auto_chain, resolve_auto_route_candidate_chains, route_task,
-    route_task_with_exclusions, validate_auto_route_candidates,
+    plan_dispatch_with_overrides_and_origin, replay_recorded_auto_chain,
+    resolve_auto_route_candidate_chains, route_task, route_task_with_exclusions,
+    validate_auto_route_candidates,
 };
 pub use rules::ServiceRulesConfig;
 pub use secret_hook::{RunCredentialOffer, RunSecretError, RunSecretLease};
 pub use selector::{
-    RequestTargetOverrides, ResolvedDispatchChain, harness_backed_provider, resolve_dispatch_chain,
-    resolve_target_chain, split_targets,
+    DispatchCallerOrigin, RequestTargetOverrides, ResolvedDispatchChain, harness_backed_provider,
+    resolve_dispatch_chain, resolve_dispatch_chain_with_origin, resolve_target_chain,
+    split_targets,
 };
 pub use service::{
-    BroadcastParams, DispatchParams, HarnessStreamParams, HistoryFilter, OwnerScopedService,
-    PreparedHarnessDispatch, RUN_VIEW_SCHEMA, RunAttemptOutcomeView, RunAttemptView, RunView,
-    SESSION_VIEW_SCHEMA, ServiceDirectoryLockConfig, ServiceDispatchOptions, SessionNativeState,
-    SessionView, VyaneService,
+    AdjudicatedDispatchPlan, BroadcastParams, DispatchParams, HarnessStreamParams, HistoryFilter,
+    OwnerScopedService, PreparedHarnessDispatch, RUN_VIEW_SCHEMA, RunAttemptOutcomeView,
+    RunAttemptView, RunView, SESSION_VIEW_SCHEMA, ServiceDirectoryLockConfig,
+    ServiceDispatchOptions, SessionNativeState, SessionView, VyaneService,
+    adjudicate_dispatch_plan,
 };
 pub use task::{
     MAX_LABEL_KEY_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, MAX_LABELS_TOTAL_BYTES,
