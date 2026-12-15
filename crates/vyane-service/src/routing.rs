@@ -22,14 +22,17 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use vyane_config::caller_exclusion::{CallerEndpointConfig, effective_exclusions};
 use vyane_config::{RawFailoverElement, ResolvedConfig};
-use vyane_core::{BoundTarget, Effort, EffortSupport, TaskSpec};
+use vyane_core::{BoundTarget, Effort, EffortSupport, Sandbox, TaskSpec, VyaneError};
 use vyane_router::{
     ComplexitySignals, RouteDecision, RouteEffort, RoutePreferenceTable, RouteTargetPreference,
     effort_for_tier,
 };
 
 use crate::config::LoadedConfig;
-use crate::selector::resolve_target_chain;
+use crate::selector::{
+    DispatchCallerOrigin, RequestTargetOverrides, resolve_dispatch_chain,
+    resolve_dispatch_chain_with_origin,
+};
 
 /// Parameters for routing a task. The task text is the primary input; the rest
 /// are optional signals that can override the inferred complexity.
@@ -95,6 +98,9 @@ pub struct DispatchPlan {
     pub selector: String,
     pub chain: Vec<BoundTarget>,
     pub route: Option<RouteResult>,
+    pub profile_default_sandbox: Option<Sandbox>,
+    pub profile_max_sandbox: Option<Sandbox>,
+    pub profile_admits_explicit_harness: bool,
 }
 
 /// Resolve an explicit selector or execute the complete auto-routing path.
@@ -121,10 +127,15 @@ pub fn plan_dispatch_with(
     quota_snapshot: Option<&Path>,
 ) -> Result<DispatchPlan> {
     if !selector.eq_ignore_ascii_case("auto") {
+        let resolved =
+            resolve_dispatch_chain(loaded, selector, &RequestTargetOverrides::default())?;
         return Ok(DispatchPlan {
-            selector: selector.to_string(),
-            chain: resolve_target_chain(loaded, selector)?,
+            selector: resolved.selector,
+            chain: resolved.chain,
             route: None,
+            profile_default_sandbox: resolved.profile_default_sandbox,
+            profile_max_sandbox: resolved.profile_max_sandbox,
+            profile_admits_explicit_harness: resolved.profile_admits_explicit_harness,
         });
     }
 
@@ -132,8 +143,9 @@ pub fn plan_dispatch_with(
     route_params.quota_snapshot = quota_snapshot.map(Path::to_path_buf);
     let allow_frontier = route_params.allow_frontier;
     let route = route_task(&loaded.config, route_params)?;
-    let chain = resolve_target_chain(loaded, &route.profile)?;
-    let mut chain = guard_route_chain(loaded, &route.profile, chain, allow_frontier)?;
+    let resolved =
+        resolve_dispatch_chain(loaded, &route.profile, &RequestTargetOverrides::default())?;
+    let mut chain = guard_route_chain(loaded, &route.profile, resolved.chain, allow_frontier)?;
     apply_route_effort(&mut chain, &route.decision);
     record_route_labels(task, &route, &chain);
 
@@ -141,6 +153,9 @@ pub fn plan_dispatch_with(
         selector: route.profile.clone(),
         chain,
         route: Some(route),
+        profile_default_sandbox: resolved.profile_default_sandbox,
+        profile_max_sandbox: resolved.profile_max_sandbox,
+        profile_admits_explicit_harness: false,
     })
 }
 
@@ -178,6 +193,61 @@ pub fn plan_dispatch_with_effort(
     let mut plan = plan_dispatch_with(loaded, selector, task, quota_snapshot)?;
     apply_request_effort(&mut plan.chain, effort)?;
     Ok(plan)
+}
+
+/// Plan a dispatch with optional per-request `--harness` / `-m/--model` overrides
+/// and optional explicit effort under [`DispatchCallerOrigin::RemoteBoundary`].
+pub fn plan_dispatch_with_overrides(
+    loaded: &LoadedConfig,
+    selector: &str,
+    overrides: &RequestTargetOverrides,
+    task: &mut TaskSpec,
+    quota_snapshot: Option<&Path>,
+    effort: Option<Effort>,
+) -> Result<DispatchPlan> {
+    plan_dispatch_with_overrides_and_origin(
+        loaded,
+        selector,
+        overrides,
+        task,
+        quota_snapshot,
+        effort,
+        DispatchCallerOrigin::RemoteBoundary,
+    )
+}
+
+/// Plan a dispatch with optional per-request `--harness` / `-m/--model` overrides,
+/// optional explicit effort, and an explicit [`DispatchCallerOrigin`].
+pub fn plan_dispatch_with_overrides_and_origin(
+    loaded: &LoadedConfig,
+    selector: &str,
+    overrides: &RequestTargetOverrides,
+    task: &mut TaskSpec,
+    quota_snapshot: Option<&Path>,
+    effort: Option<Effort>,
+    origin: DispatchCallerOrigin,
+) -> Result<DispatchPlan> {
+    if selector.eq_ignore_ascii_case("auto") {
+        if overrides.harness.is_some() || overrides.model.is_some() {
+            return Err(VyaneError::config(
+                "automatic routing (`auto`) cannot be combined with explicit `harness` or `model` overrides",
+            )
+            .into());
+        }
+        return plan_dispatch_with_effort(loaded, selector, task, quota_snapshot, effort);
+    }
+    let mut resolved = resolve_dispatch_chain_with_origin(loaded, selector, overrides, origin)?;
+    if let Some(effort) = effort {
+        apply_request_effort(&mut resolved.chain, effort)?;
+    }
+    Ok(DispatchPlan {
+        selector: resolved.selector,
+        chain: resolved.chain,
+        route: None,
+        profile_default_sandbox: resolved.profile_default_sandbox,
+        profile_max_sandbox: resolved.profile_max_sandbox,
+        profile_admits_explicit_harness: resolved.profile_admits_explicit_harness,
+    })
 }
 
 /// An explicit per-request effort that the single named CLI harness target
@@ -726,15 +796,12 @@ pub fn validate_auto_route_candidates(
     resolve_auto_route_candidate_chains(loaded, labels).map(|_| ())
 }
 
-/// Resolve every target chain that a deferred `auto` selector may choose.
-///
-/// The returned chains have passed the same candidate and frontier guards as
-/// [`validate_auto_route_candidates`]. Callers can apply execution admission
-/// that depends on the eventual transport without selecting one candidate.
-pub fn resolve_auto_route_candidate_chains(
+/// Resolve every candidate [`DispatchPlan`] (preserving profile `sandbox` and
+/// monotonic `max_sandbox` ceilings) that a deferred `auto` selector may choose.
+pub fn resolve_auto_route_candidate_plans(
     loaded: &LoadedConfig,
     labels: &BTreeMap<String, String>,
-) -> Result<Vec<Vec<BoundTarget>>> {
+) -> Result<Vec<DispatchPlan>> {
     let params = route_params_from_labels(String::new(), labels)?;
     validate_route_param_values(&loaded.config, &params)?;
     let mut names = if params.candidate_profiles.is_empty() {
@@ -761,7 +828,7 @@ pub fn resolve_auto_route_candidate_chains(
     if names.is_empty() {
         bail!("no eligible profiles remain for deferred auto routing");
     }
-    let mut chains = Vec::with_capacity(names.len());
+    let mut plans = Vec::with_capacity(names.len());
     for name in names {
         let patch = loaded
             .config
@@ -771,13 +838,63 @@ pub fn resolve_auto_route_candidate_chains(
         if patch.provider.is_none() {
             bail!("routing candidate profile `{name}` does not name a provider");
         }
-        let chain = resolve_target_chain(loaded, &name)
+        let resolved = resolve_dispatch_chain(loaded, &name, &RequestTargetOverrides::default())
             .map_err(|error| anyhow::anyhow!("routing candidate `{name}`: {error:#}"))?;
-        let chain = guard_route_chain(loaded, &name, chain, params.allow_frontier)
+        let chain = guard_route_chain(loaded, &name, resolved.chain, params.allow_frontier)
             .map_err(|error| anyhow::anyhow!("routing candidate `{name}`: {error:#}"))?;
-        chains.push(chain);
+        plans.push(DispatchPlan {
+            selector: name,
+            chain,
+            route: None,
+            profile_default_sandbox: resolved.profile_default_sandbox,
+            profile_max_sandbox: resolved.profile_max_sandbox,
+            profile_admits_explicit_harness: false,
+        });
     }
-    Ok(chains)
+    Ok(plans)
+}
+
+/// Resolve every target chain that a deferred `auto` selector may choose.
+///
+/// The returned chains have passed the same candidate and frontier guards as
+/// [`validate_auto_route_candidates`]. Callers can apply execution admission
+/// that depends on the eventual transport without selecting one candidate.
+pub fn resolve_auto_route_candidate_chains(
+    loaded: &LoadedConfig,
+    labels: &BTreeMap<String, String>,
+) -> Result<Vec<Vec<BoundTarget>>> {
+    resolve_auto_route_candidate_plans(loaded, labels)
+        .map(|plans| plans.into_iter().map(|plan| plan.chain).collect())
+}
+
+/// Reconstruct a parent-frozen auto route [`DispatchPlan`] (including the
+/// selected profile's current `sandbox` and monotonic `max_sandbox` ceilings)
+/// without making a new route decision.
+pub fn replay_recorded_auto_plan(
+    loaded: &LoadedConfig,
+    profile: &str,
+    labels: &BTreeMap<String, String>,
+) -> Result<DispatchPlan> {
+    if labels.get("routing.mode").map(String::as_str) != Some("auto") {
+        bail!("recorded auto route is missing routing.mode=auto");
+    }
+    let params = route_params_from_labels(String::new(), labels)?;
+    let resolved = resolve_dispatch_chain(loaded, profile, &RequestTargetOverrides::default())?;
+    let mut chain = guard_route_chain(loaded, profile, resolved.chain, params.allow_frontier)?;
+    let effort = params
+        .explicit_effort
+        .ok_or_else(|| anyhow::anyhow!("recorded auto route is missing routing.effort"))?;
+    for bound in &mut chain {
+        bound.params.effort = Some(effort);
+    }
+    Ok(DispatchPlan {
+        selector: profile.to_owned(),
+        chain,
+        route: None,
+        profile_default_sandbox: resolved.profile_default_sandbox,
+        profile_max_sandbox: resolved.profile_max_sandbox,
+        profile_admits_explicit_harness: false,
+    })
 }
 
 /// Reconstruct a parent-frozen auto route without making a new route decision.
@@ -789,19 +906,7 @@ pub fn replay_recorded_auto_chain(
     profile: &str,
     labels: &BTreeMap<String, String>,
 ) -> Result<Vec<BoundTarget>> {
-    if labels.get("routing.mode").map(String::as_str) != Some("auto") {
-        bail!("recorded auto route is missing routing.mode=auto");
-    }
-    let params = route_params_from_labels(String::new(), labels)?;
-    let chain = resolve_target_chain(loaded, profile)?;
-    let mut chain = guard_route_chain(loaded, profile, chain, params.allow_frontier)?;
-    let effort = params
-        .explicit_effort
-        .ok_or_else(|| anyhow::anyhow!("recorded auto route is missing routing.effort"))?;
-    for bound in &mut chain {
-        bound.params.effort = Some(effort);
-    }
-    Ok(chain)
+    replay_recorded_auto_plan(loaded, profile, labels).map(|plan| plan.chain)
 }
 
 /// Enforce the explicit-only harness guard (always) and the frontier guard
@@ -1110,6 +1215,7 @@ fn reject_route_control_chars(value: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resolve_target_chain;
     use vyane_config::{GenParamsPatch, ProfilePatch};
     use vyane_core::{AdapterTransport, GenParams, ModelId, Protocol, ProviderId, Target};
 

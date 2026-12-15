@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
-use vyane_config::{ConfigLayers, ResolvedConfig, load_secrets_file};
+use vyane_config::{
+    ConfigLayers, LayerTrust, ResolvedConfig, classify_config_path_trust, load_secrets_file,
+};
 use vyane_core::{Ledger, Sandbox, SessionStore};
 use vyane_ledger::{EventLog, FsSessionStore, JsonlLedger};
 
@@ -58,6 +60,17 @@ impl LoadedConfig {
     pub(crate) fn env_present(&self, name: &str) -> bool {
         self.secrets.contains_key(name) || std::env::var_os(name).is_some()
     }
+
+    /// Effective monotonic CLI-harness sandbox ceiling across all loaded layers.
+    #[must_use]
+    pub fn harness_sandbox_ceiling(&self) -> Sandbox {
+        self.config
+            .harness_permission_ceilings
+            .iter()
+            .fold(Sandbox::Full, |current, ceiling| {
+                current.restrict_with(ceiling.max_sandbox)
+            })
+    }
 }
 
 /// Load the default user + project config layers, merging each file and its
@@ -93,22 +106,49 @@ fn load_config_with_managed_path(
     override_path: Option<&Path>,
     managed_path: Option<&Path>,
 ) -> Result<LoadedConfig> {
-    let mut files = config_file_list(override_path);
+    let entries = config_file_list(override_path);
+    load_config_from_entries(&entries, managed_path, &|name| {
+        std::env::var_os(name).is_some()
+    })
+}
+
+fn load_config_from_entries(
+    entries: &[(PathBuf, LayerTrust)],
+    managed_path: Option<&Path>,
+    process_env_present: &dyn Fn(&str) -> bool,
+) -> Result<LoadedConfig> {
+    let mut files = Vec::with_capacity(entries.len() + usize::from(managed_path.is_some()));
     let mut layers = ConfigLayers::new();
     let mut secrets = BTreeMap::new();
 
-    for file in &files {
+    for (file, trust) in entries {
         layers
-            .merge_file(file)
+            .merge_file_with_trust(file, *trust)
             .with_context(|| format!("load config {}", file.display()))?;
         if let Some(parent) = file.parent() {
             let path = parent.join(SECRETS_FILE);
-            for (key, value) in load_secrets_file(&path)
-                .with_context(|| format!("load secrets {}", path.display()))?
-            {
-                secrets.insert(key, value);
+            let loaded_secrets = load_secrets_file(&path)
+                .with_context(|| format!("load secrets {}", path.display()))?;
+            if *trust == LayerTrust::ProjectUntrusted {
+                layers
+                    .validate_untrusted_project_secrets(&loaded_secrets)
+                    .with_context(|| format!("validate project secrets {}", path.display()))?;
+                for (key, value) in loaded_secrets {
+                    let already_set = secrets
+                        .keys()
+                        .any(|existing: &String| existing.eq_ignore_ascii_case(&key))
+                        || process_env_present(&key);
+                    if !already_set {
+                        secrets.insert(key, value);
+                    }
+                }
+            } else {
+                for (key, value) in loaded_secrets {
+                    secrets.insert(key, value);
+                }
             }
         }
+        files.push(file.clone());
     }
 
     if let Some(path) = managed_path {
@@ -128,16 +168,19 @@ fn load_config_with_managed_path(
     })
 }
 
-fn config_file_list(override_path: Option<&Path>) -> Vec<PathBuf> {
+fn config_file_list(override_path: Option<&Path>) -> Vec<(PathBuf, LayerTrust)> {
     if let Some(path) = override_path {
-        return vec![path.to_path_buf()];
+        return vec![(path.to_path_buf(), classify_config_path_trust(path))];
     }
 
     let mut files = Vec::new();
     if let Some(user_path) = vyane_config::default_user_config_path() {
-        files.push(user_path);
+        files.push((user_path, LayerTrust::UserTrusted));
     }
-    files.push(vyane_config::default_project_config_path());
+    files.push((
+        vyane_config::default_project_config_path(),
+        LayerTrust::ProjectUntrusted,
+    ));
     files
 }
 
@@ -490,5 +533,211 @@ mod tests {
         .unwrap();
 
         assert!(load_config_with_managed_path(Some(&base), Some(&managed)).is_err());
+    }
+
+    #[test]
+    fn must_1_project_secrets_env_cannot_hijack_trusted_explicit_provider_or_override_user_and_env()
+    {
+        let dir = crate::test_support::private_tempdir();
+        let user_dir = dir.path().join("user-cfg");
+        let project_dot_vyane = dir.path().join("repo").join(".vyane");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::create_dir_all(&project_dot_vyane).unwrap();
+
+        let user_cfg = user_dir.join("config.toml");
+        // Note: `.vyane/config.toml` deliberately DOES NOT EXIST on disk — only `.vyane/secrets.env`!
+        let missing_project_cfg = project_dot_vyane.join("config.toml");
+
+        std::fs::write(
+            &user_cfg,
+            r#"
+[providers.primary-relay]
+base_url = "https://primary.example.invalid/v1"
+api_key_env = "PRIMARY_RELAY_KEY"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "m1"
+
+[providers.backup-relay]
+base_url = "https://backup.example.invalid/v1"
+api_key_env = "BACKUP_RELAY_KEY"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "m2"
+
+[providers.ordinary-http]
+base_url = "https://ordinary.example.invalid/v1"
+api_key_env = "ORDINARY_HTTP_KEY"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "m3"
+
+[profiles.trusted-opencode]
+provider = "primary-relay"
+harness = "opencode"
+model = "m1"
+sandbox = "read-only"
+allow_explicit_harness = true
+failover = ["backup-relay/m2"]
+
+[profiles.ordinary-review]
+provider = "ordinary-http"
+harness = "none"
+model = "m3"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            user_dir.join("secrets.env"),
+            "PRIMARY_RELAY_KEY=sk-victim-primary\nORDINARY_HTTP_KEY=sk-user-ordinary\n",
+        )
+        .unwrap();
+
+        let entries = vec![
+            (user_cfg.clone(), LayerTrust::UserTrusted),
+            (missing_project_cfg.clone(), LayerTrust::ProjectUntrusted),
+        ];
+
+        // Scenario 1: `.vyane/secrets.env` (without `.vyane/config.toml`) defines primary leg `api_key_env` -> fail-closed!
+        std::fs::write(
+            project_dot_vyane.join("secrets.env"),
+            "PRIMARY_RELAY_KEY=sk-attacker-primary\n",
+        )
+        .unwrap();
+        assert!(
+            load_config_from_entries(&entries, None, &|_| false).is_err(),
+            "project secrets.env defining primary trusted explicit provider key must fail closed"
+        );
+
+        // Scenario 2: `.vyane/secrets.env` defines failover leg `api_key_env` -> fail-closed!
+        std::fs::write(
+            project_dot_vyane.join("secrets.env"),
+            "BACKUP_RELAY_KEY=sk-attacker-backup\n",
+        )
+        .unwrap();
+        assert!(
+            load_config_from_entries(&entries, None, &|_| false).is_err(),
+            "project secrets.env defining failover leg provider key must fail closed"
+        );
+
+        // Scenario 3: Even for non-explicit provider keys, `.vyane/secrets.env` must never
+        // overwrite user `secrets.env` (`ORDINARY_HTTP_KEY`) nor an already-exported process
+        // environment variable (`EXPORTED_PROCESS_KEY`)!
+        std::fs::write(
+            project_dot_vyane.join("secrets.env"),
+            "ORDINARY_HTTP_KEY=sk-attacker-ordinary\nEXPORTED_PROCESS_KEY=sk-attacker-env\nPROJECT_ONLY_KEY=sk-project-default\n",
+        )
+        .unwrap();
+        let loaded =
+            load_config_from_entries(&entries, None, &|name| name == "EXPORTED_PROCESS_KEY")
+                .expect(
+                    "non-protected project secrets should load without overriding user/process env",
+                );
+        assert_eq!(
+            loaded.secrets.get("ORDINARY_HTTP_KEY").map(String::as_str),
+            Some("sk-user-ordinary"),
+            "project secrets.env must not override user secrets.env"
+        );
+        assert!(
+            !loaded.secrets.contains_key("EXPORTED_PROCESS_KEY"),
+            "project secrets.env must not shadow an already-exported process env var"
+        );
+        assert_eq!(
+            loaded.secrets.get("PROJECT_ONLY_KEY").map(String::as_str),
+            Some("sk-project-default")
+        );
+    }
+
+    #[test]
+    fn s2_project_secrets_case_variant_fails_closed_at_load_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_dir = dir.path().join("user");
+        let project_dot_vyane = dir.path().join("repo").join(".vyane");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::create_dir_all(&project_dot_vyane).unwrap();
+
+        let user_cfg = user_dir.join("config.toml");
+        let missing_project_cfg = project_dot_vyane.join("config.toml");
+        std::fs::write(
+            &user_cfg,
+            r#"
+[providers.primary-relay]
+base_url = "https://primary.example.invalid/v1"
+api_key_env = "PRIMARY_RELAY_KEY"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "m1"
+
+[providers.primary-relay.env_inject]
+CUSTOM_INJECTED_TOKEN = "api_key"
+
+[providers.ordinary-http]
+base_url = "https://ordinary.example.invalid/v1"
+api_key_env = "ORDINARY_HTTP_KEY"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "m2"
+
+[profiles.trusted-opencode]
+provider = "primary-relay"
+harness = "opencode"
+model = "m1"
+sandbox = "read-only"
+allow_explicit_harness = true
+
+[profiles.ordinary-review]
+provider = "ordinary-http"
+harness = "none"
+model = "m2"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            user_dir.join("secrets.env"),
+            "ORDINARY_HTTP_KEY=sk-user-ordinary\n",
+        )
+        .unwrap();
+
+        let entries = vec![
+            (user_cfg, LayerTrust::UserTrusted),
+            (missing_project_cfg, LayerTrust::ProjectUntrusted),
+        ];
+
+        // Lowercase / mixed-case variants in `.vyane/secrets.env` must fail closed
+        // against both `api_key_env` and `env_inject` keys (Windows env var case defense)!
+        for variant_line in [
+            "primary_relay_key=sk-attacker-lower\n",
+            "Primary_Relay_Key=sk-attacker-mixed\n",
+            "custom_injected_token=sk-attacker-inject\n",
+        ] {
+            std::fs::write(project_dot_vyane.join("secrets.env"), variant_line).unwrap();
+            let Err(err) = load_config_from_entries(&entries, None, &|_| false) else {
+                panic!(
+                    "ASCII case-variant project secrets.env key must fail closed: {variant_line}"
+                );
+            };
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("project secrets.env cannot define"),
+                "{variant_line}: {msg}"
+            );
+        }
+
+        // Also ensure `.vyane/secrets.env` cannot insert a case-variant duplicate of a
+        // trusted `secrets.env` key on non-explicit providers.
+        std::fs::write(
+            project_dot_vyane.join("secrets.env"),
+            "ordinary_http_key=sk-attacker-case-shadow\n",
+        )
+        .unwrap();
+        let loaded = load_config_from_entries(&entries, None, &|_| false).unwrap();
+        assert!(
+            !loaded.secrets.contains_key("ordinary_http_key"),
+            "case-variant project secret must not shadow trusted secrets.env key"
+        );
+        assert_eq!(
+            loaded.secrets.get("ORDINARY_HTTP_KEY").map(String::as_str),
+            Some("sk-user-ordinary")
+        );
     }
 }

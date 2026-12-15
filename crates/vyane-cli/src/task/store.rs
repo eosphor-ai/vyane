@@ -158,6 +158,10 @@ pub struct JobSpec {
     pub task: String,
     pub target: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workdir: Option<PathBuf>,
     pub sandbox: SandboxSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -276,11 +280,11 @@ impl TargetSnapshot {
             .map(|policy| {
                 let mut allow = policy.allow;
                 allow.sort();
-                let source_mapping = config
-                    .providers
-                    .get(bound.target.provider.as_str())?
-                    .env_inject
-                    .clone();
+                let source_mapping = match config.providers.get(bound.target.provider.as_str()) {
+                    Ok(provider) => provider.env_inject.clone(),
+                    Err(_) if bound.target.provider.as_str() == "local" => Default::default(),
+                    Err(err) => return Err(err.into()),
+                };
                 serde_json::to_vec(&(policy.mode, allow, source_mapping))
                     .context("serialize harness env-policy shape")
                     .map(|bytes| sha256_hex(&bytes))
@@ -844,6 +848,8 @@ mod tests {
             run_id: run_id.into(),
             task: "do it".into(),
             target: "review".into(),
+            harness: None,
+            model: None,
             workdir: Some(PathBuf::from("/tmp/work")),
             sandbox: SandboxSpec::Write,
             system: Some("be terse".into()),
@@ -1256,6 +1262,8 @@ mod tests {
             run_id: "stalerun".into(),
             task: "never ran".into(),
             target: "review".into(),
+            harness: None,
+            model: None,
             workdir: None,
             sandbox: SandboxSpec::ReadOnly,
             system: None,

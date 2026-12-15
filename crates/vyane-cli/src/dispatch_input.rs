@@ -14,6 +14,7 @@ use std::fmt;
 use std::io::{IsTerminal as _, Read};
 
 use anyhow::{Result, anyhow};
+use vyane_service::RequestTargetOverrides;
 
 use crate::app::LoadedConfig;
 
@@ -102,19 +103,31 @@ pub(crate) enum TargetSelection {
     },
     /// `--profile NAME`.
     Profile(String),
+    /// Standalone `--harness HARNESS [--model M]` without `--target`/`--provider`/`--profile`.
+    HarnessOnly,
 }
 
 impl TargetSelection {
-    /// Build the selection from the parsed flags, rejecting empty values and a
-    /// provider id that cannot form a `provider/model` selector.
+    /// Build the selection and per-request `--harness` / `--model` overrides
+    /// from the parsed CLI flags.
     pub(crate) fn from_flags(
         target: Option<&str>,
         provider: Option<&str>,
         model: Option<&str>,
         profile: Option<&str>,
-    ) -> Result<Self> {
+        harness: Option<&str>,
+    ) -> Result<(Self, RequestTargetOverrides)> {
+        if harness.is_some_and(|h| h.trim().is_empty()) {
+            return Err(anyhow!("--harness must not be empty"));
+        }
         match (target, provider, profile) {
-            (Some(target), None, None) if model.is_none() => Ok(Self::Target(target.to_owned())),
+            (Some(target), None, None) if model.is_none() => Ok((
+                Self::Target(target.to_owned()),
+                RequestTargetOverrides {
+                    harness: harness.map(str::to_owned),
+                    model: None,
+                },
+            )),
             (None, Some(provider), None) => {
                 if provider.trim().is_empty() {
                     return Err(anyhow!("--provider must not be empty"));
@@ -127,19 +140,46 @@ impl TargetSelection {
                 if model.is_some_and(|model| model.trim().is_empty()) {
                     return Err(anyhow!("--model must not be empty"));
                 }
-                Ok(Self::Provider {
-                    provider: provider.to_owned(),
-                    model: model.map(str::to_owned),
-                })
+                Ok((
+                    Self::Provider {
+                        provider: provider.to_owned(),
+                        model: model.map(str::to_owned),
+                    },
+                    RequestTargetOverrides {
+                        harness: harness.map(str::to_owned),
+                        model: None,
+                    },
+                ))
             }
-            (None, None, Some(profile)) if model.is_none() => {
+            (None, None, Some(profile)) => {
                 if profile.trim().is_empty() {
                     return Err(anyhow!("--profile must not be empty"));
                 }
-                Ok(Self::Profile(profile.to_owned()))
+                if model.is_some_and(|model| model.trim().is_empty()) {
+                    return Err(anyhow!("--model must not be empty"));
+                }
+                Ok((
+                    Self::Profile(profile.to_owned()),
+                    RequestTargetOverrides {
+                        harness: harness.map(str::to_owned),
+                        model: model.map(str::to_owned),
+                    },
+                ))
+            }
+            (None, None, None) if harness.is_some() => {
+                if model.is_some_and(|model| model.trim().is_empty()) {
+                    return Err(anyhow!("--model must not be empty"));
+                }
+                Ok((
+                    Self::HarnessOnly,
+                    RequestTargetOverrides {
+                        harness: harness.map(str::to_owned),
+                        model: model.map(str::to_owned),
+                    },
+                ))
             }
             _ => Err(anyhow!(
-                "pass exactly one of --target, --provider (with optional --model) or --profile"
+                "pass one of --target, --provider, --profile, or --harness"
             )),
         }
     }
@@ -154,23 +194,16 @@ impl TargetSelection {
                 provider,
                 model: None,
             } => provider.eq_ignore_ascii_case("auto"),
-            Self::Provider { .. } | Self::Profile(_) => false,
+            Self::Provider { .. } | Self::Profile(_) | Self::HarnessOnly => false,
         }
     }
 
     /// The selector string `--target` would carry for this selection.
-    ///
-    /// `--provider P --model M` is `P/M`; `--provider P` alone uses P's
-    /// configured `default_model`, or `target:P/` (the CLI harness's own
-    /// default model) when P has none and no HTTP endpoint; `--provider auto`
-    /// is `auto`; `--profile N` is `profile:N`. A provider id that starts with
-    /// a reserved selector prefix uses the `target:` escape so it is never
-    /// read as a profile. Whether `P/M` runs through a CLI harness is decided
-    /// by [`vyane_service::resolve_target_chain`].
     pub(crate) fn selector(&self, loaded: &LoadedConfig) -> Result<String> {
         match self {
             Self::Target(target) => Ok(target.clone()),
             Self::Profile(profile) => Ok(format!("profile:{profile}")),
+            Self::HarnessOnly => Ok(String::new()),
             Self::Provider {
                 provider,
                 model: Some(model),
@@ -339,12 +372,14 @@ mod tests {
     fn invalid_sugar_values_are_input_errors() {
         for (provider, model) in [("", None), ("a/b", None), ("relay", Some(" "))] {
             assert!(
-                TargetSelection::from_flags(None, Some(provider), model, None).is_err(),
+                TargetSelection::from_flags(None, Some(provider), model, None, None).is_err(),
                 "{provider:?} {model:?}"
             );
         }
-        assert!(TargetSelection::from_flags(None, None, None, Some("")).is_err());
-        assert!(TargetSelection::from_flags(None, None, None, None).is_err());
+        assert!(TargetSelection::from_flags(None, None, None, Some(""), None).is_err());
+        assert!(TargetSelection::from_flags(None, None, None, None, None).is_err());
+        assert!(TargetSelection::from_flags(None, None, Some(" "), Some("p"), None).is_err());
+        assert!(TargetSelection::from_flags(None, None, None, Some("p"), Some(" ")).is_err());
     }
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
@@ -382,13 +417,33 @@ mod tests {
             &["dispatch", "--target", "a", "--profile", "b", "task"],
             &["dispatch", "--target", "a", "-m", "b", "task"],
             &["dispatch", "-p", "a", "--profile", "b", "task"],
-            &["dispatch", "--profile", "a", "-m", "b", "task"],
             &["dispatch", "-m", "b", "task"],
             &["dispatch", "task"],
         ] {
             let error = parse(args).expect_err("must be rejected by the parser");
             assert_eq!(error.exit_code(), 2, "{args:?}");
         }
+
+        // `--profile` now collaborates with `--harness` and `-m/--model`, and
+        // standalone `--harness` is also accepted.
+        let with_overrides = parse(&[
+            "dispatch",
+            "--profile",
+            "review-ro",
+            "--harness",
+            "agy",
+            "-m",
+            "gemini-review",
+            "task",
+        ])
+        .expect("profile + harness + model must parse");
+        let Command::Dispatch(args) = with_overrides.command else {
+            panic!("expected dispatch");
+        };
+        assert_eq!(args.profile.as_deref(), Some("review-ro"));
+        assert_eq!(args.harness.as_deref(), Some("agy"));
+        assert_eq!(args.model.as_deref(), Some("gemini-review"));
+        assert_eq!(args.sandbox, None);
     }
 
     #[test]

@@ -346,14 +346,29 @@ pub struct DispatchArgs {
     #[schemars(length(max = 4194304))]
     pub task: String,
     /// Target selector: a profile name, `provider/model`, or `auto` (at most 4096 bytes).
+    /// Required unless `profile` or `harness` is provided.
+    #[serde(default)]
     #[schemars(length(max = 4096))]
-    pub target: String,
+    pub target: Option<String>,
+    /// Named profile to dispatch against (mutually exclusive with `target`; at most 4096 bytes).
+    #[serde(default)]
+    #[schemars(length(max = 4096))]
+    pub profile: Option<String>,
+    /// Optional execution harness override (`claude-code`, `codex-cli`, `opencode`, `cursor-cli`,
+    /// `grok-build`, `kimi-code`, `codebuddy`, `agy`, or `none` for direct HTTP; at most 4096 bytes).
+    #[serde(default)]
+    #[schemars(length(max = 4096))]
+    pub harness: Option<String>,
+    /// Optional model override (mutually exclusive with a `provider/model` `target`; at most 4096 bytes).
+    #[serde(default)]
+    #[schemars(length(max = 4096))]
+    pub model: Option<String>,
     /// Working directory for harness runs. Ignored by direct-chat targets.
     /// At most 4096 UTF-8 bytes when set.
     #[serde(default)]
     #[schemars(length(max = 4096))]
     pub workdir: Option<String>,
-    /// Sandbox level for harness runs: `read_only` (default), `write`, or `full`.
+    /// Sandbox level for harness runs: `read_only` (default when omitted unless profile sets `sandbox`), `write`, or `full`.
     #[serde(default)]
     pub sandbox: Option<String>,
     /// Optional session id to continue. At most 1024 UTF-8 bytes when set.
@@ -1344,7 +1359,7 @@ impl VyaneMcpServer {
         if let Err(error) = validate_dispatch_inputs(&args) {
             return Ok(error_json(error));
         }
-        let sandbox = match parse_sandbox(args.sandbox.as_deref()) {
+        let sandbox = match parse_optional_sandbox(args.sandbox.as_deref()) {
             Ok(sandbox) => sandbox,
             Err(message) => {
                 return Ok(error_json(SafeToolError::invalid_argument(message)));
@@ -1355,9 +1370,12 @@ impl VyaneMcpServer {
             Err(error) => return Ok(error_json(error)),
         };
         let labels = dispatch_labels(&args);
+        let target = resolve_mcp_dispatch_target(&args);
         let params = DispatchParams {
             task: args.task,
-            target: args.target,
+            target,
+            harness: args.harness,
+            model: args.model,
             workdir: args.workdir.map(Into::into),
             sandbox,
             session: args.session,
@@ -1366,6 +1384,9 @@ impl VyaneMcpServer {
             labels,
             effort,
         };
+        if let Err(error) = self.service.plan_and_validate_dispatch_admission(&params) {
+            return Ok(error_json(classify_service_error(&error)));
+        }
         match self.service.dispatch(params, cancel).await {
             Ok(outcome) => {
                 let payload = DispatchToolOutput {
@@ -2189,6 +2210,21 @@ pub fn parse_sandbox(s: Option<&str>) -> Result<vyane_core::Sandbox, &'static st
     }
 }
 
+fn parse_optional_sandbox(s: Option<&str>) -> Result<Option<vyane_core::Sandbox>, &'static str> {
+    match s {
+        None => Ok(None),
+        Some(raw) => parse_sandbox(Some(raw)).map(Some),
+    }
+}
+
+fn resolve_mcp_dispatch_target(args: &DispatchArgs) -> String {
+    if let Some(profile) = args.profile.as_deref() {
+        format!("profile:{}", profile.trim())
+    } else {
+        args.target.clone().unwrap_or_default()
+    }
+}
+
 /// Parse an explicit history status. Unknown values are rejected rather than
 /// being widened into an unfiltered query.
 /// Uses the shared service parser, so MCP, REST and the CLI accept the same
@@ -2263,7 +2299,31 @@ fn validate_execution_list(
 /// they stand in for. Closed values such as sandbox are checked separately.
 fn validate_dispatch_inputs(args: &DispatchArgs) -> std::result::Result<(), SafeToolError> {
     validate_execution_text(&args.task, MAX_EXECUTION_TASK_BYTES)?;
-    validate_execution_text(&args.target, MAX_EXECUTION_TARGET_BYTES)?;
+    validate_optional_execution_text(args.target.as_deref(), MAX_EXECUTION_TARGET_BYTES)?;
+    validate_optional_execution_text(args.profile.as_deref(), MAX_EXECUTION_TARGET_BYTES)?;
+    validate_optional_execution_text(args.harness.as_deref(), MAX_EXECUTION_TARGET_BYTES)?;
+    validate_optional_execution_text(args.model.as_deref(), MAX_EXECUTION_TARGET_BYTES)?;
+    if args.target.is_some() && args.profile.is_some() {
+        return Err(SafeToolError::invalid_argument(
+            "pass either target or profile, not both",
+        ));
+    }
+    let has_target = args.target.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let has_profile = args
+        .profile
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if args.profile.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        return Err(SafeToolError::invalid_argument("profile must not be empty"));
+    }
+    if args.target.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        return Err(SafeToolError::invalid_argument("target must not be empty"));
+    }
+    if !has_target && !has_profile {
+        return Err(SafeToolError::invalid_argument(
+            "dispatch requires target or profile",
+        ));
+    }
     validate_optional_execution_text(args.workdir.as_deref(), MAX_EXECUTION_WORKDIR_BYTES)?;
     validate_optional_execution_text(args.system.as_deref(), MAX_EXECUTION_SYSTEM_BYTES)?;
     validate_optional_execution_text(args.route_stage.as_deref(), MAX_EXECUTION_TARGET_BYTES)?;
@@ -3683,7 +3743,10 @@ mod tests {
     fn dispatch_base() -> DispatchArgs {
         DispatchArgs {
             task: "hello".into(),
-            target: "default".into(),
+            target: Some("default".into()),
+            profile: None,
+            harness: None,
+            model: None,
             workdir: None,
             sandbox: None,
             session: None,
@@ -3747,7 +3810,7 @@ mod tests {
         assert!(validate_dispatch_inputs(&dispatch_base()).is_ok());
         let mut at_limit = dispatch_base();
         at_limit.task = "x".repeat(MAX_EXECUTION_TASK_BYTES);
-        at_limit.target = "t".repeat(MAX_EXECUTION_TARGET_BYTES);
+        at_limit.target = Some("t".repeat(MAX_EXECUTION_TARGET_BYTES));
         at_limit.workdir = Some("w".repeat(MAX_EXECUTION_WORKDIR_BYTES));
         at_limit.system = Some("s".repeat(MAX_EXECUTION_SYSTEM_BYTES));
         at_limit.route_stage = Some("g".repeat(MAX_EXECUTION_TARGET_BYTES));
@@ -3760,7 +3823,7 @@ mod tests {
         oversize_task.task = "x".repeat(MAX_EXECUTION_TASK_BYTES + 1);
         assert_execution_limit(validate_dispatch_inputs(&oversize_task));
         let mut oversize_target = dispatch_base();
-        oversize_target.target = "t".repeat(MAX_EXECUTION_TARGET_BYTES + 1);
+        oversize_target.target = Some("t".repeat(MAX_EXECUTION_TARGET_BYTES + 1));
         assert_execution_limit(validate_dispatch_inputs(&oversize_target));
         let mut oversize_workdir = dispatch_base();
         oversize_workdir.workdir = Some("w".repeat(MAX_EXECUTION_WORKDIR_BYTES + 1));
@@ -3905,7 +3968,10 @@ mod tests {
         let json = r#"{"task":"hi","target":"default"}"#;
         let args: DispatchArgs = serde_json::from_str(json).unwrap();
         assert_eq!(args.task, "hi");
-        assert_eq!(args.target, "default");
+        assert_eq!(args.target.as_deref(), Some("default"));
+        assert!(args.profile.is_none());
+        assert!(args.harness.is_none());
+        assert!(args.model.is_none());
         assert!(args.workdir.is_none());
         assert!(args.sandbox.is_none());
         assert!(args.session.is_none());
@@ -3952,11 +4018,14 @@ mod tests {
         }"#;
         let args: DispatchArgs = serde_json::from_str(json).unwrap();
         let labels = dispatch_labels(&args);
+        let target = resolve_mcp_dispatch_target(&args);
         let params = DispatchParams {
             task: args.task,
-            target: args.target,
+            target,
+            harness: args.harness,
+            model: args.model,
             workdir: args.workdir.map(Into::into),
-            sandbox: parse_sandbox(args.sandbox.as_deref()).unwrap(),
+            sandbox: parse_optional_sandbox(args.sandbox.as_deref()).unwrap(),
             session: args.session,
             system: args.system,
             timeout_secs: args.timeout_secs,
@@ -3969,7 +4038,7 @@ mod tests {
             params.workdir.as_deref(),
             Some(std::path::Path::new("/tmp"))
         );
-        assert_eq!(params.sandbox, Sandbox::Write);
+        assert_eq!(params.sandbox, Some(Sandbox::Write));
         assert_eq!(params.session.as_deref(), Some("s1"));
         assert_eq!(params.system.as_deref(), Some("be terse"));
         assert_eq!(params.timeout_secs, Some(30));

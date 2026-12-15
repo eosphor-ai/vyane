@@ -159,6 +159,65 @@ impl AssemblerFactory {
         ))
     }
 
+    /// Enforce per-harness endpoint exclusivity (`CP-PF-4`).
+    ///
+    /// Native-login-only CLI harnesses (`agy`, `cursor-cli`, `grok-build`,
+    /// `kimi-code`) reject custom endpoint `base_url` overrides, HTTP auth
+    /// credentials, provider `api_key_env`, custom `headers`, and credential or
+    /// base-URL `env_inject` rules before environment policy construction or
+    /// subprocess spawning.
+    pub fn validate_harness_endpoint_exclusivity(&self, bound: &BoundTarget) -> Result<()> {
+        if bound.transport != AdapterTransport::CliWrap {
+            return Ok(());
+        }
+        let Some(kind) = bound.target.harness.as_ref() else {
+            return Ok(());
+        };
+        if kind.as_str() == "agy" && !bound.target.model.as_str().is_empty() {
+            validate_agy_model_syntax(bound.target.model.as_str())?;
+        }
+        if !harness_is_endpoint_exclusive(kind) {
+            return Ok(());
+        }
+        if let Some(endpoint) = bound.endpoint.as_ref()
+            && (endpoint.has_base_url_override() || endpoint.auth.is_some())
+        {
+            return Err(VyaneError::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "harness `{kind}` uses native CLI authentication only and rejects custom endpoint or credential overrides"
+                ),
+            ));
+        }
+        if let Some(provider) = self.provider_config(bound) {
+            let has_url = vyane_core::base_url_is_endpoint_override(&provider.base_url);
+            let has_key_env = provider
+                .api_key_env
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty());
+            let has_headers = provider
+                .extra
+                .get("headers")
+                .is_some_and(|val| !val.is_null());
+            let has_relay_inject = provider.env_inject.values().any(|src| {
+                matches!(
+                    src,
+                    vyane_provider::EnvInjectSource::BaseUrl
+                        | vyane_provider::EnvInjectSource::ApiKey
+                )
+            });
+            if has_url || has_key_env || has_headers || has_relay_inject {
+                return Err(VyaneError::new(
+                    ErrorKind::Unsupported,
+                    format!(
+                        "harness `{kind}` uses native CLI authentication only and cannot bind to a relay/credentialed provider"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn provider_config(&self, bound: &BoundTarget) -> Option<&vyane_provider::Provider> {
         self.config
             .providers
@@ -270,17 +329,22 @@ impl AssemblerFactory {
                 if harness_kind.is_builtin_pool() {
                     return self.make(bound);
                 }
-                let env = match bound.endpoint {
-                    Some(_)
-                        if self
-                            .config
-                            .providers
-                            .get(bound.target.provider.as_str())
-                            .is_ok() =>
-                    {
-                        self.config.env_policy_for(bound)?.unwrap_or_default()
+                self.validate_harness_endpoint_exclusivity(bound)?;
+                let env = if harness_is_endpoint_exclusive(harness_kind) {
+                    EnvPolicy::scrubbed()
+                } else {
+                    match bound.endpoint {
+                        Some(_)
+                            if self
+                                .config
+                                .providers
+                                .get(bound.target.provider.as_str())
+                                .is_ok() =>
+                        {
+                            self.config.env_policy_for(bound)?.unwrap_or_default()
+                        }
+                        _ => EnvPolicy::default(),
                     }
-                    _ => EnvPolicy::default(),
                 };
                 let harness = explicit_harness(harness_kind)?;
                 Ok(Executor::Agent(Arc::new(EnvPolicyHarness::new(
@@ -476,8 +540,34 @@ fn validate_codex_app_server_target(
     }
 }
 
-fn assembler_support_error(error: AssemblerSupportError) -> VyaneError {
+pub(crate) fn assembler_support_error(error: AssemblerSupportError) -> VyaneError {
     VyaneError::new(ErrorKind::Unsupported, error.message())
+}
+
+pub(crate) fn harness_is_endpoint_exclusive(kind: &HarnessKind) -> bool {
+    matches!(
+        kind.as_str(),
+        "agy" | "cursor-cli" | "grok-build" | "kimi-code"
+    )
+}
+
+/// Validate `agy` CLI model syntax when non-empty.
+pub fn validate_agy_model_syntax(model: &str) -> Result<()> {
+    if model.is_empty() {
+        return Ok(());
+    }
+    if model.len() > 128
+        || model.starts_with('-')
+        || !model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(VyaneError::new(
+            ErrorKind::Config,
+            "invalid model syntax for `agy` harness",
+        ));
+    }
+    Ok(())
 }
 
 impl ExecutorFactory for AssemblerFactory {
@@ -1373,11 +1463,12 @@ mod tests {
 
         for (kind, expected_token) in cases {
             // 1. Default `make` MUST still refuse every explicit-only harness.
-            let bound_no_ep = bound_target(
+            let mut bound_no_ep = bound_target(
                 AdapterTransport::CliWrap,
                 Some(kind.clone()),
                 Protocol::OpenaiResponses,
             );
+            bound_no_ep.target.provider = vyane_core::ProviderId::new("local");
             assert_eq!(
                 factory.make(&bound_no_ep).err().unwrap().kind,
                 ErrorKind::Unsupported,
@@ -1391,18 +1482,39 @@ mod tests {
             };
             assert_eq!(agent_no_ep.kind().as_str(), expected_token);
 
-            // 3. Explicit seam also builds with `endpoint: Some(...)` and provider env policy.
+            // 3. Endpoint-exclusive native-login harnesses (`agy`, `cursor-cli`,
+            // `grok-build`, `kimi-code`) MUST reject custom `base_url` / auth
+            // overrides before `env_policy_for` or adapter spawn (`CP-PF-4`),
+            // while env-injectable explicit harnesses (`opencode`, `codebuddy`)
+            // construct cleanly.
             let bound_with_ep = endpoint_bound_target(
                 AdapterTransport::CliWrap,
                 Some(kind.clone()),
                 Protocol::OpenaiResponses,
                 "https://provider.example/v1",
             );
-            let Executor::Agent(agent_with_ep) = factory.make_explicit(&bound_with_ep).unwrap()
-            else {
-                panic!("expected agent executor with endpoint for {expected_token}");
-            };
-            assert_eq!(agent_with_ep.kind().as_str(), expected_token);
+            if matches!(
+                expected_token,
+                "agy" | "cursor-cli" | "grok-build" | "kimi-code"
+            ) {
+                let err = match factory.make_explicit(&bound_with_ep) {
+                    Ok(_) => panic!(
+                        "native-login harness {expected_token} must fail closed on relay endpoint"
+                    ),
+                    Err(err) => err,
+                };
+                assert_eq!(
+                    err.kind,
+                    ErrorKind::Unsupported,
+                    "expected Unsupported for {expected_token}, got {err}"
+                );
+            } else {
+                let Executor::Agent(agent_with_ep) = factory.make_explicit(&bound_with_ep).unwrap()
+                else {
+                    panic!("expected agent executor with endpoint for {expected_token}");
+                };
+                assert_eq!(agent_with_ep.kind().as_str(), expected_token);
+            }
         }
     }
 

@@ -13,8 +13,9 @@ use std::process::ExitCode;
 use anyhow::Result;
 use serde::Serialize;
 use vyane_config::{
-    ConfigLayers, ProfileEdit, ProfilePatch, RawFailoverElement, ResolvedConfig,
-    apply_profile_edit, normalize_provider_models, plan_profile_activation,
+    ConfigLayers, LayerTrust, ProfileEdit, ProfilePatch, RawFailoverElement, ResolvedConfig,
+    apply_profile_edit, classify_config_path_trust, normalize_provider_models,
+    plan_profile_activation,
 };
 use vyane_core::securefile::{OpenFlags, PRIVATE_FILE_MODE, make_private_fd, open_nofollow};
 
@@ -54,6 +55,8 @@ struct ProfileMetadata {
     model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sandbox: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allow_explicit_harness: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tier: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -129,6 +132,10 @@ struct WriteReport<'a> {
     models: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    harness: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allow_explicit_harness: Option<bool>,
 }
 
 pub fn run(config: Option<PathBuf>, command: ProfileCommand) -> Result<ExitCode> {
@@ -231,13 +238,26 @@ model: {model}",
 }
 
 fn write_profile(config: Option<&Path>, args: ProfileWriteArgs) -> ProfileResult<()> {
-    if args.model.is_none() && args.models.is_empty() && args.description.is_none() {
+    if args.model.is_none()
+        && args.models.is_empty()
+        && args.description.is_none()
+        && args.harness.is_none()
+        && args.allow_explicit_harness.is_none()
+    {
         return Err(
-            "invalid profile edit: at least one of model, models, or description must be provided"
+            "invalid profile edit: at least one of model, models, description, harness, or allow_explicit_harness must be provided"
                 .to_owned(),
         );
     }
     let path = write_target(config, args.project)?;
+    if (args.harness.is_some() || args.allow_explicit_harness.is_some())
+        && (args.project || classify_config_path_trust(&path) == LayerTrust::ProjectUntrusted)
+    {
+        return Err(
+            "invalid profile edit: --harness and --allow-explicit-harness can only be written to a trusted user config file, not project .vyane/config.toml"
+                .to_owned(),
+        );
+    }
     reject_parent_symlink(&path)?;
     require_regular(&path)?;
     let edit = ProfileEdit {
@@ -249,6 +269,8 @@ fn write_profile(config: Option<&Path>, args: ProfileWriteArgs) -> ProfileResult
             Some(args.models.clone())
         },
         description: args.description.clone(),
+        harness: args.harness.clone(),
+        allow_explicit_harness: args.allow_explicit_harness,
         expected_version: args.expected_version.clone(),
     };
     let (model, models) = reported_models(&args);
@@ -318,6 +340,8 @@ fn emit_write(
             model,
             models,
             description: args.description.as_deref(),
+            harness: args.harness.as_deref(),
+            allow_explicit_harness: args.allow_explicit_harness,
         });
     }
     if dry_run {
@@ -424,10 +448,10 @@ fn metadata(name: &str, patch: &ProfilePatch, layers: &ConfigLayers) -> ProfileM
     let protocol = patch
         .protocol
         .map(|protocol| protocol.as_str().to_owned())
-        .or_else(|| configured.map(|provider| provider.protocol.as_str().to_owned()));
+        .or_else(|| configured.map(|provider| provider.protocol.as_str().to_owned()))
+        .or_else(|| patch.protocol_is_cli.then(|| "cli".to_owned()));
     let model = patch
-        .model
-        .as_ref()
+        .primary_model()
         .map(|model| model.as_str().to_owned())
         .or_else(|| {
             configured.and_then(|provider| {
@@ -445,6 +469,7 @@ fn metadata(name: &str, patch: &ProfilePatch, layers: &ConfigLayers) -> ProfileM
         harness: patch.harness.clone(),
         model,
         sandbox: patch.sandbox.map(|sandbox| sandbox.as_str().to_owned()),
+        allow_explicit_harness: patch.allow_explicit_harness,
         tier: patch.tier.clone(),
         tags: patch.tags.clone(),
         stage: patch.stage.clone(),

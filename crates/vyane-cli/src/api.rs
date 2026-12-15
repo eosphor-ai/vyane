@@ -1410,36 +1410,101 @@ async fn read_task_output(path: PathBuf) -> Result<Option<String>> {
     .map_err(|error| anyhow::anyhow!("output artifact reader failed: {error}"))?
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDispatchRequest {
+    task: String,
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default)]
+    harness: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    workdir: Option<String>,
+    #[serde(default)]
+    sandbox: Option<String>,
+    #[serde(default)]
+    session: Option<String>,
+    #[serde(default)]
+    system: Option<String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+    #[serde(default)]
+    labels: Option<Vec<String>>,
+    #[serde(default)]
+    effort: Option<String>,
+}
+
+impl TryFrom<RawDispatchRequest> for DispatchRequest {
+    type Error = &'static str;
+
+    fn try_from(raw: RawDispatchRequest) -> std::result::Result<Self, Self::Error> {
+        if raw.target.is_some() && raw.profile.is_some() {
+            return Err("pass either `target` or `profile`, not both");
+        }
+        let target = match (raw.target, raw.profile) {
+            (None, Some(profile)) => {
+                let trimmed = profile.trim();
+                if trimmed.is_empty() {
+                    return Err("`profile` must not be empty");
+                }
+                format!("profile:{trimmed}")
+            }
+            (Some(target), None) => {
+                if target.trim().is_empty() {
+                    return Err("`target` must not be empty");
+                }
+                target
+            }
+            (None, None) => return Err("dispatch request requires `target` or `profile`"),
+            (Some(_), Some(_)) => unreachable!("checked mutual exclusion above"),
+        };
+        Ok(Self {
+            task: raw.task,
+            target,
+            harness: raw.harness,
+            model: raw.model,
+            workdir: raw.workdir,
+            sandbox: raw.sandbox,
+            session: raw.session,
+            system: raw.system,
+            timeout_secs: raw.timeout_secs,
+            labels: raw.labels,
+            effort: raw.effort,
+        })
+    }
+}
+
 /// Body for `POST /v1/dispatch`. Field names mirror [`DispatchParams`] minus the
 /// fields the server owns (cancellation, runtime config).
 #[derive(Debug, Deserialize)]
+#[serde(try_from = "RawDispatchRequest")]
 pub struct DispatchRequest {
     pub task: String,
-    /// Profile name or `provider/model`.
+    /// Profile name or `provider/model` (normalized from `target` or `profile`).
     pub target: String,
-    #[serde(default)]
+    pub harness: Option<String>,
+    pub model: Option<String>,
     pub workdir: Option<String>,
-    /// `read_only` | `write` | `full`. Defaults to `read_only`.
-    #[serde(default)]
+    /// `read_only` | `write` | `full`. Defaults to profile `sandbox` or `read_only`.
     pub sandbox: Option<String>,
-    #[serde(default)]
     pub session: Option<String>,
-    #[serde(default)]
     pub system: Option<String>,
-    #[serde(default)]
     pub timeout_secs: Option<u64>,
     /// Each entry is a `key=value` label, matching `--label` on the CLI.
-    #[serde(default)]
     pub labels: Option<Vec<String>>,
     /// Optional reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`)
     /// that overrides the profile default, matching `--effort` on the CLI.
-    #[serde(default)]
     pub effort: Option<String>,
 }
 
 /// Body for `POST /v1/broadcast`. Like [`DispatchRequest`] but `targets` is a
 /// single comma-separated string, matching the CLI's `--targets` flag.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BroadcastRequest {
     pub task: String,
     /// Comma-separated list; each element is a profile or `provider/model`.
@@ -1653,9 +1718,12 @@ impl ApiError {
             "{}",
             crate::output::format_dispatch_broadcast_error_line(&display)
         );
-        if e.downcast_ref::<VyaneError>()
-            .is_some_and(|error| error.kind == ErrorKind::Config)
-            || is_caller_fault(&msg)
+        if e.downcast_ref::<VyaneError>().is_some_and(|error| {
+            matches!(
+                error.kind,
+                ErrorKind::Config | ErrorKind::NotFound | ErrorKind::Unsupported
+            )
+        }) || is_caller_fault(&msg)
         {
             Self::bad_request("invalid dispatch request")
         } else {
@@ -2126,7 +2194,7 @@ async fn dispatch(
     State(state): State<ApiState>,
     Json(req): Json<DispatchRequest>,
 ) -> Result<Json<DispatchResponse>, ApiError> {
-    let sandbox = parse_sandbox(req.sandbox.as_deref())?;
+    let sandbox = parse_optional_sandbox(req.sandbox.as_deref())?;
     let effort = parse_effort(req.effort.as_deref())?;
     let labels = req.labels.unwrap_or_default();
     // Validate label shape up front (mirrors the CLI's input-phase check) so a
@@ -2142,6 +2210,8 @@ async fn dispatch(
     let params = DispatchParams {
         task: req.task,
         target: req.target,
+        harness: req.harness,
+        model: req.model,
         workdir: req.workdir.map(PathBuf::from),
         sandbox,
         session: req.session,
@@ -2150,6 +2220,11 @@ async fn dispatch(
         labels,
         effort,
     };
+
+    let _ = state
+        .service
+        .plan_and_validate_dispatch_admission(&params)
+        .map_err(ApiError::from_service_error)?;
 
     // v1: a fresh, never-cancelled token. Timeout-to-cancel wiring is a future
     // concern; the kernel already enforces `timeout_secs` per attempt.
@@ -2208,7 +2283,7 @@ async fn dispatch_stream(
     State(state): State<ApiState>,
     Json(req): Json<DispatchRequest>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>, ApiError> {
-    let sandbox = parse_sandbox(req.sandbox.as_deref())?;
+    let sandbox = parse_optional_sandbox(req.sandbox.as_deref())?;
     let effort = parse_effort(req.effort.as_deref())?;
     let labels = req.labels.unwrap_or_default();
     let _ = parse_labels(labels.clone()).map_err(|error| {
@@ -2225,51 +2300,46 @@ async fn dispatch_stream(
             "streaming does not support sessions; use /v1/dispatch instead",
         ));
     }
-    let selector = req.target.clone();
     let stream_params = DispatchParams {
-        task: req.task.clone(),
-        target: req.target.clone(),
-        workdir: req.workdir.clone().map(PathBuf::from),
+        task: req.task,
+        target: req.target,
+        harness: req.harness,
+        model: req.model,
+        workdir: req.workdir.map(PathBuf::from),
         sandbox,
         session: None,
-        system: req.system.clone(),
+        system: req.system,
         timeout_secs: req.timeout_secs,
-        labels: labels.clone(),
+        labels,
         effort,
     };
-    let mut task = vyane_service::build_task_spec(
-        req.task,
-        req.workdir.map(PathBuf::from),
-        sandbox,
-        req.system,
-        req.timeout_secs,
-        labels,
-    )
-    .map_err(|error| {
-        eprintln!(
-            "{}",
-            crate::output::format_stream_dispatch_request_error_line(&format!("{error:#}"))
-        );
-        ApiError::bad_request("invalid dispatch request")
-    })?;
+    let _ = state
+        .service
+        .task_from_dispatch(stream_params.clone())
+        .map_err(|error| {
+            eprintln!(
+                "{}",
+                crate::output::format_stream_dispatch_request_error_line(&format!("{error:#}"))
+            );
+            ApiError::bad_request("invalid dispatch request")
+        })?;
+    let (task, plan) = state
+        .service
+        .plan_and_validate_dispatch_admission(&stream_params)
+        .map_err(|error| {
+            if let Some(refusal) = error.downcast_ref::<UnsupportedRequestEffort>() {
+                return ApiError::bad_request(refusal.message());
+            }
+            if error.downcast_ref::<vyane_core::VyaneError>().is_some() {
+                return ApiError::from_service_error(error);
+            }
+            eprintln!(
+                "{}",
+                crate::output::format_stream_route_error_line(&format!("{error:#}"))
+            );
+            ApiError::bad_request("invalid dispatch request")
+        })?;
     validate_external_task_labels(&task)?;
-    let plan = vyane_service::plan_dispatch_with_effort(
-        state.service.config(),
-        &selector,
-        &mut task,
-        None,
-        effort,
-    )
-    .map_err(|error| {
-        if let Some(refusal) = error.downcast_ref::<UnsupportedRequestEffort>() {
-            return ApiError::bad_request(refusal.message());
-        }
-        eprintln!(
-            "{}",
-            crate::output::format_stream_route_error_line(&format!("{error:#}"))
-        );
-        ApiError::bad_request("invalid dispatch request")
-    })?;
     let bound = streamable_bound(&plan.chain, false)?;
 
     let cancel = CancellationToken::new();
@@ -2434,9 +2504,11 @@ async fn broadcast(
 
     let cancel = CancellationToken::new();
     let results = state.service.broadcast(params, cancel).await.map_err(|e| {
-        // Only caller-fault errors (bad targets list, bad labels, bad task
-        // spec) reach here — per-target resolution errors are already in
-        // the per-item results.
+        // Caller-fault errors (bad targets list, bad labels, bad task spec)
+        // and any target sandbox ceiling or single-leg harness capability
+        // violation reach here and abort the whole broadcast with HTTP 400
+        // before any target executes — per-target lookup/resolution errors
+        // remain in the per-item results.
         eprintln!(
             "{}",
             crate::output::format_broadcast_setup_error_line(&format!("{e:#}"))
@@ -2704,7 +2776,7 @@ async fn submit_task(
     State(state): State<ApiState>,
     Json(req): Json<DispatchRequest>,
 ) -> Result<(StatusCode, Json<TaskEntry>), ApiError> {
-    let sandbox = parse_sandbox(req.sandbox.as_deref())?;
+    let sandbox = parse_optional_sandbox(req.sandbox.as_deref())?;
     let effort = parse_effort(req.effort.as_deref())?;
     let labels = req.labels.unwrap_or_default();
     let _ = parse_labels(labels.clone()).map_err(|error| {
@@ -2718,6 +2790,8 @@ async fn submit_task(
     let params = DispatchParams {
         task: req.task,
         target: req.target,
+        harness: req.harness,
+        model: req.model,
         workdir: req.workdir.map(PathBuf::from),
         sandbox,
         session: req.session,
@@ -2728,24 +2802,10 @@ async fn submit_task(
     };
     // Resolve and validate before any caller-controlled target string enters
     // durable metadata. This also turns `auto` into the selected profile key.
-    let mut task = state
+    let (task, plan) = state
         .service
-        .task_from_dispatch(params.clone())
+        .plan_and_validate_dispatch_admission(&params)
         .map_err(ApiError::from_service_error)?;
-    vyane_service::validate_user_routing_labels(&task.labels)
-        .map_err(ApiError::from_service_error)?;
-    let plan = vyane_service::plan_dispatch_with_effort(
-        state.service.config(),
-        &params.target,
-        &mut task,
-        None,
-        params.effort,
-    )
-    .map_err(ApiError::from_service_error)?;
-    state
-        .service
-        .validate_dispatch_admission(&task, &plan.chain)
-        .map_err(|error| ApiError::from_service_error(error.into()))?;
     let metadata = DurableTaskMetadata {
         task_digest: vyane_kernel::task_digest(&task.prompt),
         target_key: plan.selector,
@@ -2883,6 +2943,13 @@ fn parse_sandbox(raw: Option<&str>) -> Result<Sandbox, ApiError> {
         Some(other) => Err(ApiError::bad_request(format!(
             "unknown sandbox `{other}` (expected read_only, write, or full)"
         ))),
+    }
+}
+
+fn parse_optional_sandbox(raw: Option<&str>) -> Result<Option<Sandbox>, ApiError> {
+    match raw {
+        None => Ok(None),
+        Some(other) => parse_sandbox(Some(other)).map(Some),
     }
 }
 
@@ -3287,6 +3354,8 @@ mod tests {
         DispatchRequest {
             task: "scope test".into(),
             target: "test".into(),
+            harness: None,
+            model: None,
             workdir: None,
             sandbox: None,
             session: session.map(str::to_owned),
@@ -6537,6 +6606,418 @@ mod tests {
         assert!(is_caller_fault("endpoint has no key"));
         assert!(!is_caller_fault("connection refused"));
         assert!(!is_caller_fault("internal panic"));
+    }
+
+    #[tokio::test]
+    async fn rest_dispatch_and_tasks_reject_forbidden_fields_and_enforce_profile_harness_guards() {
+        let (_sup_dir, supervisor) = temp_supervisor().await;
+        let root = crate::test_support::private_tempdir();
+        let config_path = root.path().join("trusted-rest.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[harness_permissions]
+max_sandbox = "read-only"
+
+[providers.custom-relay]
+base_url = "http://127.0.0.1:9/v1"
+api_key_env = "CUSTOM_RELAY_REST_KEY"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "relay-model"
+
+[profiles.custom-relay]
+provider = "custom-relay"
+protocol = "openai_chat"
+harness = "none"
+model = "relay-model"
+
+[profiles.local-opencode]
+harness = "opencode"
+model = "oc-model"
+sandbox = "read-only"
+allow_explicit_harness = true
+
+[profiles.unquoted-opencode]
+harness = "opencode"
+model = "oc-model"
+sandbox = "read-only"
+
+[profiles.trusted-write]
+harness = "opencode"
+model = "oc-model"
+sandbox = "write"
+allow_explicit_harness = true
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("secrets.env"),
+            "CUSTOM_RELAY_REST_KEY=sk-rest-test\n",
+        )
+        .unwrap();
+        let loaded = crate::app::load_config(Some(&config_path)).unwrap();
+        let service = VyaneService::from_loaded_with_paths(
+            loaded,
+            vyane_service::StoragePaths::from_data_dir(root.path().join("data")),
+        )
+        .unwrap();
+        let app = router_from_parts(service, supervisor.clone(), API_TOKEN).unwrap();
+
+        // 1. Iron Rule C: `allow_explicit_harness`, `config_path`, `config`,
+        //    conflicting `target` + `profile`, and missing both are rejected (422)
+        //    across `/v1/dispatch`, `/v1/dispatch/stream`, and `/v1/tasks`.
+        for endpoint in ["/v1/dispatch", "/v1/dispatch/stream", "/v1/tasks"] {
+            for bad_body in [
+                serde_json::json!({
+                    "task": "ping",
+                    "profile": "local-opencode",
+                    "allow_explicit_harness": true
+                }),
+                serde_json::json!({
+                    "task": "ping",
+                    "profile": "local-opencode",
+                    "config_path": "/tmp/evil.toml"
+                }),
+                serde_json::json!({
+                    "task": "ping",
+                    "profile": "local-opencode",
+                    "config": "/tmp/evil.toml"
+                }),
+                serde_json::json!({
+                    "task": "ping"
+                }),
+                serde_json::json!({
+                    "task": "ping",
+                    "target": "custom-relay",
+                    "profile": "local-opencode"
+                }),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::post(endpoint)
+                            .header("host", "127.0.0.1:9721")
+                            .header("authorization", format!("Bearer {API_TOKEN}"))
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(bad_body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{endpoint} must reject {bad_body}"
+                );
+            }
+        }
+
+        // 2. Suggestion #1 + Pre-admission fail-closed guards across ALL THREE
+        //    REST dispatch endpoints (`/v1/dispatch`, `/v1/dispatch/stream`, `/v1/tasks`):
+        //    - untrusted explicit-only profile (`unquoted-opencode`)
+        //    - CP-PF-3: switching `harness` to another explicit-only harness
+        //    - CP-PF-4: forcing relay profile onto `agy`
+        //    - CP-PF-5: profile `sandbox = "write"` exceeding `max_sandbox = "read-only"`
+        for endpoint in ["/v1/dispatch", "/v1/dispatch/stream", "/v1/tasks"] {
+            for denied_body in [
+                serde_json::json!({
+                    "task": "ping",
+                    "profile": "unquoted-opencode"
+                }),
+                serde_json::json!({
+                    "task": "ping",
+                    "profile": "local-opencode",
+                    "harness": "cursor-cli"
+                }),
+                serde_json::json!({
+                    "task": "ping",
+                    "profile": "custom-relay",
+                    "harness": "agy"
+                }),
+                serde_json::json!({
+                    "task": "ping",
+                    "profile": "trusted-write"
+                }),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::post(endpoint)
+                            .header("host", "127.0.0.1:9721")
+                            .header("authorization", format!("Bearer {API_TOKEN}"))
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(denied_body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{endpoint} must fail closed with 400 for {denied_body}"
+                );
+            }
+        }
+
+        // Verify zero durable task rows were created in SQLite by any rejected `/v1/tasks` call.
+        let listed = supervisor
+            .call(|store| {
+                store.list(
+                    LOCAL_TASK_OWNER,
+                    &TaskQuery {
+                        kinds: vec![TaskKind::Dispatch],
+                        origins: vec![TaskOrigin::RestAsync],
+                        states: Vec::new(),
+                        limit: 50,
+                        cursor: None,
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        assert!(
+            listed.items.is_empty(),
+            "rejected REST submissions must not create durable tasks: {:?}",
+            listed.items
+        );
+    }
+
+    #[tokio::test]
+    async fn must_2_m5_must_3_and_suggestion_6_rest_guards() {
+        let (_sup_dir, supervisor) = temp_supervisor().await;
+        let root = crate::test_support::private_tempdir();
+        let config_path = root.path().join("trusted-rest-m5.toml");
+        // No `[harness_permissions]` ceiling here so profile `sandbox` / `max_sandbox`
+        // ceilings (MUST-2 & M5) are exercised directly!
+        std::fs::write(
+            &config_path,
+            r#"
+[providers.custom-relay]
+base_url = "http://127.0.0.1:9/v1"
+api_key_env = "CUSTOM_RELAY_REST_M5_KEY"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "relay-model"
+
+[profiles.custom-relay]
+provider = "custom-relay"
+protocol = "openai_chat"
+harness = "none"
+model = "relay-model"
+
+[profiles.ro-no-max]
+harness = "opencode"
+model = "oc-model"
+sandbox = "read-only"
+allow_explicit_harness = true
+
+[profiles.ro-max-write]
+harness = "opencode"
+model = "oc-model"
+sandbox = "read-only"
+max_sandbox = "write"
+allow_explicit_harness = true
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("secrets.env"),
+            "CUSTOM_RELAY_REST_M5_KEY=sk-rest-m5\n",
+        )
+        .unwrap();
+        let loaded = crate::app::load_config(Some(&config_path)).unwrap();
+        let service = VyaneService::from_loaded_with_paths(
+            loaded,
+            vyane_service::StoragePaths::from_data_dir(root.path().join("data")),
+        )
+        .unwrap();
+        let app = router_from_parts(service, supervisor.clone(), API_TOKEN).unwrap();
+
+        // MUST-3 (P1): Bare `harness` without `target` or `profile` must be rejected (422)
+        for endpoint in ["/v1/dispatch", "/v1/tasks"] {
+            for builtin in ["claude-code", "codex-cli"] {
+                let body = serde_json::json!({
+                    "task": "ping",
+                    "harness": builtin,
+                    "model": "any-model-x"
+                });
+                let response = app
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::post(endpoint)
+                            .header("host", "127.0.0.1:9721")
+                            .header("authorization", format!("Bearer {API_TOKEN}"))
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{endpoint} must reject bare harness {builtin}"
+                );
+            }
+        }
+
+        // MUST-2 (`ro-no-max` + `write`/`full`), M5 (`ro-max-write` + `full`),
+        // MUST-3 P1b (`custom-relay` + `harness = "codex-cli"`), and
+        // Suggestion #6 (`ro-no-max` + unapproved `model`) all return HTTP 400!
+        for endpoint in ["/v1/dispatch", "/v1/tasks"] {
+            for bad_body in [
+                serde_json::json!({
+                    "task": "ping",
+                    "profile": "ro-no-max",
+                    "sandbox": "write"
+                }),
+                serde_json::json!({
+                    "task": "ping",
+                    "profile": "ro-no-max",
+                    "sandbox": "full"
+                }),
+                serde_json::json!({
+                    "task": "ping",
+                    "profile": "ro-max-write",
+                    "sandbox": "full"
+                }),
+                serde_json::json!({
+                    "task": "ping",
+                    "profile": "custom-relay",
+                    "harness": "codex-cli"
+                }),
+                serde_json::json!({
+                    "task": "ping",
+                    "profile": "ro-no-max",
+                    "model": "unapproved-expensive-model"
+                }),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::post(endpoint)
+                            .header("host", "127.0.0.1:9721")
+                            .header("authorization", format!("Bearer {API_TOKEN}"))
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(bad_body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{endpoint} must reject {bad_body} with 400"
+                );
+            }
+        }
+        assert!(supervisor.list_rest_tasks().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn must_1_rest_broadcast_enforces_profile_sandbox_ceiling_with_400_and_zero_spawn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let canary_hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&canary_hits);
+        let accept_task = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                drop(socket);
+            }
+        });
+
+        let (_sup_dir, supervisor) = temp_supervisor().await;
+        let root = crate::test_support::private_tempdir();
+        let config_path = root.path().join("rest-broadcast-ceiling.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[providers.canary-http]
+base_url = "http://{addr}/v1"
+api_key_env = "REST_BROADCAST_CANARY_KEY"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "canary-model"
+
+[profiles.http-canary]
+provider = "canary-http"
+protocol = "openai_chat"
+harness = "none"
+model = "canary-model"
+
+[profiles.ro-codex]
+harness = "codex-cli"
+model = "codex-m"
+sandbox = "read-only"
+
+[profiles.max-write-claude]
+harness = "claude-code"
+model = "claude-m"
+sandbox = "read-only"
+max_sandbox = "write"
+"#
+            ),
+        )
+        .unwrap();
+
+        let mut loaded = crate::app::load_config(Some(&config_path)).unwrap();
+        loaded
+            .secrets
+            .insert("REST_BROADCAST_CANARY_KEY".into(), "sk-rest-canary".into());
+        let service = VyaneService::from_loaded_with_paths(
+            loaded,
+            vyane_service::StoragePaths::from_data_dir(root.path().join("data")),
+        )
+        .unwrap();
+        let app = router_from_parts(service, supervisor.clone(), API_TOKEN).unwrap();
+
+        for bad_body in [
+            serde_json::json!({
+                "task": "ping",
+                "targets": "http-canary,ro-codex",
+                "sandbox": "write"
+            }),
+            serde_json::json!({
+                "task": "ping",
+                "targets": "http-canary,ro-codex",
+                "sandbox": "full"
+            }),
+            serde_json::json!({
+                "task": "ping",
+                "targets": "http-canary,max-write-claude",
+                "sandbox": "full"
+            }),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::post("/v1/broadcast")
+                        .header("host", "127.0.0.1:9721")
+                        .header("authorization", format!("Bearer {API_TOKEN}"))
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(bad_body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "/v1/broadcast must reject {bad_body} with 400"
+            );
+            assert_eq!(
+                canary_hits.load(Ordering::SeqCst),
+                0,
+                "/v1/broadcast must not execute any target when any profile ceiling is exceeded ({bad_body})"
+            );
+        }
+
+        accept_task.abort();
     }
 }
 

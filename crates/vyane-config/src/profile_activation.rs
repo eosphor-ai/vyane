@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use vyane_core::HarnessKind;
 
-use crate::ResolvedConfig;
+use crate::{ResolvedConfig, default_cli_protocol_for_harness};
 
 /// Schema version token for serialized profile activation records.
 pub const PROFILE_ACTIVATION_SCHEMA_VERSION: &str = "profile-runtime-activation.v0.1";
@@ -133,17 +133,6 @@ pub fn plan_profile_activation(
         .get(name)
         .ok_or_else(|| ProfileActivationError::UnknownProfile(name.to_owned()))?;
 
-    let provider = patch
-        .provider
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            ProfileActivationError::NotIgnitable(format!(
-                "profile `{name}` has no configured provider"
-            ))
-        })?;
-
     let harness_raw = patch
         .harness
         .as_deref()
@@ -162,10 +151,21 @@ pub fn plan_profile_activation(
         )));
     }
 
+    let provider = patch
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("local");
+
     let configured_provider = config.providers.get(provider).ok();
     let protocol = patch
         .protocol
         .or_else(|| configured_provider.map(|entry| entry.protocol))
+        .or_else(|| {
+            (patch.protocol_is_cli || provider == "local")
+                .then(|| default_cli_protocol_for_harness(&harness_kind))
+        })
         .ok_or_else(|| {
             ProfileActivationError::NotIgnitable(format!(
                 "profile `{name}` has no resolvable wire protocol"
@@ -173,8 +173,7 @@ pub fn plan_profile_activation(
         })?;
 
     let model = patch
-        .model
-        .as_ref()
+        .primary_model()
         .map(|m| m.as_str().trim())
         .filter(|m| !m.is_empty())
         .or_else(|| {

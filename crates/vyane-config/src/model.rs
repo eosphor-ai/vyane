@@ -11,7 +11,8 @@ use std::fmt;
 use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 use vyane_core::{
-    Effort, ErrorKind, ModelId, ModelTokenRate, Protocol, Sandbox, VyaneError, WebSearchContextSize,
+    Effort, ErrorKind, HarnessKind, ModelId, ModelTokenRate, Protocol, Sandbox, VyaneError,
+    WebSearchContextSize,
 };
 use vyane_provider::ProviderPatch;
 
@@ -489,45 +490,243 @@ impl<'de> Deserialize<'de> for RawFailoverElement {
     }
 }
 
+/// Canonical wire protocol token assigned to a CLI-harness target when the
+/// profile declares `protocol = "cli"` or uses the implicit `local` provider.
+#[must_use]
+pub fn default_cli_protocol_for_harness(kind: &HarnessKind) -> Protocol {
+    match kind.as_str() {
+        "claude-code" => Protocol::AnthropicMessages,
+        "codex-cli" | "codex-app-server" | "cursor-cli" | "grok-build" => Protocol::OpenaiResponses,
+        "agy" => Protocol::Gemini,
+        _ => Protocol::OpenaiChat,
+    }
+}
+
+#[derive(Debug)]
+struct UnsupportedProfileProtocol {
+    found: String,
+}
+
+impl fmt::Display for UnsupportedProfileProtocol {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "unknown profile protocol `{}`; expected `openai_chat`, `openai_responses`, \
+             `anthropic_messages`, `gemini`, or `cli`",
+            self.found
+        )
+    }
+}
+
+fn parse_profile_protocol(
+    raw: Option<String>,
+) -> std::result::Result<(Option<Protocol>, bool), UnsupportedProfileProtocol> {
+    let Some(token) = raw else {
+        return Ok((None, false));
+    };
+    match token.as_str() {
+        "openai_chat" | "openai-chat" => Ok((Some(Protocol::OpenaiChat), false)),
+        "openai_responses" | "openai-responses" => Ok((Some(Protocol::OpenaiResponses), false)),
+        "anthropic_messages" | "anthropic-messages" => {
+            Ok((Some(Protocol::AnthropicMessages), false))
+        }
+        "gemini" | "gemini_rest" | "gemini-rest" => Ok((Some(Protocol::Gemini), false)),
+        "cli" => Ok((None, true)),
+        _ => Err(UnsupportedProfileProtocol { found: token }),
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct RawProfilePatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<ModelId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    models: Option<Vec<ModelId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allowed_models: Option<Vec<ModelId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lock_model: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sandbox: Option<Sandbox>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_sandbox: Option<Sandbox>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allow_explicit_harness: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    params: Option<GenParamsPatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failover: Option<Vec<RawFailoverElement>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tags: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stage: Option<String>,
+    #[serde(default, flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    extra_fields: BTreeMap<String, toml::Value>,
+}
+
+impl TryFrom<RawProfilePatch> for ProfilePatch {
+    type Error = UnsupportedProfileProtocol;
+
+    fn try_from(raw: RawProfilePatch) -> Result<Self, Self::Error> {
+        let (protocol, protocol_is_cli) = parse_profile_protocol(raw.protocol)?;
+        Ok(Self {
+            provider: raw.provider,
+            protocol,
+            protocol_is_cli,
+            harness: raw.harness,
+            model: raw.model,
+            models: raw.models,
+            allowed_models: raw.allowed_models,
+            lock_model: raw.lock_model,
+            sandbox: raw.sandbox,
+            max_sandbox: raw.max_sandbox,
+            allow_explicit_harness: raw.allow_explicit_harness,
+            description: raw.description,
+            params: raw.params,
+            failover: raw.failover,
+            tier: raw.tier,
+            tags: raw.tags,
+            stage: raw.stage,
+            extra_fields: raw.extra_fields,
+        })
+    }
+}
+
+impl From<ProfilePatch> for RawProfilePatch {
+    fn from(patch: ProfilePatch) -> Self {
+        let protocol = match (patch.protocol, patch.protocol_is_cli) {
+            (Some(p), _) => Some(p.as_str().to_owned()),
+            (None, true) => Some("cli".to_owned()),
+            (None, false) => None,
+        };
+        Self {
+            provider: patch.provider,
+            protocol,
+            harness: patch.harness,
+            model: patch.model,
+            models: patch.models,
+            allowed_models: patch.allowed_models,
+            lock_model: patch.lock_model,
+            sandbox: patch.sandbox,
+            max_sandbox: patch.max_sandbox,
+            allow_explicit_harness: patch.allow_explicit_harness,
+            description: patch.description,
+            params: patch.params,
+            failover: patch.failover,
+            tier: patch.tier,
+            tags: patch.tags,
+            stage: patch.stage,
+            extra_fields: patch.extra_fields,
+        }
+    }
+}
+
 /// A profile patch: every field optional, mirroring `[profiles.<name>]`.
 /// Higher layers override a profile per-field the same way provider patches
 /// do (see `vyane_provider::ProviderPatch`); the failover list, when
 /// present, replaces the whole list rather than element-merging (an ordered
 /// chain has no natural per-element merge key).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawProfilePatch", into = "RawProfilePatch")]
 pub struct ProfilePatch {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<Protocol>,
+    /// True when the profile explicitly declared `protocol = "cli"`.
+    pub protocol_is_cli: bool,
     /// `"none"` (or the field omitted entirely) ⇒ direct HTTP, no harness.
     /// Any other value names a harness kind (`vyane_core::HarnessKind`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<Vec<ModelId>>,
+    pub allowed_models: Option<Vec<ModelId>>,
+    pub lock_model: Option<bool>,
     pub sandbox: Option<Sandbox>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sandbox: Option<Sandbox>,
+    /// Trusted-layer explicit harness admission grant (defaults to `false`).
+    pub allow_explicit_harness: Option<bool>,
+    pub description: Option<String>,
     pub params: Option<GenParamsPatch>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failover: Option<Vec<RawFailoverElement>>,
     /// Routing tier: `"economy"`, `"mainline"`, or `"frontier"`. Used by
     /// `vyane-router` to classify this profile when routing.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
     /// Routing tags for this profile (e.g. `["frontend", "code"]`). Used by
     /// `vyane-router` for tag-based preference resolution.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
     /// Routing stage for this profile (e.g. `"plan"`, `"review"`, `"architecture"`).
     /// Used by `vyane-router` for stage-based preference resolution (highest
     /// precedence after explicit tier override).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
+    /// Preserved unknown profile keys so untrusted project layers cannot smuggle
+    /// unrecognized keys onto a trusted explicit-harness profile.
+    pub extra_fields: BTreeMap<String, toml::Value>,
 }
 
 impl ProfilePatch {
+    /// Whether this profile carries a trusted explicit-harness admission grant.
+    #[must_use]
+    pub fn allows_explicit_harness(&self) -> bool {
+        self.allow_explicit_harness.unwrap_or(false)
+    }
+
+    /// Primary model configured on this profile (`model`, else first entry in `models`).
+    #[must_use]
+    pub fn primary_model(&self) -> Option<&ModelId> {
+        self.model
+            .as_ref()
+            .or_else(|| self.models.as_ref().and_then(|items| items.first()))
+    }
+
+    /// Validate `model` against `allowed_models` and `lock_model` constraints.
+    pub fn validate_model_allowed(
+        &self,
+        profile_name: &str,
+        model: &ModelId,
+    ) -> vyane_core::Result<()> {
+        if let Some(allowed) = &self.allowed_models
+            && !allowed.iter().any(|entry| entry.as_str() == model.as_str())
+        {
+            return Err(VyaneError::new(
+                ErrorKind::Config,
+                format!(
+                    "model `{}` is not permitted by `allowed_models` on profile `{profile_name}`",
+                    model.as_str()
+                ),
+            ));
+        }
+        if self.lock_model == Some(true) {
+            let matches_primary = self
+                .model
+                .as_ref()
+                .is_some_and(|pinned| pinned.as_str() == model.as_str());
+            let matches_roster = self.models.as_ref().is_some_and(|roster| {
+                roster
+                    .iter()
+                    .any(|pinned| pinned.as_str() == model.as_str())
+            });
+            if !matches_primary && !matches_roster {
+                return Err(VyaneError::new(
+                    ErrorKind::Config,
+                    format!(
+                        "model `{}` is not permitted by `lock_model = true` on profile `{profile_name}`",
+                        model.as_str()
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Apply this patch's `Some` fields onto `base`, per field.
     pub fn apply_over(&self, base: &mut ProfilePatch) {
         if self.provider.is_some() {
@@ -535,6 +734,10 @@ impl ProfilePatch {
         }
         if self.protocol.is_some() {
             base.protocol = self.protocol;
+            base.protocol_is_cli = false;
+        } else if self.protocol_is_cli {
+            base.protocol = None;
+            base.protocol_is_cli = true;
         }
         if self.harness.is_some() {
             base.harness = self.harness.clone();
@@ -542,8 +745,26 @@ impl ProfilePatch {
         if self.model.is_some() {
             base.model = self.model.clone();
         }
+        if self.models.is_some() {
+            base.models = self.models.clone();
+        }
+        if self.allowed_models.is_some() {
+            base.allowed_models = self.allowed_models.clone();
+        }
+        if self.lock_model.is_some() {
+            base.lock_model = self.lock_model;
+        }
         if self.sandbox.is_some() {
             base.sandbox = self.sandbox;
+        }
+        if self.max_sandbox.is_some() {
+            base.max_sandbox = self.max_sandbox;
+        }
+        if self.allow_explicit_harness.is_some() {
+            base.allow_explicit_harness = self.allow_explicit_harness;
+        }
+        if self.description.is_some() {
+            base.description = self.description.clone();
         }
         match (&self.params, &mut base.params) {
             (Some(patch), Some(existing)) => {
@@ -577,6 +798,9 @@ impl ProfilePatch {
         }
         if self.stage.is_some() {
             base.stage = self.stage.clone();
+        }
+        for (k, v) in &self.extra_fields {
+            base.extra_fields.insert(k.clone(), v.clone());
         }
     }
 }

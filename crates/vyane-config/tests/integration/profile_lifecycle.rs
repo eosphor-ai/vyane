@@ -59,6 +59,8 @@ model = "model-a"
         model: Some("model-b".into()),
         models: Some(vec!["model-b".into(), "model-c".into()]),
         description: Some("Primary coding profile".into()),
+        harness: None,
+        allow_explicit_harness: None,
         expected_version: Some(v1.clone()),
     };
     let outcome = apply_profile_edit(&cfg_path, &edit, None).unwrap();
@@ -460,4 +462,61 @@ fn init_template_default_profile_matching_non_first_provider_preserves_all_provi
     let mut layers_none = ConfigLayers::new();
     layers_none.merge(&parsed_none).unwrap();
     assert_eq!(layers_none.profiles.len(), 2);
+}
+
+#[test]
+fn profile_writer_supports_harness_and_allow_explicit_harness_on_trusted_config_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let user_cfg = dir.path().join("config.toml");
+    std::fs::write(
+        &user_cfg,
+        "schema_version = 1\n\n[profiles.local-agy]\nprovider = \"local\"\nprotocol = \"cli\"\nmodel = \"gemini-review\"\n",
+    )
+    .unwrap();
+
+    apply_profile_edit(
+        &user_cfg,
+        &ProfileEdit {
+            profile: "local-agy".into(),
+            harness: Some("agy".into()),
+            allow_explicit_harness: Some(true),
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("trusted config file must accept harness and allow_explicit_harness");
+
+    let parsed: RawRoot = toml::from_str(&std::fs::read_to_string(&user_cfg).unwrap()).unwrap();
+    assert_eq!(parsed.profiles["local-agy"].harness.as_deref(), Some("agy"));
+    assert_eq!(
+        parsed.profiles["local-agy"].allow_explicit_harness,
+        Some(true)
+    );
+
+    // Reject writing harness or allow_explicit_harness into untrusted .vyane/config.toml.
+    let dot_vyane = dir.path().join(".vyane");
+    std::fs::create_dir(&dot_vyane).unwrap();
+    let project_cfg = dot_vyane.join("config.toml");
+    std::fs::write(
+        &project_cfg,
+        "schema_version = 1\n\n[profiles.local-agy]\nprovider = \"local\"\nprotocol = \"cli\"\nmodel = \"gemini-review\"\n",
+    )
+    .unwrap();
+
+    for untrusted_edit in [
+        ProfileEdit {
+            profile: "local-agy".into(),
+            harness: Some("agy".into()),
+            ..Default::default()
+        },
+        ProfileEdit {
+            profile: "local-agy".into(),
+            allow_explicit_harness: Some(true),
+            ..Default::default()
+        },
+    ] {
+        let err = apply_profile_edit(&project_cfg, &untrusted_edit, None)
+            .expect_err(".vyane/config.toml must reject harness / allow_explicit_harness writes");
+        assert!(matches!(err, ProfileWriteError::Validation(_)), "{err:?}");
+    }
 }

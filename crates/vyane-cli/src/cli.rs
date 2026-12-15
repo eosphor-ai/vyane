@@ -453,6 +453,18 @@ pub struct ProfileWriteArgs {
     /// Description to store on the profile.
     #[arg(long, value_name = "TEXT")]
     pub description: Option<String>,
+    /// Execution harness to store (`none` or a supported lowercase CLI harness; user config only).
+    #[arg(long, value_name = "HARNESS", conflicts_with = "project")]
+    pub harness: Option<String>,
+    /// Grant or revoke explicit-only CLI harness admission on this profile (user config only).
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        conflicts_with = "project"
+    )]
+    pub allow_explicit_harness: Option<bool>,
     /// Refuse the edit unless the file SHA-256 matches this 64-hex digest.
     #[arg(long, value_name = "HEX")]
     pub expected_version: Option<String>,
@@ -1779,12 +1791,12 @@ pub struct DispatchArgs {
     #[arg(value_name = "TASK")]
     pub task: Option<String>,
     /// Target profile, provider/model pair, or `auto`. Use `profile:auto` to
-    /// select a profile literally named `auto`. Required unless `--provider`
-    /// or `--profile` is given.
+    /// select a profile literally named `auto`. Required unless `--provider`,
+    /// `--profile`, or `--harness` is given.
     #[arg(
         long,
         value_name = "TARGET",
-        required_unless_present_any = ["provider", "profile"],
+        required_unless_present_any = ["provider", "profile", "harness"],
         conflicts_with_all = ["provider", "model", "profile"]
     )]
     pub target: Option<String>,
@@ -1792,24 +1804,24 @@ pub struct DispatchArgs {
     /// alone, the provider's `default_model`. `-p auto` is `--target auto`.
     #[arg(short = 'p', long, value_name = "PROVIDER", conflicts_with = "profile")]
     pub provider: Option<String>,
-    /// Model for `--provider`.
-    #[arg(
-        short = 'm',
-        long,
-        value_name = "MODEL",
-        requires = "provider",
-        conflicts_with = "profile"
-    )]
+    /// Model override for `--provider`, `--profile`, or `--harness`.
+    #[arg(short = 'm', long, value_name = "MODEL")]
     pub model: Option<String>,
     /// Profile name; the same as `--target profile:NAME`.
     #[arg(long, value_name = "NAME")]
     pub profile: Option<String>,
+    /// Execution harness override (`claude-code`, `codex-cli`, `opencode`,
+    /// `cursor-cli`, `grok-build`, `kimi-code`, `codebuddy`, `agy`, or `none`
+    /// for direct HTTP).
+    #[arg(long, value_name = "HARNESS")]
+    pub harness: Option<String>,
     /// Working directory for harness runs.
     #[arg(short = 'w', long, value_name = "PATH")]
     pub workdir: Option<PathBuf>,
-    /// Workspace permission level for harness runs.
-    #[arg(long, value_enum, default_value_t = SandboxArg::ReadOnly)]
-    pub sandbox: SandboxArg,
+    /// Workspace permission level for harness runs (inherits profile `sandbox`
+    /// when omitted, defaulting to `read-only`).
+    #[arg(long, value_enum, value_name = "SANDBOX")]
+    pub sandbox: Option<SandboxArg>,
     /// Continue or create a logical session id.
     #[arg(long, value_name = "ID")]
     pub session: Option<String>,
@@ -2413,7 +2425,7 @@ pub struct QuotaEquivArgs {
     pub json: bool,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SandboxArg {
     ReadOnly,
     Write,

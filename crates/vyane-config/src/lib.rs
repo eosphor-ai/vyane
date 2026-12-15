@@ -32,7 +32,7 @@ pub use caller_exclusion::{
 pub use init_template::{
     InitConfigSpec, StarterProvider, render_starter_config_toml, write_starter_config,
 };
-pub use layer::ConfigLayers;
+pub use layer::{ConfigLayers, LayerTrust, classify_config_path_trust};
 pub use model::{
     CONFIG_SCHEMA_VERSION, GenParamsPatch, HarnessPermissionCeiling,
     NativeCommandNetworkPolicyConfig, NativeCommandNetworkRouteConfig,
@@ -40,7 +40,7 @@ pub use model::{
     NativePathPolicyConfig, NativePermissionCeiling, NativeToolPermissionEffectConfig,
     NativeToolPermissionPolicyConfig, NativeToolPermissionRuleConfig, NativeWebFetchPolicyConfig,
     NativeWebSearchPolicyConfig, ProfilePatch, RawCostTable, RawFailoverElement, RawModelRate,
-    RawRoot,
+    RawRoot, default_cli_protocol_for_harness,
 };
 pub use policy::{
     EffectiveAgentPolicy, MAX_POLICY_BYTES, ParsePermissionModeError, Policy, PolicyCeiling,
@@ -56,7 +56,7 @@ pub use profile_writer::{
     MAX_DESCRIPTION_LEN, MAX_MODEL_LEN, ProfileEdit, ProfileEditOutcome, ProfileWriteError,
     apply_profile_edit, normalize_provider_models, profile_config_version,
 };
-pub use resolve::ResolvedConfig;
+pub use resolve::{ResolvedConfig, ResolvedProfileTarget};
 pub use rules_manifest::{
     CacheStability, Layer, ResolvedRules, ResolvedSection, RuleFragment, RulesLoad, RulesManifest,
     RulesManifestError, SCHEMA_VERSION, SECTION_SEPARATOR, SelectQuery, load, load_optional,
@@ -100,8 +100,8 @@ pub fn default_project_config_path() -> PathBuf {
 pub fn load_default_layers() -> vyane_core::Result<ConfigLayers> {
     let mut layers = ConfigLayers::new();
     if let Some(user_path) = default_user_config_path() {
-        layers.merge_file(&user_path)?;
+        layers.merge_file_with_trust(&user_path, LayerTrust::UserTrusted)?;
     }
-    layers.merge_file(&default_project_config_path())?;
+    layers.merge_file_with_trust(&default_project_config_path(), LayerTrust::ProjectUntrusted)?;
     Ok(layers)
 }

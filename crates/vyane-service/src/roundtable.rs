@@ -1081,8 +1081,10 @@ fn dispatch_params(
     Ok(DispatchParams {
         task: render_roundtable_task(context),
         target: format!("{}/{}", context.provider, context.model),
+        harness: None,
+        model: None,
         workdir: None,
-        sandbox: Sandbox::ReadOnly,
+        sandbox: Some(Sandbox::ReadOnly),
         session: None,
         system: Some(ROUNDTABLE_SYSTEM.to_owned()),
         timeout_secs: Some(timeout_secs),
@@ -1858,7 +1860,7 @@ mod tests {
         assert_eq!(proposal.reason, format!("holds {SECRET}"));
         let params = fake.params.lock().expect("params").clone().expect("sent");
         assert_eq!(params.target, "stub/model");
-        assert_eq!(params.sandbox, vyane_core::Sandbox::ReadOnly);
+        assert_eq!(params.sandbox, Some(vyane_core::Sandbox::ReadOnly));
         assert!(params.session.is_none());
         assert!(params.workdir.is_none());
         assert!(params.labels.is_empty());

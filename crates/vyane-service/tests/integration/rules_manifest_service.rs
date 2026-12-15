@@ -179,8 +179,10 @@ fn params(system: Option<&str>) -> DispatchParams {
     DispatchParams {
         task: "reply with ok".into(),
         target: "fixture".into(),
+        harness: None,
+        model: None,
         workdir: None,
-        sandbox: Sandbox::ReadOnly,
+        sandbox: Some(Sandbox::ReadOnly),
         session: None,
         system: system.map(str::to_owned),
         timeout_secs: None,

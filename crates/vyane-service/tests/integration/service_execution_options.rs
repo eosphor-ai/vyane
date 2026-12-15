@@ -108,8 +108,10 @@ fn params(target: &str, workdir: &Path, sandbox: Sandbox) -> DispatchParams {
     DispatchParams {
         task: "reply with ok".into(),
         target: target.into(),
+        harness: None,
+        model: None,
         workdir: Some(workdir.to_path_buf()),
-        sandbox,
+        sandbox: Some(sandbox),
         session: Default::default(),
         system: Default::default(),
         timeout_secs: Default::default(),
@@ -799,8 +801,10 @@ fn task_params(
     DispatchParams {
         task: task.to_owned(),
         target: target.to_owned(),
+        harness: None,
+        model: None,
         workdir: Some(workdir.to_path_buf()),
-        sandbox,
+        sandbox: Some(sandbox),
         session: None,
         system: system.map(str::to_owned),
         timeout_secs,
@@ -1507,4 +1511,478 @@ async fn policy_allows_compliant_request() {
         .unwrap();
     assert_eq!(outcome.record.status, RunStatus::Success);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn trusted_named_profile_explicit_harness_and_monotonic_sandbox_ceiling_invariants() {
+    use vyane_config::HarnessPermissionCeiling;
+
+    let data = tempfile::tempdir().unwrap();
+    let profiles = profile_map(vec![
+        (
+            "trusted-write",
+            ProfilePatch {
+                provider: Some("local".into()),
+                protocol_is_cli: true,
+                harness: Some("opencode".into()),
+                model: Some(ModelId::new("review-model")),
+                sandbox: Some(Sandbox::Write),
+                allow_explicit_harness: Some(true),
+                ..Default::default()
+            },
+        ),
+        (
+            "trusted-agy",
+            ProfilePatch {
+                provider: Some("local".into()),
+                protocol_is_cli: true,
+                harness: Some("agy".into()),
+                model: Some(ModelId::new("gemini-review")),
+                sandbox: Some(Sandbox::ReadOnly),
+                allow_explicit_harness: Some(true),
+                tier: Some("economy".into()),
+                ..Default::default()
+            },
+        ),
+    ]);
+
+    let mut config = loaded_config(profiles);
+    // Simulate a managed / host read-only ceiling (`CP-PF-5`).
+    config.config.harness_permission_ceilings = vec![HarnessPermissionCeiling {
+        max_sandbox: Sandbox::ReadOnly,
+    }];
+    let service =
+        VyaneService::from_loaded_with_paths(config, StoragePaths::from_data_dir(data.path()))
+            .unwrap();
+
+    // 1. CP-PF-5: `--profile trusted-write` (omitting explicit `--sandbox`) inherits
+    // `sandbox = "write"` from the profile, which exceeds the read-only host ceiling,
+    // and MUST fail closed with `ErrorKind::Config` rather than silently downgrading!
+    let err = service
+        .dispatch(
+            DispatchParams {
+                task: "edit workspace".into(),
+                target: "profile:trusted-write".into(),
+                sandbox: None,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("profile sandbox=write under read-only ceiling must fail closed");
+    assert_eq!(
+        err.downcast_ref::<VyaneError>().map(|e| e.kind),
+        Some(ErrorKind::Config),
+        "unexpected error: {err:#}"
+    );
+
+    // 2. CP-PF-2: `--target auto` MUST still 100% exclude `allow_explicit_harness = true`
+    // explicit-only harness profiles!
+    let auto_err = service
+        .dispatch(
+            DispatchParams {
+                task: "summarize code".into(),
+                target: "auto".into(),
+                sandbox: None,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("--target auto must never select explicit-only harness profiles");
+    assert!(
+        format!("{auto_err:#}").contains("explicit-only"),
+        "expected explicit-only exclusion error, got: {auto_err:#}"
+    );
+
+    // 3. CP-PF-3 + MUST-3: `--profile trusted-agy --harness cursor-cli` on the
+    // service boundary fails closed up front (`ErrorKind::Unsupported`).
+    let switch_err = service
+        .dispatch(
+            DispatchParams {
+                task: "summarize code".into(),
+                target: "profile:trusted-agy".into(),
+                harness: Some("cursor-cli".into()),
+                sandbox: None,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("switching profile onto another CLI harness must fail closed");
+    assert_eq!(
+        switch_err.downcast_ref::<VyaneError>().map(|e| e.kind),
+        Some(ErrorKind::Unsupported),
+        "expected Unsupported refusal after harness switch, got: {switch_err:#}"
+    );
+}
+
+#[tokio::test]
+async fn must_2_m5_must_3_p1_p1b_and_suggestion_6_service_guards() {
+    let data = tempfile::tempdir().unwrap();
+    let profiles = profile_map(vec![
+        (
+            "ro-implicit-cap",
+            ProfilePatch {
+                provider: Some("local".into()),
+                protocol_is_cli: true,
+                harness: Some("opencode".into()),
+                model: Some(ModelId::new("oc-default")),
+                sandbox: Some(Sandbox::ReadOnly),
+                allow_explicit_harness: Some(true),
+                ..Default::default()
+            },
+        ),
+        (
+            "ro-burst-write",
+            ProfilePatch {
+                provider: Some("local".into()),
+                protocol_is_cli: true,
+                harness: Some("opencode".into()),
+                model: Some(ModelId::new("oc-default")),
+                models: Some(vec![ModelId::new("oc-default"), ModelId::new("oc-alt")]),
+                sandbox: Some(Sandbox::ReadOnly),
+                max_sandbox: Some(Sandbox::Write),
+                allow_explicit_harness: Some(true),
+                ..Default::default()
+            },
+        ),
+        (
+            "http-relay",
+            ProfilePatch {
+                provider: Some(PROVIDER_NAME.into()),
+                protocol: Some(Protocol::OpenaiChat),
+                harness: Some("none".into()),
+                model: Some(ModelId::new(MODEL_NAME)),
+                ..Default::default()
+            },
+        ),
+    ]);
+
+    // Deliberately leave `harness_permission_ceilings` EMPTY (host ceiling = Full)
+    // so profile-level `sandbox` ceiling (MUST-2) and `max_sandbox` ceiling (M5)
+    // are tested in isolation without a host read-only ceiling masking them!
+    let config = loaded_config(profiles);
+    let service =
+        VyaneService::from_loaded_with_paths(config, StoragePaths::from_data_dir(data.path()))
+            .unwrap();
+    let scoped = service.scope(OwnerContext::single_user_local());
+
+    // MUST-2: `sandbox = "read-only"` without `max_sandbox` caps requests at ReadOnly.
+    for escalated in [Sandbox::Write, Sandbox::Full] {
+        let err = scoped
+            .plan_and_validate_dispatch_admission(&DispatchParams {
+                task: "escalate".into(),
+                target: "profile:ro-implicit-cap".into(),
+                sandbox: Some(escalated),
+                ..Default::default()
+            })
+            .expect_err("request exceeding profile sandbox=read-only must fail closed");
+        assert_eq!(
+            err.downcast_ref::<VyaneError>().map(|e| e.kind),
+            Some(ErrorKind::Config),
+            "{escalated}: {err:#}"
+        );
+    }
+
+    // M5 killer: `sandbox = "read-only"` + `max_sandbox = "write"` admits `Write`
+    // at the profile-ceiling layer (Note: `validate_harness_sandbox` runs without
+    // opening `PinnedWorkdir`), while `Full` MUST fail closed with `ErrorKind::Config`!
+    let (write_task, _) = scoped
+        .plan_and_validate_dispatch_admission(&DispatchParams {
+            task: "allowed burst write".into(),
+            target: "profile:ro-burst-write".into(),
+            sandbox: Some(Sandbox::Write),
+            ..Default::default()
+        })
+        .expect("sandbox=write within max_sandbox=write must pass admission");
+    assert_eq!(write_task.sandbox, Sandbox::Write);
+
+    let full_err = scoped
+        .plan_and_validate_dispatch_admission(&DispatchParams {
+            task: "forbidden full".into(),
+            target: "profile:ro-burst-write".into(),
+            sandbox: Some(Sandbox::Full),
+            ..Default::default()
+        })
+        .expect_err("sandbox=full exceeding max_sandbox=write must fail closed (kills M5)");
+    assert_eq!(
+        full_err.downcast_ref::<VyaneError>().map(|e| e.kind),
+        Some(ErrorKind::Config),
+        "{full_err:#}"
+    );
+
+    // MUST-3 (Probe P1): Empty selector + builtin `claude-code` / `codex-cli` must fail closed!
+    for builtin in ["claude-code", "codex-cli"] {
+        let p1_err = scoped
+            .plan_and_validate_dispatch_admission(&DispatchParams {
+                task: "probe p1".into(),
+                target: String::new(),
+                harness: Some(builtin.into()),
+                model: Some("any-model-x".into()),
+                ..Default::default()
+            })
+            .expect_err(
+                "zero-config builtin harness synthesis must fail closed on remote boundary",
+            );
+        assert!(
+            p1_err.downcast_ref::<VyaneError>().is_some(),
+            "{builtin}: {p1_err:#}"
+        );
+    }
+
+    // MUST-3 (Probe P1b): Pure HTTP profile + `harness = "codex-cli"` must fail closed!
+    let p1b_err = scoped
+        .plan_and_validate_dispatch_admission(&DispatchParams {
+            task: "probe p1b".into(),
+            target: "profile:http-relay".into(),
+            harness: Some("codex-cli".into()),
+            ..Default::default()
+        })
+        .expect_err("rewriting an HTTP profile onto a CLI harness must fail closed");
+    assert_eq!(
+        p1b_err.downcast_ref::<VyaneError>().map(|e| e.kind),
+        Some(ErrorKind::Unsupported),
+        "{p1b_err:#}"
+    );
+
+    // Suggestion #6: Remote `model` override on `allow_explicit_harness = true` profile
+    // without `allowed_models` permits only the profile's own `model`/`models` entries.
+    let (_, alt_plan) = scoped
+        .plan_and_validate_dispatch_admission(&DispatchParams {
+            task: "listed roster model".into(),
+            target: "profile:ro-burst-write".into(),
+            model: Some("oc-alt".into()),
+            ..Default::default()
+        })
+        .expect("model listed in profile `models` roster must be accepted");
+    assert_eq!(alt_plan.chain[0].target.model.as_str(), "oc-alt");
+
+    let unapproved_model_err = scoped
+        .plan_and_validate_dispatch_admission(&DispatchParams {
+            task: "expensive model swap".into(),
+            target: "profile:ro-burst-write".into(),
+            model: Some("unapproved-frontier-model".into()),
+            ..Default::default()
+        })
+        .expect_err("remote model override outside profile model/models must fail closed");
+    assert_eq!(
+        unapproved_model_err
+            .downcast_ref::<VyaneError>()
+            .map(|e| e.kind),
+        Some(ErrorKind::Config),
+        "{unapproved_model_err:#}"
+    );
+}
+
+#[tokio::test]
+async fn must_1_broadcast_enforces_profile_sandbox_ceiling_and_aborts_fanout_before_spawn() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let canary_hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&canary_hits);
+    let accept_task = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            drop(socket);
+        }
+    });
+
+    let root = tempfile::tempdir().unwrap();
+    let cfg_path = root.path().join("broadcast-ceiling.toml");
+    // No `[harness_permissions]` ceiling so per-profile `sandbox` / `max_sandbox`
+    // ceilings are tested directly on `broadcast`!
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[providers.canary-http]
+base_url = "http://{addr}/v1"
+api_key_env = "CANARY_BROADCAST_KEY"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "canary-model"
+
+[profiles.http-canary]
+provider = "canary-http"
+protocol = "openai_chat"
+harness = "none"
+model = "canary-model"
+
+[profiles.ro-codex]
+harness = "codex-cli"
+model = "codex-m"
+sandbox = "read-only"
+
+[profiles.max-write-claude]
+harness = "claude-code"
+model = "claude-m"
+sandbox = "read-only"
+max_sandbox = "write"
+"#
+        ),
+    )
+    .unwrap();
+
+    let mut loaded = vyane_service::load_config(Some(&cfg_path)).unwrap();
+    loaded
+        .secrets
+        .insert("CANARY_BROADCAST_KEY".into(), "sk-canary-test".into());
+    let service = VyaneService::from_loaded_with_paths(
+        loaded,
+        StoragePaths::from_data_dir(root.path().join("data")),
+    )
+    .unwrap();
+
+    for (targets, bad_sandbox) in [
+        ("http-canary,ro-codex", Sandbox::Write),
+        ("http-canary,ro-codex", Sandbox::Full),
+        ("http-canary,profile:ro-codex", Sandbox::Full),
+        ("http-canary,max-write-claude", Sandbox::Full),
+    ] {
+        let err = service
+            .broadcast(
+                vyane_service::BroadcastParams {
+                    task: "fanout probe".into(),
+                    targets: targets.into(),
+                    workdir: Some(root.path().to_path_buf()),
+                    sandbox: bad_sandbox,
+                    system: None,
+                    timeout_secs: Some(5),
+                    labels: Vec::new(),
+                    effort: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("broadcast exceeding any target profile sandbox ceiling must fail closed");
+        assert_eq!(
+            err.downcast_ref::<VyaneError>().map(|e| e.kind),
+            Some(ErrorKind::Config),
+            "{targets} @ {bad_sandbox}: {err:#}"
+        );
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("exceeds profile max_sandbox"),
+            "{targets} @ {bad_sandbox}: {msg}"
+        );
+        assert_eq!(
+            canary_hits.load(Ordering::SeqCst),
+            0,
+            "all broadcast legs must abort before executing any target ({targets} @ {bad_sandbox})"
+        );
+    }
+
+    accept_task.abort();
+}
+
+#[tokio::test]
+async fn medium_1_failover_leg_max_sandbox_blocks_dispatch_and_broadcast_escalation_zero_spawn() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let canary_hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&canary_hits);
+    let accept_task = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            drop(socket);
+        }
+    });
+
+    let root = tempfile::tempdir().unwrap();
+    let cfg_path = root.path().join("failover-ceiling-m4.toml");
+    // Primary `http-with-ro-leg` has NO `sandbox` or `max_sandbox`, while its named
+    // failover leg `ro-codex-leg` sets `max_sandbox = "read-only"`. Both `dispatch`
+    // and `broadcast` requesting `write` or `full` MUST reject the whole chain before
+    // hitting `http-with-ro-leg`!
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[providers.canary-http]
+base_url = "http://{addr}/v1"
+api_key_env = "CANARY_M4_KEY"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "canary-model"
+
+[profiles.ro-codex-leg]
+harness = "codex-cli"
+model = "codex-m"
+max_sandbox = "read-only"
+
+[profiles.http-with-ro-leg]
+provider = "canary-http"
+protocol = "openai_chat"
+harness = "none"
+model = "canary-model"
+failover = ["ro-codex-leg"]
+"#
+        ),
+    )
+    .unwrap();
+
+    let mut loaded = vyane_service::load_config(Some(&cfg_path)).unwrap();
+    loaded
+        .secrets
+        .insert("CANARY_M4_KEY".into(), "sk-m4-test".into());
+    let service = VyaneService::from_loaded_with_paths(
+        loaded,
+        StoragePaths::from_data_dir(root.path().join("data")),
+    )
+    .unwrap();
+
+    for escalated in [Sandbox::Write, Sandbox::Full] {
+        let dispatch_err = service
+            .plan_and_validate_dispatch_admission(&DispatchParams {
+                task: "m4 dispatch probe".into(),
+                target: "http-with-ro-leg".into(),
+                sandbox: Some(escalated),
+                workdir: Some(root.path().to_path_buf()),
+                ..Default::default()
+            })
+            .expect_err("dispatch must enforce named failover leg max_sandbox ceiling");
+        assert_eq!(
+            dispatch_err.downcast_ref::<VyaneError>().map(|e| e.kind),
+            Some(ErrorKind::Config),
+            "dispatch @ {escalated}: {dispatch_err:#}"
+        );
+        assert!(
+            format!("{dispatch_err:#}").contains("exceeds profile max_sandbox"),
+            "{dispatch_err:#}"
+        );
+
+        let broadcast_err = service
+            .broadcast(
+                vyane_service::BroadcastParams {
+                    task: "m4 broadcast probe".into(),
+                    targets: "http-with-ro-leg".into(),
+                    workdir: Some(root.path().to_path_buf()),
+                    sandbox: escalated,
+                    system: None,
+                    timeout_secs: Some(5),
+                    labels: Vec::new(),
+                    effort: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("broadcast must enforce named failover leg max_sandbox ceiling");
+        assert_eq!(
+            broadcast_err.downcast_ref::<VyaneError>().map(|e| e.kind),
+            Some(ErrorKind::Config),
+            "broadcast @ {escalated}: {broadcast_err:#}"
+        );
+        assert!(
+            format!("{broadcast_err:#}").contains("exceeds profile max_sandbox"),
+            "{broadcast_err:#}"
+        );
+        assert_eq!(
+            canary_hits.load(Ordering::SeqCst),
+            0,
+            "zero requests may hit primary leg when failover leg ceiling rejects ({escalated})"
+        );
+    }
+
+    accept_task.abort();
 }

@@ -91,8 +91,10 @@ fn bench_dispatch(c: &mut Criterion) {
     let params = || DispatchParams {
         task: "hello".into(),
         target: "fixture_chat".into(),
+        harness: None,
+        model: None,
         workdir: None,
-        sandbox: Sandbox::ReadOnly,
+        sandbox: Some(Sandbox::ReadOnly),
         session: None,
         system: None,
         timeout_secs: None,
