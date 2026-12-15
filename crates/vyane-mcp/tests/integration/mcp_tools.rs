@@ -395,6 +395,7 @@ async fn history_stats_mcp_counts_all_filtered_runs_without_a_list_limit() -> an
     let client = <() as rmcp::ServiceExt<rmcp::RoleClient>>::serve((), client_transport).await?;
     for (arguments, total) in [
         (serde_json::json!({"stats":true}), 120),
+        (serde_json::json!({"stats":true,"status":"interrupted"}), 0),
         (
             serde_json::json!({"stats":true,"since":"2026-01-01T14:00:00+02:00"}),
             80,
@@ -1830,7 +1831,7 @@ async fn feedback_and_outcomes_mcp_tools_are_strict_owner_scoped_and_read_only_f
     .await?;
     assert_eq!(
         body["error"]["message"],
-        "status must be one of success, error, timeout, or cancelled"
+        "status must be one of success, error, timeout, cancelled, or interrupted"
     );
     assert!(!body.to_string().contains("CANARY"));
     let canceled = call_json(

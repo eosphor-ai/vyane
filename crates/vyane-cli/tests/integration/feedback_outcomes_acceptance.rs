@@ -466,7 +466,7 @@ async fn history_outcomes_groups_real_runs_and_rejects_conflicting_modes() {
             .assert()
             .code(2)
             .stderr(predicate::str::contains(
-                "status must be one of success, error, timeout, or cancelled",
+                "status must be one of success, error, timeout, cancelled, or interrupted",
             ))
             .stderr(predicate::str::contains("STATUS_CANARY").not());
     }

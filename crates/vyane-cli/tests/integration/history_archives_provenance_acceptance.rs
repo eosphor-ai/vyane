@@ -515,6 +515,74 @@ fn include_archives_stats_cover_archived_and_live_rows() {
 }
 
 #[test]
+fn interrupted_history_is_distinct_in_live_and_archived_runs() {
+    let fixture = fixture();
+    let data = &fixture.data;
+    let ledger = data.join("ledger.jsonl");
+    let row = |id, owner, provider, status| {
+        record_line(
+            id,
+            Some(owner),
+            "2026-05-01T00:00:00Z",
+            provider,
+            "m",
+            status,
+            "s",
+            json!({}),
+            None,
+            None,
+        )
+    };
+    let lines = [
+        row("old", "local", "p", "interrupted"),
+        row("other", "foreign", "p", "interrupted"),
+        row("ok", "local", "q", "success"),
+        row("new", "local", "p", "interrupted"),
+        row("err", "local", "p", "error"),
+        row("stop", "local", "q", "cancelled"),
+    ];
+    fs::write(&ledger, lines.join("\n") + "\n").unwrap();
+    run_json(data, &["archive", "--max-bytes", "1", "--json"]);
+    let before = fs::read(&ledger).unwrap();
+    let filter = ["history", "--status", "interrupted", "--json"];
+    assert_eq!(run_ids(data, &filter), ["new"]);
+    assert_eq!(
+        run_ids(data, &["history", "--status", "error", "--json"]),
+        ["err"]
+    );
+    let read = |extra: &[&str]| run_json(data, &[filter.as_slice(), extra].concat());
+    let both = read(&["--include-archives"]);
+    assert_eq!(both.as_array().unwrap().len(), 2);
+    assert_eq!(both[0]["run_id"], "new");
+    assert_eq!(both[1]["run_id"], "old");
+    let stats = read(&["--include-archives", "--stats"]);
+    assert_eq!(stats["total"], 2);
+    assert_eq!(stats["interrupted"], 2);
+    assert_eq!(stats["by_provider"]["p"]["interrupted"], 2);
+    assert_eq!(stats["success_rate"], 0.0);
+    let outcomes = read(&["--outcomes", "--group-by", "status"]);
+    assert_eq!(outcomes["total_runs"], 1);
+    assert_eq!(outcomes["groups"][0]["key"]["status"], "interrupted");
+    assert_eq!(outcomes["groups"][0]["interrupted"], 1);
+
+    let output = vyane(data).args(["history", "--stats"]).output().unwrap();
+    let table = assert_success(&output);
+    for (prefix, suffix) in [("PROVIDER", "INTERRUPTED"), ("p", "1"), ("q", "0")] {
+        let line = table
+            .lines()
+            .find(|line| line.split('\t').next() == Some(prefix))
+            .unwrap();
+        assert_eq!(line.rsplit('\t').next(), Some(suffix), "{line}");
+    }
+    let output = vyane(data)
+        .args(["history", "--stats", "--provider", "q"])
+        .output()
+        .unwrap();
+    assert!(!assert_success(&output).contains("INTERRUPTED"));
+    assert_eq!(fs::read(&ledger).unwrap(), before);
+}
+
+#[test]
 fn provenance_is_read_only_for_metered_subscription_promo_and_unknown() {
     let fixture = fixture();
     let lines = [

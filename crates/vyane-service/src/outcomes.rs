@@ -221,18 +221,19 @@ pub fn parse_outcome_group_by(raw: &str) -> Result<Vec<OutcomeDimension>, VyaneE
 
 /// Fixed message for a rejected run-status filter.
 pub const RUN_STATUS_FILTER_ERROR: &str =
-    "status must be one of success, error, timeout, or cancelled";
+    "status must be one of success, error, timeout, cancelled, or interrupted";
 
 /// Parse a run-status filter shared by the CLI, REST and MCP surfaces.
 ///
-/// Accepts `success`, `error`, `timeout` and `cancelled` (also spelled
-/// `canceled`). The error message is fixed and never echoes the input.
+/// Accepts `success`, `error`, `timeout`, `cancelled` (also spelled
+/// `canceled`) and `interrupted`. The error message never echoes the input.
 pub fn parse_run_status_filter(raw: &str) -> Result<RunStatus, VyaneError> {
     match raw {
         "success" => Ok(RunStatus::Success),
         "error" => Ok(RunStatus::Error),
         "timeout" => Ok(RunStatus::Timeout),
         "cancelled" | "canceled" => Ok(RunStatus::Cancelled),
+        "interrupted" => Ok(RunStatus::Interrupted),
         _ => Err(VyaneError::new(ErrorKind::Config, RUN_STATUS_FILTER_ERROR)),
     }
 }
@@ -621,6 +622,7 @@ mod tests {
             RunStatus::Error,
             RunStatus::Timeout,
             RunStatus::Cancelled,
+            RunStatus::Interrupted,
         ] {
             assert_eq!(parse_run_status_filter(status.as_str()).unwrap(), status);
         }
@@ -628,7 +630,15 @@ mod tests {
             parse_run_status_filter("canceled").unwrap(),
             RunStatus::Cancelled
         );
-        for raw in ["", "nope", "Success", "STATUS_CANARY", "success\u{7}"] {
+        for raw in [
+            "",
+            "nope",
+            "Success",
+            "worker_lost",
+            "Interrupted",
+            "STATUS_CANARY",
+            "success\u{7}",
+        ] {
             let error = parse_run_status_filter(raw).unwrap_err();
             assert_eq!(error.kind, ErrorKind::Config);
             assert_eq!(error.message, RUN_STATUS_FILTER_ERROR);

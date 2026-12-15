@@ -228,8 +228,15 @@ pub fn emit_stats(stats: &vyane_service::HistoryStats, json: bool) -> Result<()>
             tokens.overflowed()
         );
     }
+    // Keep existing column positions, including for providers with no interruptions.
+    let show_interrupted = stats.counts.interrupted != 0;
+    let extra_header = if show_interrupted {
+        "\tINTERRUPTED"
+    } else {
+        ""
+    };
     println!(
-        "PROVIDER\tTOTAL\tSUCCESS\tERROR\tTIMEOUT\tCANCELLED\tSUCCESS RATE\tDURATION TOTAL\tDURATION MEAN\tDURATION SAMPLES\tDURATION INVALID"
+        "PROVIDER\tTOTAL\tSUCCESS\tERROR\tTIMEOUT\tCANCELLED\tSUCCESS RATE\tDURATION TOTAL\tDURATION MEAN\tDURATION SAMPLES\tDURATION INVALID{extra_header}"
     );
     for (provider, counts) in &stats.by_provider {
         let rate = counts
@@ -242,8 +249,13 @@ pub fn emit_stats(stats: &vyane_service::HistoryStats, json: bool) -> Result<()>
         let mean_duration = duration
             .mean_ms()
             .map_or_else(|| "n/a".to_string(), |value| format!("{value:.1} ms"));
+        let extra_count = if show_interrupted {
+            format!("\t{}", counts.interrupted)
+        } else {
+            String::new()
+        };
         println!(
-            "{provider}\t{}\t{}\t{}\t{}\t{}\t{rate}\t{total_duration}\t{mean_duration}\t{}\t{}",
+            "{provider}\t{}\t{}\t{}\t{}\t{}\t{rate}\t{total_duration}\t{mean_duration}\t{}\t{}{extra_count}",
             counts.total,
             counts.success,
             counts.error,

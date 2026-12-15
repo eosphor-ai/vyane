@@ -90,12 +90,12 @@ session and labels; no task text and no paths). When `vyane task status`,
 `vyane task list`, `vyane task cancel` or the MCP task tools settle the task
 `interrupted` with `worker_lost`, they append one terminal run record with
 status `interrupted` and `error` `worker_lost` for that run id, so `history`
-shows the run. The append is skipped when the worker had already appended a
-record for that run id, and the check runs under the ledger lock, so repeated
-and concurrent reads leave exactly one record. A worker lost before it
-dispatched has no plan and no run record. Only the live ledger is checked:
-a run whose own record was already rotated into the history archive is not
-looked up there.
+shows the run. Use `vyane history --status interrupted --json` to list these
+runs separately from errors and cancellations. The append is skipped when the
+worker had already appended a record for that run id, and the check runs
+under the ledger lock, so repeated and concurrent reads leave exactly one
+record. A worker lost before it dispatched has no plan and no run record.
+The duplicate check looks only at the live ledger, not the history archive.
 
 These three tools exist only on the `vyane mcp` server, stdio or `--http`;
 `VyaneMcpServer::new` and other embedders do not get them unless they inject
@@ -1223,7 +1223,9 @@ rejects an explicit `limit`; the usual list defaults do not truncate counts.
 The result contains `total`, `success`, `error`, `timeout`, `cancelled`, and
 `by_provider` with the same five counts for each final provider. An
 `interrupted` count (runs recorded for a lost detached worker) appears only
-when it is non-zero; `total` always includes those runs. A failover run
+when it is non-zero; `total` always includes those runs. In text mode, if any
+matching run was interrupted, the provider table appends an `INTERRUPTED`
+column, with zero for providers that had none. A failover run
 counts once, regardless of its attempt count. Missing or empty storage returns
 zero counts and an empty provider map. Statistics contain no run ids, prompts,
 paths, labels or raw errors. Saved costs are summarized separately below.
@@ -1245,10 +1247,11 @@ All-invalid groups remain present with null measurements; no matches produce an
 empty map. CLI text adds the same duration columns to its provider table.
 
 Each count object also includes `success_rate`: successful runs as a percentage
-of all matching runs, rounded to one decimal. Error, timeout and cancelled runs
-remain in the denominator. Provider groups use their own counts, and all filters
-apply before computing rates. With no matching runs the overall rate is `null`
-(CLI text: `n/a`); a nonempty group with no successes has a measured rate of `0.0`.
+of all matching runs, rounded to one decimal. Errors, timeouts, cancellations
+and interruptions remain in the denominator. Provider groups use their own
+counts, and all filters apply before computing rates. With no matching runs
+the overall rate is `null` (CLI text: `n/a`); a nonempty group with no
+successes has a measured rate of `0.0`.
 
 Statistics also include a `cost` object with `known`, `unknown`, `invalid`,
 `known_total_usd`, and `overflowed`. It sums only existing `cost_usd` values:
@@ -1343,8 +1346,8 @@ not-found error (CLI exit 1, REST `404 {"error":"run not found"}`, MCP
 unknown status, `--outcomes` with `--stats`, `--limit`, `--session` or `--label`, and `since`
 later than `until` are caller errors (CLI exit 2, REST `400`, MCP
 `invalid_argument`). Error messages never echo the rejected source, grouping or
-status. The status filter accepts `success`, `error`, `timeout` and
-`cancelled` (also spelled `canceled`) on the CLI, REST and MCP alike.
+status. The status filter accepts `success`, `error`, `timeout`, `cancelled`
+(also spelled `canceled`) and `interrupted` on the CLI, REST and MCP alike.
 
 `history --outcomes` groups every matching run by 1–4 distinct dimensions:
 `provider`, `protocol`, `harness`, `model`, `effort`, `profile`, `status`

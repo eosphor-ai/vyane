@@ -1469,7 +1469,7 @@ pub struct RunsQuery {
     /// Max records to return. `None` defaults to 100. `0` is rejected as 400.
     #[serde(default)]
     pub limit: Option<usize>,
-    /// `success` | `error` | `timeout` | `cancelled`.
+    /// `success` | `error` | `timeout` | `cancelled` | `interrupted`.
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
@@ -4396,6 +4396,7 @@ mod tests {
         let app = router_from_parts(test_service(root.path()), tasks, API_TOKEN).unwrap();
         for (query, total) in [
             ("?stats=true", 120),
+            ("?stats=true&status=interrupted", 0),
             ("?stats=true&since=2026-01-01T14:00:00%2B02:00", 80),
             (
                 "?stats=true&provider=p&status=error&since=2026-01-01T12:00:00Z",
@@ -4841,6 +4842,10 @@ mod tests {
         assert_eq!(parse_run_status("timeout").unwrap(), RunStatus::Timeout);
         assert_eq!(parse_run_status("cancelled").unwrap(), RunStatus::Cancelled);
         assert_eq!(parse_run_status("canceled").unwrap(), RunStatus::Cancelled);
+        assert_eq!(
+            parse_run_status("interrupted").unwrap(),
+            RunStatus::Interrupted
+        );
     }
 
     #[test]

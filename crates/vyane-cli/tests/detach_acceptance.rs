@@ -435,6 +435,14 @@ fn assert_one_lost_worker_run(data_dir: &Path, id: &str) {
     assert_eq!(rows.len(), 1, "{history}");
     assert_eq!(rows[0]["run_id"], record["run_id"]);
     assert_eq!(rows[0]["status"], "interrupted");
+    let filtered = vyane()
+        .env("VYANE_DATA_DIR", data_dir)
+        .args(["history", "--status", "interrupted", "--json"])
+        .assert()
+        .success();
+    let filtered: Value =
+        serde_json::from_slice(&filtered.get_output().stdout).expect("filtered history json");
+    assert_eq!(filtered, history);
 }
 
 /// Read `task status --json` for `id`, returning the parsed JSON. Returns

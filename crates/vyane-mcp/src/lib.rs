@@ -615,7 +615,7 @@ pub struct HistoryArgs {
     /// Maximum records to return. Defaults to 20; valid range is 1..=1000.
     #[serde(default = "default_history_limit")]
     pub limit: usize,
-    /// Filter by run status: `success`, `error`, `timeout`, or `cancelled`.
+    /// Filter by run status: `success`, `error`, `timeout`, `cancelled`, or `interrupted`.
     #[serde(default)]
     pub status: Option<String>,
     /// Filter by provider id.
@@ -660,7 +660,7 @@ pub struct OutcomesArgs {
     /// Filter by provider id.
     #[serde(default)]
     pub provider: Option<String>,
-    /// Filter by run status: `success`, `error`, `timeout`, or `cancelled`.
+    /// Filter by run status: `success`, `error`, `timeout`, `cancelled`, or `interrupted`.
     #[serde(default)]
     pub status: Option<String>,
     /// Include runs started at or after this RFC 3339 timestamp (with timezone).
@@ -3578,6 +3578,7 @@ mod tests {
         assert_eq!(parse_status("timeout").unwrap(), RunStatus::Timeout);
         assert_eq!(parse_status("cancelled").unwrap(), RunStatus::Cancelled);
         assert_eq!(parse_status("canceled").unwrap(), RunStatus::Cancelled);
+        assert_eq!(parse_status("interrupted").unwrap(), RunStatus::Interrupted);
     }
 
     #[test]
