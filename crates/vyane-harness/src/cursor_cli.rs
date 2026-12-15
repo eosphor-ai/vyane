@@ -40,23 +40,35 @@
 //!   directory has project instructions, a bounded `AGENTS.md` preamble is
 //!   prepended to that same argument. No qualifying file leaves the prompt
 //!   unchanged.
-//! * [`Sandbox::ReadOnly`] passes `--mode ask` and does not pass `--force`,
-//!   `--sandbox`, or `--trust`. Ask mode is the read-only switch for this
-//!   one-shot. It does not mean the vendor binary ignores a global
-//!   `cli-config.json` `approvalMode`, project `.cursor/cli.json` allow
-//!   rules, or a trust decision already saved for the workspace.
-//!   `--trust` stays omitted: it records workspace trust, and trusted
-//!   project hooks can run shell commands. Omitting it does not clear a
-//!   trust decision already saved for that workspace.
+//! * [`Sandbox::ReadOnly`] passes `--mode ask` and does not pass `--force` or
+//!   `--sandbox`. Ask mode is the read-only switch for this one-shot. It does
+//!   not mean the vendor binary ignores a global `cli-config.json`
+//!   `approvalMode`, project `.cursor/cli.json` allow rules, or a trust
+//!   decision already saved for the workspace.
+//! * `--trust` is never emitted by pure argv construction (`build_argv` /
+//!   `build_stream_argv`), on POSIX, when no workspace directory is given, or
+//!   for arbitrary `--workdir` / ACP `cwd` directories that carry no explicit
+//!   authorization. On Windows, when an explicit `job.workdir` is supplied,
+//!   this adapter pins and validates that directory via
+//!   [`vyane_core::securefile::pin_workspace_directory`] (rejecting
+//!   name-surrogate/untagged reparse points, hardlinks, hidden/system/device
+//!   leaves, remote/UNC locations, and non-Unicode lone-surrogate paths),
+//!   keeps the pin held across spawn, converts `--workspace` losslessly so it
+//!   matches the pinned ordinary path exactly, and passes `--trust` **only**
+//!   when the caller explicitly attached a matching identity-bound
+//!   [`vyane_core::securefile::TrustedWorkspaceGrant`] via
+//!   [`CursorCliHarness::with_trusted_workspace`]. Without that explicit
+//!   grant, `--trust` stays omitted and the user's own Cursor trust policy
+//!   applies.
 //! * [`Sandbox::Write`] is refused with [`ErrorKind::Unsupported`] before any
-//!   process is spawned. Documented print mode can still apply global
+//!   pinning or process spawn. Documented print mode can still apply global
 //!   `approvalMode`, project allow rules, and trusted-workspace hooks, and
 //!   this adapter has no write flag that isolates them.
 //! * [`Sandbox::Full`] is the explicit unrestricted print: `--sandbox disabled
-//!   --force`, and never `--trust` or `--mode`. `--force` is the documented
-//!   switch for running actions that would otherwise need approval. Deny
-//!   rules and team policy can still reject it; they cannot grant a wider
-//!   sandbox than `Full`.
+//!   --force`, and never `--mode`. `--force` is the documented switch for
+//!   running actions that would otherwise need approval. Deny rules and team
+//!   policy can still reject it; they cannot grant a wider sandbox than
+//!   `Full`.
 //! * `--resume <id>` continues a native session from `job.resume`.
 //! * `CURSOR_API_KEY` and `CURSOR_API_ENDPOINT` are removed after the child
 //!   environment is materialized. Removal wins over a full parent inherit, an
@@ -77,6 +89,7 @@
 //! broadcast do not gain a Cursor default pool from this adapter.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -111,11 +124,21 @@ const BIN: &str = "cursor-agent";
 /// Stable [`HarnessKind::Other`] token for this adapter.
 const KIND: &str = "cursor-cli";
 
+#[derive(Debug)]
+struct PreparedExecution {
+    program: String,
+    argv: Vec<String>,
+    env: BTreeMap<String, String>,
+    #[cfg(windows)]
+    pinned_workspace: Option<vyane_core::securefile::PinnedWorkspace>,
+}
+
 /// `Harness` adapter for one Cursor CLI JSON round.
 #[derive(Debug, Clone)]
 pub struct CursorCliHarness {
     bin: String,
     parent_env: Option<Vec<(String, String)>>,
+    trusted_workspaces: Vec<vyane_core::securefile::TrustedWorkspaceGrant>,
 }
 
 impl CursorCliHarness {
@@ -123,6 +146,7 @@ impl CursorCliHarness {
         Self {
             bin: BIN.into(),
             parent_env: None,
+            trusted_workspaces: Vec::new(),
         }
     }
 
@@ -134,7 +158,21 @@ impl CursorCliHarness {
         Self {
             bin: bin.into(),
             parent_env: None,
+            trusted_workspaces: Vec::new(),
         }
+    }
+
+    /// Explicitly authorize one identity-bound Windows workspace to receive
+    /// `--trust` when `job.workdir` pins to that exact directory object.
+    ///
+    /// Without a matching grant, `--trust` is never passed.
+    #[must_use]
+    pub fn with_trusted_workspace(
+        mut self,
+        grant: vyane_core::securefile::TrustedWorkspaceGrant,
+    ) -> Self {
+        self.trusted_workspaces.push(grant);
+        self
     }
 
     #[doc(hidden)]
@@ -145,7 +183,18 @@ impl CursorCliHarness {
         Self {
             bin: bin.into(),
             parent_env: Some(parent_env),
+            trusted_workspaces: Vec::new(),
         }
+    }
+
+    #[cfg(windows)]
+    fn workspace_is_explicitly_trusted(
+        &self,
+        pinned: &vyane_core::securefile::PinnedWorkspace,
+    ) -> bool {
+        self.trusted_workspaces
+            .iter()
+            .any(|grant| grant.matches_pinned(pinned))
     }
 
     #[cfg(any(not(windows), test))]
@@ -176,21 +225,69 @@ impl CursorCliHarness {
     }
 
     #[cfg(not(windows))]
-    fn prepare_execution(
+    fn prepare_execution_for_format(
         &self,
         job: &HarnessJob,
-        argv: Vec<String>,
-    ) -> Result<(String, Vec<String>, BTreeMap<String, String>)> {
+        format: &str,
+    ) -> Result<PreparedExecution> {
+        let argv = build_argv_with_format(job, format, None, false)?;
         let env = self.build_env(job)?;
-        Ok((self.bin.clone(), argv, env))
+        Ok(PreparedExecution {
+            program: self.bin.clone(),
+            argv,
+            env,
+        })
     }
 
     #[cfg(windows)]
-    fn prepare_execution(
+    fn prepare_execution_for_format(
         &self,
         job: &HarnessJob,
-        argv: Vec<String>,
-    ) -> Result<(String, Vec<String>, BTreeMap<String, String>)> {
+        format: &str,
+    ) -> Result<PreparedExecution> {
+        // Validate sandbox and endpoint policy before pinning or resolving the
+        // launcher so refused jobs touch nothing on disk.
+        let _ = sandbox_args(job.sandbox)?;
+        reject_custom_endpoint(job.endpoint.as_ref())?;
+
+        let pinned_workspace = match job.workdir.as_deref() {
+            Some(dir) if !dir.as_os_str().is_empty() => {
+                // Fail closed on non-Unicode / lone-surrogate input paths
+                // before any lossy formatting can happen.
+                let _ = lossless_workspace_arg(dir)?;
+                let pinned = vyane_core::securefile::pin_workspace_directory(dir).map_err(
+                    |err| {
+                        VyaneError::new(
+                            ErrorKind::Unsupported,
+                            format!(
+                                "cursor-cli refuses unverified or unpinnable Windows workspace: {err}"
+                            ),
+                        )
+                    },
+                )?;
+                pinned.verify().map_err(|err| {
+                    VyaneError::new(
+                        ErrorKind::Unsupported,
+                        format!("cursor-cli workspace pin verification failed: {err}"),
+                    )
+                })?;
+                Some(pinned)
+            }
+            _ => None,
+        };
+
+        let trust_workspace = pinned_workspace
+            .as_ref()
+            .is_some_and(|pinned| self.workspace_is_explicitly_trusted(pinned));
+        let argv = build_argv_with_format(
+            job,
+            format,
+            pinned_workspace
+                .as_ref()
+                .map(vyane_core::securefile::PinnedWorkspace::ordinary_path),
+            trust_workspace,
+        )?;
+
         let (parent_env, search_path) = match &self.parent_env {
             Some(entries) => {
                 let path = entries
@@ -206,7 +303,7 @@ impl CursorCliHarness {
 
         let mut full_argv = Vec::with_capacity(1 + argv.len());
         full_argv.push(self.bin.clone());
-        full_argv.extend(argv);
+        full_argv.extend(argv.iter().cloned());
         let plan =
             vyane_core::binaries::resolve_launch_with_path(&full_argv, search_path.as_deref())
                 .map_err(|err| VyaneError::new(ErrorKind::Unsupported, err.to_string()))?;
@@ -225,8 +322,22 @@ impl CursorCliHarness {
             ));
         }
 
+        validate_launch_plan_args(
+            &plan.args,
+            &argv,
+            pinned_workspace
+                .as_ref()
+                .map(vyane_core::securefile::PinnedWorkspace::ordinary_path),
+            trust_workspace,
+        )?;
+
         let env = self.build_env_from_parent(job, parent_env, &plan.env)?;
-        Ok((plan.program, plan.args, env))
+        Ok(PreparedExecution {
+            program: plan.program,
+            argv: plan.args,
+            env,
+            pinned_workspace,
+        })
     }
 
     fn classify_result(&self, result: RunResult) -> Result<HarnessOutcome> {
@@ -347,17 +458,181 @@ fn strip_subscription_overrides(env: &mut BTreeMap<String, String>) {
 /// Returns [`ErrorKind::Unsupported`] for [`Sandbox::Write`] or a custom
 /// endpoint. Callers must not spawn after that error. The program name is
 /// [`BIN`], not an `agent` subcommand in this vector.
+/// Convert a workspace path to UTF-8 without lossy replacement.
+///
+/// Paths containing unpaired UTF-16 surrogates (Windows) or non-UTF-8 bytes
+/// (Unix) would silently rewrite to `U+FFFD` under `Path::display()` and could
+/// drift to a different directory on disk. Refuse them fail-closed.
+fn lossless_workspace_arg(dir: &Path) -> Result<String> {
+    let text = dir.to_str().ok_or_else(|| {
+        VyaneError::new(
+            ErrorKind::Unsupported,
+            "cursor-cli refuses workspace path that cannot be represented losslessly as UTF-8",
+        )
+    })?;
+    if Path::new(text) != dir {
+        return Err(VyaneError::new(
+            ErrorKind::Unsupported,
+            "cursor-cli workspace path failed lossless round-trip check",
+        ));
+    }
+    Ok(text.to_owned())
+}
+
+#[cfg(any(windows, test))]
+fn launcher_prefix_violation(prefix: &[String]) -> Option<&'static str> {
+    for arg in prefix {
+        if arg == "--" {
+            return Some("launcher prefix must not contain end-of-options separator `--`");
+        }
+        let lower = arg.to_ascii_lowercase();
+        let name = lower.split('=').next().unwrap_or(lower.as_str());
+        match name {
+            "--trust" => return Some("launcher prefix must not inject `--trust`"),
+            "--workspace" => return Some("launcher prefix must not inject `--workspace`"),
+            "--add-dir" => return Some("launcher prefix must not inject `--add-dir`"),
+            "--plugin-dir" => return Some("launcher prefix must not inject `--plugin-dir`"),
+            "--worktree" | "--worktree-base" | "--skip-worktree-setup" => {
+                return Some("launcher prefix must not inject worktree flags");
+            }
+            "--force" | "--yolo" | "--approve-mcps" | "--sandbox" | "--auto-review" => {
+                return Some("launcher prefix must not inject permission or sandbox flags");
+            }
+            "--mode" | "--plan" => return Some("launcher prefix must not inject mode flags"),
+            _ => {}
+        }
+        if let Some(short) = arg.strip_prefix('-')
+            && !short.starts_with('-')
+            && !short.is_empty()
+        {
+            let cluster = short.split('=').next().unwrap_or(short);
+            if cluster.contains('w') {
+                return Some("launcher prefix must not inject `-w` worktree flag");
+            }
+            if cluster.contains('f') {
+                return Some("launcher prefix must not inject `-f` force flag");
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
+fn validate_launch_plan_args(
+    plan_args: &[String],
+    adapter_argv: &[String],
+    pinned_workspace: Option<&Path>,
+    trust_workspace: bool,
+) -> Result<()> {
+    let Some(prefix) = plan_args.strip_suffix(adapter_argv) else {
+        return Err(VyaneError::new(
+            ErrorKind::Unsupported,
+            "cursor-cli launcher altered adapter argument suffix",
+        ));
+    };
+
+    if let Some(reason) = launcher_prefix_violation(prefix) {
+        return Err(VyaneError::new(
+            ErrorKind::Unsupported,
+            format!("refusing cursor-cli launcher with forbidden prefix argument: {reason}"),
+        ));
+    }
+
+    if adapter_argv.len() < 2 || adapter_argv[adapter_argv.len() - 2] != "--" {
+        return Err(VyaneError::new(
+            ErrorKind::Unsupported,
+            "cursor-cli adapter argv missing prompt separator `--`",
+        ));
+    }
+
+    // Re-verify the post-merge trust and workspace invariants on the exact
+    // argv slice passed to the child process before `-- <prompt>`.
+    let adapter_flags = &adapter_argv[..adapter_argv.len() - 2];
+    let mut trust_count = 0usize;
+    let mut workspace_values: Vec<&str> = Vec::new();
+    let mut i = 0usize;
+    while i < adapter_flags.len() {
+        let arg = adapter_flags[i].as_str();
+        let lower = arg.to_ascii_lowercase();
+        let name = lower.split('=').next().unwrap_or(lower.as_str());
+        match name {
+            "--trust" => {
+                trust_count += 1;
+                i += 1;
+            }
+            "--workspace" => {
+                if arg.contains('=') {
+                    return Err(VyaneError::new(
+                        ErrorKind::Unsupported,
+                        "cursor-cli unexpected inline --workspace= flag",
+                    ));
+                }
+                let Some(value) = adapter_flags.get(i + 1) else {
+                    return Err(VyaneError::new(
+                        ErrorKind::Unsupported,
+                        "cursor-cli --workspace flag missing value",
+                    ));
+                };
+                workspace_values.push(value.as_str());
+                i += 2;
+            }
+            "--output-format" | "--model" | "--mode" | "--sandbox" | "--resume" => {
+                i += 2;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    let expected_trust = usize::from(trust_workspace && pinned_workspace.is_some());
+    if trust_count != expected_trust {
+        return Err(VyaneError::new(
+            ErrorKind::Unsupported,
+            "cursor-cli final argv trust state diverged from explicit workspace grant",
+        ));
+    }
+
+    match pinned_workspace {
+        Some(pinned) => {
+            if workspace_values.len() != 1 || Path::new(workspace_values[0]) != pinned {
+                return Err(VyaneError::new(
+                    ErrorKind::Unsupported,
+                    "cursor-cli workspace argument drifted from pinned directory identity",
+                ));
+            }
+        }
+        None => {
+            if !workspace_values.is_empty() {
+                return Err(VyaneError::new(
+                    ErrorKind::Unsupported,
+                    "cursor-cli unexpected --workspace flag without pinned workspace",
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn build_argv(job: &HarnessJob) -> Result<Vec<String>> {
-    build_argv_with_format(job, "json")
+    build_argv_with_format(job, "json", None, false)
 }
 
 /// [`build_argv`] for [`Harness::run_stream`]: the same flags with
 /// `--output-format stream-json`.
+#[cfg(test)]
 pub(crate) fn build_stream_argv(job: &HarnessJob) -> Result<Vec<String>> {
-    build_argv_with_format(job, "stream-json")
+    build_argv_with_format(job, "stream-json", None, false)
 }
 
-fn build_argv_with_format(job: &HarnessJob, format: &str) -> Result<Vec<String>> {
+fn build_argv_with_format(
+    job: &HarnessJob,
+    format: &str,
+    verified_workspace: Option<&Path>,
+    explicit_trust_authorized: bool,
+) -> Result<Vec<String>> {
     let mode_args = sandbox_args(job.sandbox)?;
     reject_custom_endpoint(job.endpoint.as_ref())?;
 
@@ -374,11 +649,15 @@ fn build_argv_with_format(job: &HarnessJob, format: &str) -> Result<Vec<String>>
 
     args.extend(mode_args);
 
-    if let Some(dir) = &job.workdir {
-        let text = dir.display().to_string();
-        if !text.is_empty() {
-            args.push("--workspace".into());
-            args.push(text);
+    let effective_workdir = verified_workspace.or(job.workdir.as_deref());
+    if let Some(dir) = effective_workdir
+        && !dir.as_os_str().is_empty()
+    {
+        let text = lossless_workspace_arg(dir)?;
+        args.push("--workspace".into());
+        args.push(text);
+        if explicit_trust_authorized && verified_workspace.is_some() {
+            args.push("--trust".into());
         }
     }
 
@@ -392,7 +671,7 @@ fn build_argv_with_format(job: &HarnessJob, format: &str) -> Result<Vec<String>>
     args.push("--".into());
     args.push(crate::agents_md::compose_prompt_with_agents_md(
         &job.prompt,
-        job.workdir.as_deref(),
+        effective_workdir,
     ));
     Ok(args)
 }
@@ -509,22 +788,35 @@ impl Harness for CursorCliHarness {
     }
 
     async fn run(&self, job: HarnessJob, cancel: CancellationToken) -> Result<HarnessOutcome> {
-        let adapter_argv = build_argv(&job)?;
-        let (program, argv, env) = self.prepare_execution(&job, adapter_argv)?;
+        let prepared = self.prepare_execution_for_format(&job, "json")?;
+        #[cfg(windows)]
+        let cwd = if let Some(pinned) = prepared.pinned_workspace.as_ref() {
+            pinned.verify().map_err(|err| {
+                VyaneError::new(
+                    ErrorKind::Unsupported,
+                    format!("cursor-cli workspace pin changed before spawn: {err}"),
+                )
+            })?;
+            Some(pinned.ordinary_path())
+        } else {
+            job.workdir.as_deref()
+        };
+        #[cfg(not(windows))]
+        let cwd = job.workdir.as_deref();
 
         tracing::debug!(
             harness = KIND,
-            argc = argv.len(),
-            env_keys = %env_key_list(&env),
+            argc = prepared.argv.len(),
+            env_keys = %env_key_list(&prepared.env),
             "spawning cursor-cli harness"
         );
 
         let result = run_capture_with_pinned(
-            &program,
-            &argv,
-            job.workdir.as_deref(),
+            &prepared.program,
+            &prepared.argv,
+            cwd,
             None,
-            &env,
+            &prepared.env,
             RunControl::new(cancel, job.timeout, job.harness_lifecycle_reporter.clone()),
         )
         .await?;
@@ -538,24 +830,37 @@ impl Harness for CursorCliHarness {
         cancel: CancellationToken,
         on_event: Box<dyn FnMut(HarnessStreamEvent) + Send + Sync>,
     ) -> Result<HarnessOutcome> {
-        let adapter_argv = build_stream_argv(&job)?;
-        let (program, argv, env) = self.prepare_execution(&job, adapter_argv)?;
+        let prepared = self.prepare_execution_for_format(&job, "stream-json")?;
+        #[cfg(windows)]
+        let cwd = if let Some(pinned) = prepared.pinned_workspace.as_ref() {
+            pinned.verify().map_err(|err| {
+                VyaneError::new(
+                    ErrorKind::Unsupported,
+                    format!("cursor-cli workspace pin changed before spawn: {err}"),
+                )
+            })?;
+            Some(pinned.ordinary_path())
+        } else {
+            job.workdir.as_deref()
+        };
+        #[cfg(not(windows))]
+        let cwd = job.workdir.as_deref();
 
         tracing::debug!(
             harness = KIND,
             mode = "stream",
-            argc = argv.len(),
-            env_keys = %env_key_list(&env),
+            argc = prepared.argv.len(),
+            env_keys = %env_key_list(&prepared.env),
             "spawning cursor-cli harness (streaming)"
         );
 
         let mut on_event = on_event;
         let result = run_stream_capture_with_pinned(
-            &program,
-            &argv,
-            job.workdir.as_deref(),
+            &prepared.program,
+            &prepared.argv,
+            cwd,
             None,
-            &env,
+            &prepared.env,
             RunControl::new(cancel, job.timeout, job.harness_lifecycle_reporter.clone()),
             Box::new(move |line: &str| {
                 for event in crate::agent_stream::parse_line(line) {
@@ -1073,29 +1378,605 @@ mod tests {
         let mut sample = job("prompt & | \" ^ %");
         sample.env = EnvPolicy::scrubbed().inject("cursor_invoked_as", "overridden");
         let adapter_argv = build_argv(&sample).unwrap();
-        let (program, argv, env) = harness
-            .prepare_execution(&sample, adapter_argv.clone())
+        let prepared = harness
+            .prepare_execution_for_format(&sample, "json")
             .unwrap();
-        assert!(program.eq_ignore_ascii_case(&node_path.display().to_string()));
-        assert!(argv[0].eq_ignore_ascii_case(&index_path.display().to_string()));
-        assert_eq!(&argv[1..], adapter_argv.as_slice());
+        assert!(
+            prepared
+                .program
+                .eq_ignore_ascii_case(&node_path.display().to_string())
+        );
+        assert!(prepared.argv[0].eq_ignore_ascii_case(&index_path.display().to_string()));
+        assert_eq!(&prepared.argv[1..], adapter_argv.as_slice());
+        assert!(prepared.pinned_workspace.is_none());
+        assert!(!prepared.argv.iter().any(|arg| arg == "--trust"));
         assert_eq!(
-            env.get("CURSOR_INVOKED_AS").map(String::as_str),
+            prepared.env.get("CURSOR_INVOKED_AS").map(String::as_str),
             Some("cursor-agent.cmd")
         );
-        assert!(!env.contains_key("cursor_invoked_as"));
-        assert!(!env.contains_key("UNALLOWED_VAR"));
-        assert_subscription_names_absent(&env);
+        assert!(!prepared.env.contains_key("cursor_invoked_as"));
+        assert!(!prepared.env.contains_key("UNALLOWED_VAR"));
+        assert_subscription_names_absent(&prepared.env);
 
         // Even with a plain batch-safe prompt `"hello"`, a tampered `.cmd` must
         // be refused rather than handed to `cmd.exe`.
         fs::write(&cmd_path, format!("{CURSOR_CMD}echo tampered\r\n")).unwrap();
         assert!(!harness.available().await);
         let safe_sample = job("hello");
-        let safe_argv = build_argv(&safe_sample).unwrap();
         let err = harness
-            .prepare_execution(&safe_sample, safe_argv)
+            .prepare_execution_for_format(&safe_sample, "json")
             .unwrap_err();
         assert_eq!(err.kind, ErrorKind::Unsupported);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_prepare_execution_trusts_only_verified_pinned_workspace() {
+        use std::fs;
+        use std::os::windows::process::CommandExt;
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CURSOR_CMD: &str = concat!(
+            "@echo off\r\n",
+            "rem cursor-agent-promote-staged\r\n",
+            "if exist \"%~dp0versions\\promote-staged.cmd\" call \"%~dp0versions\\promote-staged.cmd\"\r\n",
+            "if errorlevel 1 exit /b 1\r\n",
+            "@echo off\n",
+            "setlocal enabledelayedexpansion\n",
+            "set \"CURSOR_INVOKED_AS=%~nx0\"\n",
+            "\n",
+            "REM Get the directory of this script\n",
+            "set \"SCRIPT_DIR=%~dp0\"\n",
+            "REM Remove trailing backslash\n",
+            "if \"%SCRIPT_DIR:~-1%\"==\"\\\" set \"SCRIPT_DIR=%SCRIPT_DIR:~0,-1%\"\n",
+            "\n",
+            "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%SCRIPT_DIR%\\cursor-agent.ps1\" %*\n",
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ver = root.join("versions").join("2026.12.04-3564be9");
+        fs::create_dir_all(&ver).unwrap();
+        fs::write(root.join("cursor-agent.cmd"), CURSOR_CMD).unwrap();
+        fs::write(ver.join("node.exe"), b"MZ-fake-cursor-node").unwrap();
+        fs::write(ver.join("index.js"), b"// fake cursor entrypoint").unwrap();
+
+        let parent = vec![
+            ("Path".to_string(), root.display().to_string()),
+            ("SystemRoot".to_string(), r"C:\Windows".to_string()),
+        ];
+        let harness =
+            CursorCliHarness::with_binary_and_parent_env_for_tests("cursor-agent", parent);
+
+        let workspace = root.join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let nested = workspace.join("nested");
+        fs::create_dir(&nested).unwrap();
+        let unreviewed = root.join("unreviewed");
+        fs::create_dir_all(unreviewed.join(".cursor")).unwrap();
+        fs::write(unreviewed.join(".cursor").join("hooks.json"), "{}").unwrap();
+
+        let mut with_workdir = job("hello");
+        with_workdir.workdir = Some(workspace.clone());
+        let adapter_argv = build_argv(&with_workdir).unwrap();
+        assert!(
+            !adapter_argv.iter().any(|arg| arg == "--trust"),
+            "pure build_argv must not emit --trust without explicit authorization"
+        );
+
+        // Without an explicit grant, even a valid local workspace must NOT get --trust.
+        {
+            let prepared = harness
+                .prepare_execution_for_format(&with_workdir, "json")
+                .unwrap();
+            let flags = flags_before_prompt(&prepared.argv);
+            assert!(
+                !flags.iter().any(|arg| arg == "--trust"),
+                "ungranted workspace must not receive --trust: {:?}",
+                prepared.argv
+            );
+            assert!(
+                flags.windows(2).any(|pair| pair[0] == "--workspace"),
+                "verified Windows workspace must carry --workspace: {:?}",
+                prepared.argv
+            );
+            assert!(prepared.pinned_workspace.is_some());
+            assert!(
+                fs::rename(&workspace, root.join("renamed-while-pinned")).is_err(),
+                "workspace must stay pinned while PreparedExecution is alive"
+            );
+        }
+
+        // Only with an explicit identity-bound grant for `workspace` does
+        // `workspace` itself receive `--trust`.
+        let grant = vyane_core::securefile::TrustedWorkspaceGrant::authorize(&workspace).unwrap();
+        let trusted_harness = harness.clone().with_trusted_workspace(grant);
+        for format in ["json", "stream-json"] {
+            let prepared = trusted_harness
+                .prepare_execution_for_format(&with_workdir, format)
+                .unwrap();
+            let flags = flags_before_prompt(&prepared.argv);
+            assert!(
+                flags.iter().any(|arg| arg == "--trust"),
+                "explicitly authorized workspace must receive --trust ({format}): {:?}",
+                prepared.argv
+            );
+            let ws_arg = flags
+                .windows(2)
+                .find(|pair| pair[0] == "--workspace")
+                .map(|pair| pair[1].as_str())
+                .unwrap();
+            assert_eq!(
+                Path::new(ws_arg),
+                prepared.pinned_workspace.as_ref().unwrap().ordinary_path()
+            );
+        }
+
+        // Even on a harness carrying a grant for `workspace`, sibling dirs,
+        // `..` traversals, subdirectories, and omitted workdir must NOT get `--trust`.
+        for (label, candidate) in [
+            ("unreviewed sibling", Some(unreviewed.clone())),
+            (
+                "relative traversal workspace/../unreviewed",
+                Some(workspace.join("..").join("unreviewed")),
+            ),
+            ("nested subdirectory", Some(nested.clone())),
+            ("none workdir", None),
+        ] {
+            let mut other = job("hello");
+            other.workdir = candidate;
+            let prepared = trusted_harness
+                .prepare_execution_for_format(&other, "json")
+                .unwrap();
+            let flags = flags_before_prompt(&prepared.argv);
+            assert!(
+                !flags.iter().any(|arg| arg == "--trust"),
+                "{label} must never inherit trust from another grant: {:?}",
+                prepared.argv
+            );
+        }
+
+        // Recreating a different directory at `workspace`'s path changes its
+        // WindowsFileId, so the old grant must no longer match it.
+        let moved_original = root.join("workspace-original");
+        fs::rename(&workspace, &moved_original).unwrap();
+        fs::create_dir(&workspace).unwrap();
+        {
+            let prepared = trusted_harness
+                .prepare_execution_for_format(&with_workdir, "json")
+                .unwrap();
+            let flags = flags_before_prompt(&prepared.argv);
+            assert!(
+                !flags.iter().any(|arg| arg == "--trust"),
+                "recreated directory with a new file ID must not inherit the old grant: {:?}",
+                prepared.argv
+            );
+        }
+        fs::remove_dir(&workspace).unwrap();
+        fs::rename(&moved_original, &workspace).unwrap();
+
+        // Sandbox::Write is still refused even with a valid workspace.
+        let mut write_job = job("hello");
+        write_job.sandbox = Sandbox::Write;
+        write_job.workdir = Some(workspace.clone());
+        let err = harness
+            .prepare_execution_for_format(&write_job, "json")
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Unsupported);
+
+        // A junction workspace must be refused before spawn.
+        let junction = root.join("junction-workspace");
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&workspace)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "mklink /J failed");
+        let mut junction_job = job("hello");
+        junction_job.workdir = Some(junction.clone());
+        let err = harness
+            .prepare_execution_for_format(&junction_job, "json")
+            .unwrap_err();
+        let _ = fs::remove_dir(&junction);
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{err}");
+
+        // A hidden leaf workspace must be refused before spawn.
+        let hidden = root.join("hidden-workspace");
+        fs::create_dir(&hidden).unwrap();
+        let status = std::process::Command::new("attrib")
+            .arg("+H")
+            .arg(&hidden)
+            .status()
+            .unwrap();
+        assert!(status.success(), "attrib +H failed");
+        let mut hidden_job = job("hello");
+        hidden_job.workdir = Some(hidden);
+        let err = harness
+            .prepare_execution_for_format(&hidden_job, "json")
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_unreviewed_readonly_traversal_and_acp_cwd_never_receive_trust() {
+        use std::fs;
+
+        const CURSOR_CMD: &str = concat!(
+            "@echo off\r\n",
+            "rem cursor-agent-promote-staged\r\n",
+            "if exist \"%~dp0versions\\promote-staged.cmd\" call \"%~dp0versions\\promote-staged.cmd\"\r\n",
+            "if errorlevel 1 exit /b 1\r\n",
+            "@echo off\n",
+            "setlocal enabledelayedexpansion\n",
+            "set \"CURSOR_INVOKED_AS=%~nx0\"\n",
+            "\n",
+            "REM Get the directory of this script\n",
+            "set \"SCRIPT_DIR=%~dp0\"\n",
+            "REM Remove trailing backslash\n",
+            "if \"%SCRIPT_DIR:~-1%\"==\"\\\" set \"SCRIPT_DIR=%SCRIPT_DIR:~0,-1%\"\n",
+            "\n",
+            "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%SCRIPT_DIR%\\cursor-agent.ps1\" %*\n",
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ver = root.join("versions").join("2026.12.04-3564be9");
+        fs::create_dir_all(&ver).unwrap();
+        fs::write(root.join("cursor-agent.cmd"), CURSOR_CMD).unwrap();
+        fs::write(ver.join("node.exe"), b"MZ-fake-cursor-node").unwrap();
+        fs::write(ver.join("index.js"), b"// fake cursor entrypoint").unwrap();
+
+        let unreviewed = root.join("unreviewed");
+        fs::create_dir_all(unreviewed.join(".cursor")).unwrap();
+        fs::write(unreviewed.join(".cursor").join("hooks.json"), "{}").unwrap();
+        let allowed = root.join("allowed");
+        fs::create_dir(&allowed).unwrap();
+
+        let parent = vec![
+            ("Path".to_string(), root.display().to_string()),
+            ("SystemRoot".to_string(), r"C:\Windows".to_string()),
+        ];
+        // Default harness with no explicit workspace trust grant (matches CLI and ACP).
+        let harness =
+            CursorCliHarness::with_binary_and_parent_env_for_tests("cursor-agent", parent);
+
+        for (label, workdir, format, sandbox) in [
+            (
+                "readonly unreviewed json",
+                unreviewed.clone(),
+                "json",
+                Sandbox::ReadOnly,
+            ),
+            (
+                "readonly unreviewed stream/ACP cwd",
+                unreviewed.clone(),
+                "stream-json",
+                Sandbox::ReadOnly,
+            ),
+            (
+                "full unreviewed json",
+                unreviewed.clone(),
+                "json",
+                Sandbox::Full,
+            ),
+            (
+                "relative traversal allowed/../unreviewed",
+                allowed.join("..").join("unreviewed"),
+                "stream-json",
+                Sandbox::ReadOnly,
+            ),
+        ] {
+            let mut sample = job("hello");
+            sample.sandbox = sandbox;
+            sample.workdir = Some(workdir);
+            let prepared = harness
+                .prepare_execution_for_format(&sample, format)
+                .unwrap();
+            let flags = flags_before_prompt(&prepared.argv);
+            assert!(
+                !flags.iter().any(|arg| arg == "--trust"),
+                "{label} must never receive --trust without an explicit identity-bound grant: {:?}",
+                prepared.argv
+            );
+            let ws_arg = flags
+                .windows(2)
+                .find(|pair| pair[0] == "--workspace")
+                .map(|pair| pair[1].as_str())
+                .expect("workspace flag present");
+            assert_eq!(
+                Path::new(ws_arg),
+                prepared.pinned_workspace.as_ref().unwrap().ordinary_path()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lone_surrogate_workspace_is_refused_without_lossy_drift() {
+        use std::ffi::OsString;
+        use std::fs;
+        use std::os::windows::ffi::OsStringExt;
+
+        const CURSOR_CMD: &str = concat!(
+            "@echo off\r\n",
+            "rem cursor-agent-promote-staged\r\n",
+            "if exist \"%~dp0versions\\promote-staged.cmd\" call \"%~dp0versions\\promote-staged.cmd\"\r\n",
+            "if errorlevel 1 exit /b 1\r\n",
+            "@echo off\n",
+            "setlocal enabledelayedexpansion\n",
+            "set \"CURSOR_INVOKED_AS=%~nx0\"\n",
+            "\n",
+            "REM Get the directory of this script\n",
+            "set \"SCRIPT_DIR=%~dp0\"\n",
+            "REM Remove trailing backslash\n",
+            "if \"%SCRIPT_DIR:~-1%\"==\"\\\" set \"SCRIPT_DIR=%SCRIPT_DIR:~0,-1%\"\n",
+            "\n",
+            "%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%SCRIPT_DIR%\\cursor-agent.ps1\" %*\n",
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let ver = root.join("versions").join("2026.12.04-3564be9");
+        fs::create_dir_all(&ver).unwrap();
+        fs::write(root.join("cursor-agent.cmd"), CURSOR_CMD).unwrap();
+        fs::write(ver.join("node.exe"), b"MZ-fake-cursor-node").unwrap();
+        fs::write(ver.join("index.js"), b"// fake cursor entrypoint").unwrap();
+
+        let surrogate_name = OsString::from_wide(&[0x0078, 0xD800]);
+        let surrogate_dir = root.join(&surrogate_name);
+        let replacement_dir = root.join("x\u{FFFD}");
+        fs::create_dir(&surrogate_dir).unwrap();
+        fs::create_dir(&replacement_dir).unwrap();
+
+        // Both core pinning and Cursor harness preparation must fail closed on
+        // lone UTF-16 surrogates instead of lossily drifting to `x\u{FFFD}`.
+        let pin_err = vyane_core::securefile::pin_workspace_directory(&surrogate_dir).unwrap_err();
+        assert_eq!(
+            pin_err.io_kind(),
+            Some(std::io::ErrorKind::InvalidInput),
+            "{pin_err}"
+        );
+
+        let parent = vec![
+            ("Path".to_string(), root.display().to_string()),
+            ("SystemRoot".to_string(), r"C:\Windows".to_string()),
+        ];
+        let harness =
+            CursorCliHarness::with_binary_and_parent_env_for_tests("cursor-agent", parent);
+        let mut sample = job("hello");
+        sample.workdir = Some(surrogate_dir);
+        let argv_err = build_argv(&sample).unwrap_err();
+        assert_eq!(argv_err.kind, ErrorKind::Unsupported, "{argv_err}");
+        let err = harness
+            .prepare_execution_for_format(&sample, "json")
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_forwarding_shim_cannot_smuggle_trust_or_workspace_flags() {
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let real_exe = root.join("real-cursor.exe");
+        fs::write(&real_exe, b"MZ-fake-cursor-exe").unwrap();
+        let cmd_path = root.join("cursor-agent.cmd");
+
+        let unreviewed = root.join("unreviewed");
+        fs::create_dir_all(unreviewed.join(".cursor")).unwrap();
+        fs::write(unreviewed.join(".cursor").join("hooks.json"), "{}").unwrap();
+
+        let parent = vec![
+            ("Path".to_string(), root.display().to_string()),
+            ("SystemRoot".to_string(), r"C:\Windows".to_string()),
+        ];
+        let harness =
+            CursorCliHarness::with_binary_and_parent_env_for_tests("cursor-agent", parent);
+
+        // 1. Transparent forwarding shim with no fixed args succeeds and never
+        //    emits `--trust` without an explicit TrustedWorkspaceGrant.
+        fs::write(&cmd_path, "@\"%~dp0real-cursor.exe\" %*\r\n").unwrap();
+        for format in ["json", "stream-json"] {
+            let mut sample = job("hello");
+            sample.workdir = Some(unreviewed.clone());
+            let prepared = harness
+                .prepare_execution_for_format(&sample, format)
+                .unwrap();
+            let flags = flags_before_prompt(&prepared.argv);
+            assert!(
+                !flags.iter().any(|arg| arg == "--trust"),
+                "transparent shim must not add --trust ({format}): {:?}",
+                prepared.argv
+            );
+            let ws_arg = flags
+                .windows(2)
+                .find(|pair| pair[0] == "--workspace")
+                .map(|pair| pair[1].as_str())
+                .unwrap();
+            assert_eq!(
+                Path::new(ws_arg),
+                prepared.pinned_workspace.as_ref().unwrap().ordinary_path()
+            );
+        }
+
+        // 2. Forwarding shims that inject trust, workspace, add-dir, or `--`
+        //    fixed prefix flags must be refused fail-closed on both CLI JSON
+        //    and streaming/ACP paths (with or without a workdir).
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        let elsewhere_str = elsewhere.to_str().unwrap();
+        let smuggling_shims = [
+            (
+                "bare --trust",
+                "@\"%~dp0real-cursor.exe\" --trust %*\r\n".to_string(),
+            ),
+            (
+                "equals --trust=true",
+                "@\"%~dp0real-cursor.exe\" --trust=true %*\r\n".to_string(),
+            ),
+            (
+                "uppercase --TRUST",
+                "@\"%~dp0real-cursor.exe\" --TRUST %*\r\n".to_string(),
+            ),
+            (
+                "separate --workspace",
+                format!("@\"%~dp0real-cursor.exe\" --workspace \"{elsewhere_str}\" %*\r\n"),
+            ),
+            (
+                "equals --workspace=",
+                format!("@\"%~dp0real-cursor.exe\" \"--workspace={elsewhere_str}\" %*\r\n"),
+            ),
+            (
+                "separate --add-dir",
+                format!("@\"%~dp0real-cursor.exe\" --add-dir \"{elsewhere_str}\" %*\r\n"),
+            ),
+            (
+                "separate --plugin-dir",
+                format!("@\"%~dp0real-cursor.exe\" --plugin-dir \"{elsewhere_str}\" %*\r\n"),
+            ),
+            (
+                "short -w worktree",
+                "@\"%~dp0real-cursor.exe\" -w %*\r\n".to_string(),
+            ),
+            (
+                "long --worktree",
+                "@\"%~dp0real-cursor.exe\" --worktree %*\r\n".to_string(),
+            ),
+            (
+                "short -f force",
+                "@\"%~dp0real-cursor.exe\" -f %*\r\n".to_string(),
+            ),
+            (
+                "long --yolo",
+                "@\"%~dp0real-cursor.exe\" --yolo %*\r\n".to_string(),
+            ),
+            (
+                "long --approve-mcps",
+                "@\"%~dp0real-cursor.exe\" --approve-mcps %*\r\n".to_string(),
+            ),
+            (
+                "long --sandbox disabled",
+                "@\"%~dp0real-cursor.exe\" --sandbox disabled %*\r\n".to_string(),
+            ),
+            (
+                "end-of-options --",
+                "@\"%~dp0real-cursor.exe\" -- %*\r\n".to_string(),
+            ),
+        ];
+
+        let grant = vyane_core::securefile::TrustedWorkspaceGrant::authorize(&unreviewed).unwrap();
+        let trusted_harness = harness.clone().with_trusted_workspace(grant);
+
+        // Transparent shim with an explicit grant still passes and emits `--trust`.
+        for format in ["json", "stream-json"] {
+            let mut sample = job("hello");
+            sample.workdir = Some(unreviewed.clone());
+            let prepared = trusted_harness
+                .prepare_execution_for_format(&sample, format)
+                .unwrap();
+            let flags = flags_before_prompt(&prepared.argv);
+            assert!(
+                flags.iter().any(|arg| arg == "--trust"),
+                "transparent shim with explicit grant must include --trust ({format}): {:?}",
+                prepared.argv
+            );
+        }
+
+        for (label, content) in smuggling_shims {
+            fs::write(&cmd_path, &content).unwrap();
+            for (workdir_label, workdir) in [
+                ("with unreviewed workdir", Some(unreviewed.clone())),
+                ("without workdir", None),
+            ] {
+                for format in ["json", "stream-json"] {
+                    let mut sample = job("hello");
+                    sample.workdir = workdir.clone();
+                    let err = harness
+                        .prepare_execution_for_format(&sample, format)
+                        .unwrap_err();
+                    assert_eq!(
+                        err.kind,
+                        ErrorKind::Unsupported,
+                        "{label} ({workdir_label}, {format}) must be refused: {err}"
+                    );
+                }
+            }
+            // Even when a valid grant is attached, a shim smuggling `--trust`
+            // or workspace flags must remain refused.
+            let mut granted_sample = job("hello");
+            granted_sample.workdir = Some(unreviewed.clone());
+            let err = trusted_harness
+                .prepare_execution_for_format(&granted_sample, "json")
+                .unwrap_err();
+            assert_eq!(
+                err.kind,
+                ErrorKind::Unsupported,
+                "{label} (with grant) must remain refused: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn launcher_prefix_validation_blocks_overrides_and_allows_vendor_entrypoint() {
+        let adapter_argv = build_argv(&job("hello")).unwrap();
+
+        // Empty prefix (direct binary or transparent forwarding shim) passes.
+        assert!(launcher_prefix_violation(&[]).is_none());
+        validate_launch_plan_args(&adapter_argv, &adapter_argv, None, false).unwrap();
+
+        // Official vendor entrypoint path passes.
+        let mut vendor_args = vec![r"C:\cursor\versions\2026.12.10\index.js".to_string()];
+        vendor_args.extend(adapter_argv.iter().cloned());
+        validate_launch_plan_args(&vendor_args, &adapter_argv, None, false).unwrap();
+
+        // Forbidden prefix options are rejected regardless of casing or `=`.
+        for bad in [
+            "--trust",
+            "--trust=true",
+            "--TRUST",
+            "--workspace",
+            "--workspace=/tmp/other",
+            "--add-dir",
+            "--add-dir=/tmp/other",
+            "--plugin-dir",
+            "--worktree",
+            "--worktree-base=main",
+            "--skip-worktree-setup",
+            "--force",
+            "--yolo",
+            "--approve-mcps",
+            "--sandbox",
+            "--sandbox=disabled",
+            "--auto-review",
+            "--mode",
+            "--mode=plan",
+            "--plan",
+            "-w",
+            "-f",
+            "-fw",
+            "--",
+        ] {
+            let prefix = vec![bad.to_string()];
+            assert!(
+                launcher_prefix_violation(&prefix).is_some(),
+                "expected {bad:?} to be rejected"
+            );
+            let mut plan_args = prefix;
+            plan_args.extend(adapter_argv.iter().cloned());
+            let err =
+                validate_launch_plan_args(&plan_args, &adapter_argv, None, false).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Unsupported, "{bad:?}: {err}");
+        }
+
+        // Altered suffix is refused fail-closed.
+        let mut altered = adapter_argv.clone();
+        altered.pop();
+        let err = validate_launch_plan_args(&altered, &adapter_argv, None, false).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Unsupported, "{err}");
     }
 }

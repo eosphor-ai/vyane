@@ -663,9 +663,260 @@ pub fn pin_directory(path: impl AsRef<Path>) -> Result<PinnedDirectory, SecureFi
     }
 }
 
-// Windows primitives for pinning a mutable working directory. They are
-// building blocks only: nothing in the crate calls them yet, so non-test
-// builds expect the dead-code lint.
+/// Windows handle metadata used to enforce file and workspace isolation
+/// boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowsHandleBoundaryInfo {
+    /// Win32 `dwFileAttributes` from the open handle.
+    pub file_attributes: u32,
+    /// Win32 `ReparseTag` (`0` when `FILE_ATTRIBUTE_REPARSE_POINT` is clear).
+    pub reparse_tag: u32,
+    /// Win32 `nNumberOfLinks` from `GetFileInformationByHandle`.
+    pub number_of_links: u32,
+}
+
+/// Why a Windows file or directory handle fails boundary validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsBoundaryViolation {
+    /// Multiple hard links (`nNumberOfLinks > 1`) alias the underlying object.
+    HardLink { links: u32 },
+    /// A reparse point (name surrogate on directories, or any reparse point on
+    /// strict regular files) could redirect outside the isolated boundary.
+    ReparsePoint { tag: u32 },
+    /// Sensitive Windows attribute bits (`HIDDEN`, `SYSTEM`, or `DEVICE`) are
+    /// set on the inspected handle.
+    SensitiveAttributes { attributes: u32 },
+}
+
+/// A verified Windows workspace directory held pinned so no component from the
+/// volume root to the leaf can be renamed, deleted, or swapped while a child
+/// process starts.
+///
+/// Unlike [`PinnedDirectory`], construction enforces strict workspace boundary
+/// checks on every component (wide name-surrogate reparse tag rejection,
+/// `nNumberOfLinks <= 1`, sensitive attribute-bit checks, local non-UNC volume,
+/// and verified ordinary path conversion from the handle's final path).
+/// On POSIX the value cannot be constructed: [`pin_workspace_directory`]
+/// returns [`SecureFileError::PinDirectoryUnsupported`].
+#[must_use = "the workspace stays pinned only while this value is held"]
+pub struct PinnedWorkspace {
+    #[cfg(windows)]
+    pinned: PinnedDirectory,
+    #[cfg(windows)]
+    ordinary_path: PathBuf,
+    #[cfg(windows)]
+    frozen_id: WindowsFileId,
+    #[cfg(unix)]
+    _never: std::convert::Infallible,
+}
+
+impl fmt::Debug for PinnedWorkspace {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(windows)]
+        {
+            formatter
+                .debug_struct("PinnedWorkspace")
+                .field("ordinary_path", &self.ordinary_path)
+                .field("open_directories", &self.pinned.files.len())
+                .finish()
+        }
+        #[cfg(unix)]
+        {
+            let _ = self;
+            formatter.write_str("PinnedWorkspace")
+        }
+    }
+}
+
+#[cfg(unix)]
+impl PinnedWorkspace {
+    fn dead(&self) -> ! {
+        match self._never {}
+    }
+
+    /// Verified ordinary path of the pinned workspace directory.
+    #[must_use]
+    pub fn ordinary_path(&self) -> &Path {
+        self.dead()
+    }
+
+    /// Borrow the underlying pinned directory chain.
+    #[must_use]
+    pub fn pinned(&self) -> &PinnedDirectory {
+        self.dead()
+    }
+
+    /// Re-verify every level of the pinned workspace against its frozen
+    /// identity and strict boundary rules.
+    pub fn verify(&self) -> Result<(), SecureFileError> {
+        self.dead()
+    }
+}
+
+#[cfg(windows)]
+impl PinnedWorkspace {
+    /// Verified ordinary path (`C:\...`) derived from the pinned handle.
+    #[must_use]
+    pub fn ordinary_path(&self) -> &Path {
+        &self.ordinary_path
+    }
+
+    /// Borrow the underlying pinned directory chain.
+    #[must_use]
+    pub fn pinned(&self) -> &PinnedDirectory {
+        &self.pinned
+    }
+
+    /// Frozen volume serial and 128-bit file ID of the pinned workspace leaf.
+    #[must_use]
+    pub fn file_id(&self) -> WindowsFileId {
+        self.frozen_id
+    }
+
+    /// Re-verify every level of the pinned workspace against its frozen
+    /// identity, name-surrogate reparse tags, link count, and sensitive
+    /// attributes.
+    pub fn verify(&self) -> Result<(), SecureFileError> {
+        win::verify_pinned_leaf_with_policy(&self.pinned, &self.frozen_id, true)
+    }
+}
+
+/// An explicit, identity-bound authorization granting workspace trust to one
+/// specific verified Windows directory.
+///
+/// Construction requires the target directory to pass [`pin_workspace_directory`]
+/// (local non-UNC volume, no name-surrogate/untagged reparse points, no
+/// hardlinks, no sensitive leaf attributes, lossless Unicode ordinary path)
+/// and freezes both its ordinary path and its 128-bit [`WindowsFileId`].
+/// Matching against a later [`PinnedWorkspace`] requires the exact same
+/// frozen directory object (never a sibling reached via `..`, a subdirectory,
+/// or a recreated directory at the same path).
+///
+/// On POSIX the value cannot be constructed: [`Self::authorize`] returns
+/// [`SecureFileError::PinDirectoryUnsupported`].
+#[derive(Clone)]
+pub struct TrustedWorkspaceGrant {
+    #[cfg(windows)]
+    ordinary_path: PathBuf,
+    #[cfg(windows)]
+    frozen_id: WindowsFileId,
+    #[cfg(unix)]
+    _never: std::convert::Infallible,
+}
+
+impl fmt::Debug for TrustedWorkspaceGrant {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(windows)]
+        {
+            formatter
+                .debug_struct("TrustedWorkspaceGrant")
+                .field("ordinary_path", &self.ordinary_path)
+                .field("frozen_id", &self.frozen_id)
+                .finish()
+        }
+        #[cfg(unix)]
+        {
+            let _ = self;
+            formatter.write_str("TrustedWorkspaceGrant")
+        }
+    }
+}
+
+#[cfg(unix)]
+impl TrustedWorkspaceGrant {
+    fn dead(&self) -> ! {
+        match self._never {}
+    }
+
+    /// Authorize `path` for explicit workspace trust. Unsupported on POSIX.
+    pub fn authorize(path: impl AsRef<Path>) -> Result<Self, SecureFileError> {
+        let _ = path;
+        Err(SecureFileError::PinDirectoryUnsupported)
+    }
+
+    /// Whether `pinned` refers to the exact directory object authorized here.
+    #[must_use]
+    pub fn matches_pinned(&self, pinned: &PinnedWorkspace) -> bool {
+        let _ = pinned;
+        self.dead()
+    }
+}
+
+#[cfg(windows)]
+impl TrustedWorkspaceGrant {
+    /// Pin, validate, and freeze the exact directory identity of `path` as an
+    /// explicit workspace-trust grant.
+    pub fn authorize(path: impl AsRef<Path>) -> Result<Self, SecureFileError> {
+        let pinned = pin_workspace_directory(path)?;
+        Ok(Self {
+            ordinary_path: pinned.ordinary_path().to_path_buf(),
+            frozen_id: pinned.file_id(),
+        })
+    }
+
+    /// Verified ordinary path frozen at authorization time.
+    #[must_use]
+    pub fn ordinary_path(&self) -> &Path {
+        &self.ordinary_path
+    }
+
+    /// Whether `pinned` passes live re-verification and names the exact same
+    /// frozen directory object (`WindowsFileId` and ordinary path) authorized
+    /// by this grant.
+    #[must_use]
+    pub fn matches_pinned(&self, pinned: &PinnedWorkspace) -> bool {
+        pinned.verify().is_ok()
+            && pinned.file_id() == self.frozen_id
+            && pinned.ordinary_path() == self.ordinary_path
+    }
+}
+
+/// Pin and validate a local Windows workspace directory.
+///
+/// Opens every component from the volume root to `path` without
+/// `FILE_SHARE_DELETE`, rejects name-surrogate or untagged reparse points,
+/// hardlinks (`nNumberOfLinks > 1`), sensitive attribute bits (`DEVICE` on any
+/// level; `HIDDEN`, `SYSTEM`, or `DEVICE` on the leaf), remote/UNC locations,
+/// and verbatim paths that cannot round-trip safely to an ordinary `C:\...`
+/// path, then re-verifies the entire pinned chain against the frozen file ID.
+///
+/// On POSIX this fails with [`SecureFileError::PinDirectoryUnsupported`].
+pub fn pin_workspace_directory(path: impl AsRef<Path>) -> Result<PinnedWorkspace, SecureFileError> {
+    #[cfg(unix)]
+    {
+        let _ = path;
+        Err(SecureFileError::PinDirectoryUnsupported)
+    }
+    #[cfg(windows)]
+    {
+        win::pin_workspace_directory(path.as_ref())
+    }
+}
+
+/// Validate that an already-open regular file handle satisfies Windows
+/// isolation boundary rules: not a directory, not a reparse point, not
+/// hardlinked (`nNumberOfLinks <= 1`), and free of sensitive attribute bits
+/// (`HIDDEN`, `SYSTEM`, `DEVICE`).
+///
+/// On POSIX this is a no-op and returns `Ok(())`.
+pub fn verify_regular_file_boundary(
+    file: &File,
+    path: Option<&Path>,
+) -> Result<(), SecureFileError> {
+    #[cfg(unix)]
+    {
+        let _ = (file, path);
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        win::verify_regular_file_boundary(file, path)
+    }
+}
+
+// Windows primitives for pinning a mutable working directory. Some helpers are
+// building blocks not yet called outside tests, so non-test builds expect the
+// dead-code lint on those remaining primitives.
 
 /// Volume serial number and 128-bit file ID of `file`
 /// (`GetFileInformationByHandleEx(FileIdInfo)`).
@@ -681,7 +932,6 @@ pub(crate) fn file_id_info(file: &File) -> Result<WindowsFileId, SecureFileError
 /// names expanded, and on-disk letter case. A volume without a drive letter
 /// fails here rather than returning a `\\?\Volume{...}` path.
 #[cfg(windows)]
-#[cfg_attr(not(test), expect(dead_code, reason = "primitive not wired yet"))]
 pub(crate) fn final_path_by_handle(file: &File) -> Result<PathBuf, SecureFileError> {
     win::final_path_by_handle(file).map_err(SecureFileError::from)
 }
@@ -697,7 +947,6 @@ pub(crate) fn volume_fs_name(file: &File) -> Result<String, SecureFileError> {
 /// Whether `file` is reached over a remote protocol
 /// (`GetFileInformationByHandleEx(FileRemoteProtocolInfo)` succeeds).
 #[cfg(windows)]
-#[cfg_attr(not(test), expect(dead_code, reason = "primitive not wired yet"))]
 pub(crate) fn is_remote(file: &File) -> Result<bool, SecureFileError> {
     win::is_remote(file).map_err(SecureFileError::from)
 }
@@ -705,7 +954,6 @@ pub(crate) fn is_remote(file: &File) -> Result<bool, SecureFileError> {
 /// Whether `file` is on a network location: [`is_remote`], or its final path
 /// is UNC. The final path is only queried when the handle is not remote.
 #[cfg(windows)]
-#[cfg_attr(not(test), expect(dead_code, reason = "primitive not wired yet"))]
 pub(crate) fn is_network_location_by_handle(file: &File) -> Result<bool, SecureFileError> {
     network_location_lazily(|| is_remote(file), || final_path_by_handle(file))
 }
@@ -718,10 +966,11 @@ impl PinnedDirectory {
     /// of the pinned path, from the volume root to the leaf, is opened again
     /// without following a reparse point at that level. The object found at
     /// each level must be a directory, must not carry a name-surrogate
-    /// reparse tag, and must have the identity of the handle held for that
-    /// level; at the leaf that is `expected`. Checking every level is what
-    /// catches a parent replaced by a link to the original parent, which a
-    /// single open of the full path would follow. An identity mismatch is
+    /// reparse tag, must not be hardlinked (`nNumberOfLinks > 1`) or marked
+    /// `FILE_ATTRIBUTE_DEVICE`, and must have the identity of the handle held
+    /// for that level; at the leaf that is `expected`. Checking every level is
+    /// what catches a parent replaced by a link to the original parent, which
+    /// a single open of the full path would follow. An identity mismatch is
     /// [`io::ErrorKind::InvalidData`], a name surrogate has the `ELOOP`
     /// kind, and a non-directory is [`io::ErrorKind::NotADirectory`].
     ///
@@ -729,17 +978,9 @@ impl PinnedDirectory {
     /// check: it sees a replacement that is still in place, not one made and
     /// undone between two of its opens. The pin's sharing mode is what stops
     /// those renames where it is enforced.
-    ///
-    /// The tag test here is [`is_name_surrogate_reparse_tag`], which is
-    /// wider than the [`is_link_reparse_tag`] test [`pin_directory`] applies
-    /// when it pins. A level carrying another name-surrogate tag (a WSL
-    /// symlink, a container or silo link) is pinned but always fails this
-    /// recheck. Nothing calls this recheck yet; the Windows working-directory
-    /// entry point that will call it is planned to apply the same wide test
-    /// when pinning, so both sides agree.
-    #[cfg_attr(not(test), expect(dead_code, reason = "primitive not wired yet"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "workspace uses strict verify"))]
     pub(crate) fn verify_leaf(&self, expected: &WindowsFileId) -> Result<(), SecureFileError> {
-        win::verify_pinned_leaf(self, expected)
+        win::verify_pinned_leaf_with_policy(self, expected, false)
     }
 }
 
@@ -761,7 +1002,6 @@ impl PinnedDirectory {
 /// given directly or smuggled after `\\?\UNC\`, and a path that is not
 /// verbatim fail. Every refusal is [`io::ErrorKind::InvalidInput`].
 #[cfg(windows)]
-#[cfg_attr(not(test), expect(dead_code, reason = "primitive not wired yet"))]
 pub(crate) fn ordinary_path_from_verbatim(path: &Path) -> Result<PathBuf, SecureFileError> {
     use std::ffi::OsString;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -870,7 +1110,10 @@ fn verbatim_name_problem(name: &[u16]) -> Option<&'static str> {
     if name.iter().any(|unit| special(*unit)) {
         return Some("path component contains a character Win32 file names cannot hold");
     }
-    if is_reserved_dos_name(&String::from_utf16_lossy(name)) {
+    let Ok(decoded) = String::from_utf16(name) else {
+        return Some("path component contains an unpaired UTF-16 surrogate");
+    };
+    if is_reserved_dos_name(&decoded) {
         return Some("path component is a DOS device name");
     }
     None
@@ -1076,10 +1319,14 @@ mod posix {
 const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 #[cfg(any(windows, test))]
 const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
-#[cfg(any(windows, test))]
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
+const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0000_0004;
 #[cfg(windows)]
-const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+const FILE_ATTRIBUTE_DEVICE: u32 = 0x0000_0040;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+const SENSITIVE_LEAF_ATTRIBUTES: u32 =
+    FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_DEVICE;
 #[cfg(any(windows, test))]
 const S_IFMT: u32 = 0o170000;
 #[cfg(any(windows, test))]
@@ -1186,7 +1433,6 @@ fn acl_problem(
 /// `IsReparseTagNameSurrogate` in `winnt.h` is a macro, so `windows-sys` has
 /// no symbol for it. A set bit means the reparse point names another object,
 /// the way a symlink, junction, or volume mount point does.
-#[cfg(any(windows, test))]
 const REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
 
 /// `IsReparseTagNameSurrogate`: whether `tag` redirects to another name.
@@ -1195,20 +1441,86 @@ const REPARSE_TAG_NAME_SURROGATE: u32 = 0x2000_0000;
 /// and volume mount points), WSL symlinks, and silo global links. False for
 /// cloud-file placeholders, deduplication, compression, and `0`. This is wider
 /// than [`is_link_reparse_tag`], which only names the first two tags.
-#[cfg(any(windows, test))]
 const fn is_name_surrogate_reparse_tag(tag: u32) -> bool {
     tag & REPARSE_TAG_NAME_SURROGATE != 0
+}
+
+/// Evaluate whether a Windows directory handle violates isolation boundaries.
+///
+/// Every level rejects name-surrogate reparse points, untagged reparse points
+/// (`FILE_ATTRIBUTE_REPARSE_POINT` with tag `0`), hardlink aliases
+/// (`nNumberOfLinks > 1`), and `FILE_ATTRIBUTE_DEVICE`. When `enforce_leaf_attributes`
+/// is `true` (used on the leaf workspace directory), `FILE_ATTRIBUTE_HIDDEN`
+/// and `FILE_ATTRIBUTE_SYSTEM` are also refused while standard OS ancestors
+/// such as the volume root (`C:\`) or `AppData` remain traversable.
+#[must_use]
+pub const fn classify_windows_directory_boundary(
+    info: WindowsHandleBoundaryInfo,
+    enforce_leaf_attributes: bool,
+) -> Option<WindowsBoundaryViolation> {
+    if is_name_surrogate_reparse_tag(info.reparse_tag)
+        || (info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 && info.reparse_tag == 0)
+    {
+        return Some(WindowsBoundaryViolation::ReparsePoint {
+            tag: info.reparse_tag,
+        });
+    }
+    if info.number_of_links > 1 {
+        return Some(WindowsBoundaryViolation::HardLink {
+            links: info.number_of_links,
+        });
+    }
+    let sensitive_mask = if enforce_leaf_attributes {
+        SENSITIVE_LEAF_ATTRIBUTES
+    } else {
+        FILE_ATTRIBUTE_DEVICE
+    };
+    let sensitive = info.file_attributes & sensitive_mask;
+    if sensitive != 0 {
+        return Some(WindowsBoundaryViolation::SensitiveAttributes {
+            attributes: sensitive,
+        });
+    }
+    None
+}
+
+/// Evaluate whether a Windows regular-file handle violates strict isolation
+/// boundaries: any reparse point, any hardlink (`nNumberOfLinks > 1`), or any
+/// sensitive attribute bit (`HIDDEN`, `SYSTEM`, `DEVICE`).
+#[must_use]
+pub const fn classify_windows_file_boundary(
+    info: WindowsHandleBoundaryInfo,
+) -> Option<WindowsBoundaryViolation> {
+    if info.file_attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || is_name_surrogate_reparse_tag(info.reparse_tag)
+    {
+        return Some(WindowsBoundaryViolation::ReparsePoint {
+            tag: info.reparse_tag,
+        });
+    }
+    if info.number_of_links > 1 {
+        return Some(WindowsBoundaryViolation::HardLink {
+            links: info.number_of_links,
+        });
+    }
+    let sensitive = info.file_attributes & SENSITIVE_LEAF_ATTRIBUTES;
+    if sensitive != 0 {
+        return Some(WindowsBoundaryViolation::SensitiveAttributes {
+            attributes: sensitive,
+        });
+    }
+    None
 }
 
 /// Volume serial number and 128-bit file ID of an open file
 /// (`GetFileInformationByHandleEx(FileIdInfo)`).
 #[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct WindowsFileId {
+pub struct WindowsFileId {
     /// 64-bit volume serial number.
-    pub(crate) volume_serial: u64,
+    pub volume_serial: u64,
     /// `FILE_ID_128.Identifier`, the 128-bit ID in little-endian byte order.
-    pub(crate) file_id: [u8; 16],
+    pub file_id: [u8; 16],
 }
 
 #[cfg(any(windows, test))]
@@ -1332,7 +1644,7 @@ fn is_reserved_dos_name(component: &str) -> bool {
 #[cfg(windows)]
 #[allow(
     unsafe_code,
-    reason = "Win32 CreateFile, GetFileInformationByHandle(Ex) (attribute tag, FileIdInfo, FileRemoteProtocolInfo), GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, security-descriptor, and token calls have no safe wrapper in this workspace. The private/link/surrogate decisions are the safe acl_problem, classify_windows_link, and is_name_surrogate_reparse_tag functions."
+    reason = "Win32 CreateFile, GetFileInformationByHandle(Ex) (attribute tag, BY_HANDLE_FILE_INFORMATION link count, FileIdInfo, FileRemoteProtocolInfo), GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, security-descriptor, and token calls have no safe wrapper in this workspace. The private/link/surrogate/boundary decisions are the safe acl_problem, classify_windows_link, is_name_surrogate_reparse_tag, classify_windows_directory_boundary, and classify_windows_file_boundary functions."
 )]
 mod win {
     use std::ffi::{OsStr, OsString};
@@ -1363,23 +1675,26 @@ mod win {
         PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TokenOwner, TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
-        FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_GENERIC_WRITE, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-        FILE_READ_DATA, FILE_REMOTE_PROTOCOL_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FILE_WRITE_DATA, FileAttributeTagInfo, FileIdInfo,
-        FileRemoteProtocolInfo, FindClose, FindFirstFileW, FlushFileBuffers,
-        GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
-        MOVEFILE_REPLACE_EXISTING, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, READ_CONTROL,
-        ReOpenFile, SYNCHRONIZE, VOLUME_NAME_DOS, WIN32_FIND_DATAW, WRITE_DAC,
+        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ALL_ACCESS,
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_TAG_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE, FILE_ID_INFO,
+        FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_REMOTE_PROTOCOL_INFO,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
+        FileAttributeTagInfo, FileIdInfo, FileRemoteProtocolInfo, FindClose, FindFirstFileW,
+        FlushFileBuffers, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, MOVEFILE_REPLACE_EXISTING,
+        MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, READ_CONTROL, ReOpenFile, SYNCHRONIZE,
+        VOLUME_NAME_DOS, WIN32_FIND_DATAW, WRITE_DAC,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows_sys::core::PWSTR;
 
     use super::{
-        AceRecord, OpenFlags, PinnedDirectory, PrivateProblem, SID_ADMINISTRATORS,
-        SID_OWNER_RIGHTS, SID_SYSTEM, SecureFileError, SecureTarget, WindowsFileId, acl_problem,
-        eisdir, eloop, enotdir, eperm, is_link_reparse_tag, is_name_surrogate_reparse_tag, path_io,
+        AceRecord, OpenFlags, PinnedDirectory, PinnedWorkspace, PrivateProblem, SID_ADMINISTRATORS,
+        SID_OWNER_RIGHTS, SID_SYSTEM, SecureFileError, SecureTarget, WindowsBoundaryViolation,
+        WindowsFileId, WindowsHandleBoundaryInfo, acl_problem, classify_windows_directory_boundary,
+        classify_windows_file_boundary, eisdir, eloop, enotdir, eperm, is_link_reparse_tag,
+        path_io,
     };
 
     const S_IWRITE: u32 = 0o200;
@@ -1420,6 +1735,18 @@ mod win {
         assert!(super::ACCESS_ALLOWED_ACE_TYPE as u32 == ACCESS_ALLOWED_ACE_TYPE);
         assert!(super::ACCESS_DENIED_ACE_TYPE as u32 == ACCESS_DENIED_ACE_TYPE);
         assert!(super::ACCESS_ALLOWED_CALLBACK_ACE_TYPE as u32 == ACCESS_ALLOWED_CALLBACK_ACE_TYPE);
+        assert!(
+            super::FILE_ATTRIBUTE_HIDDEN
+                == windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN
+        );
+        assert!(
+            super::FILE_ATTRIBUTE_SYSTEM
+                == windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_SYSTEM
+        );
+        assert!(
+            super::FILE_ATTRIBUTE_DEVICE
+                == windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DEVICE
+        );
         assert!(
             super::FILE_ATTRIBUTE_REPARSE_POINT
                 == windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
@@ -1761,6 +2088,79 @@ mod win {
         } else {
             Ok((info.FileAttributes, info.ReparseTag))
         }
+    }
+
+    fn handle_boundary_info(handle: HANDLE) -> io::Result<WindowsHandleBoundaryInfo> {
+        let (attrs, tag) = attributes_and_tag(handle)?;
+        let mut by_handle = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `handle` is open and `by_handle` is a writable struct.
+        let ok = unsafe { GetFileInformationByHandle(handle, &mut by_handle) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(WindowsHandleBoundaryInfo {
+            file_attributes: attrs | by_handle.dwFileAttributes,
+            reparse_tag: tag,
+            number_of_links: by_handle.nNumberOfLinks,
+        })
+    }
+
+    fn boundary_violation_error(
+        path: Option<&Path>,
+        violation: WindowsBoundaryViolation,
+    ) -> SecureFileError {
+        match violation {
+            WindowsBoundaryViolation::ReparsePoint { .. } => match path {
+                Some(path) => eloop(path),
+                None => SecureFileError::from(io::Error::new(
+                    super::filesystem_loop_kind(),
+                    "Too many levels of symbolic links",
+                )),
+            },
+            WindowsBoundaryViolation::HardLink { links } => {
+                let what = format!("refusing hardlinked object (nNumberOfLinks={links})");
+                let source = io::Error::new(io::ErrorKind::PermissionDenied, what.clone());
+                match path {
+                    Some(path) => super::with_path(path, source, &what),
+                    None => SecureFileError::Io {
+                        message: what,
+                        source,
+                    },
+                }
+            }
+            WindowsBoundaryViolation::SensitiveAttributes { attributes } => {
+                let what =
+                    format!("refusing object with sensitive Windows attributes ({attributes:#x})");
+                let source = io::Error::new(io::ErrorKind::PermissionDenied, what.clone());
+                match path {
+                    Some(path) => super::with_path(path, source, &what),
+                    None => SecureFileError::Io {
+                        message: what,
+                        source,
+                    },
+                }
+            }
+        }
+    }
+
+    pub(super) fn verify_regular_file_boundary(
+        file: &File,
+        path: Option<&Path>,
+    ) -> Result<(), SecureFileError> {
+        let info = handle_boundary_info(file.as_raw_handle()).map_err(|err| map_io(path, err))?;
+        if let Some(violation) = classify_windows_file_boundary(info) {
+            return Err(boundary_violation_error(path, violation));
+        }
+        if info.file_attributes & super::FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return Err(match path {
+                Some(path) => eisdir(path),
+                None => SecureFileError::from(io::Error::new(
+                    io::ErrorKind::IsADirectory,
+                    "Is a directory",
+                )),
+            });
+        }
+        Ok(())
     }
 
     struct Found {
@@ -2320,7 +2720,33 @@ mod win {
     const PIN_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE;
 
     pub(super) fn pin_directory(path: &Path) -> Result<PinnedDirectory, SecureFileError> {
-        pin_chain(path, PIN_SHARE, PIN_SHARE)
+        pin_chain(path, PIN_SHARE, PIN_SHARE, false)
+    }
+
+    pub(super) fn pin_workspace_directory(path: &Path) -> Result<PinnedWorkspace, SecureFileError> {
+        let pinned = pin_chain(path, PIN_SHARE, PIN_SHARE, true)?;
+        let leaf = pinned.fd()?;
+        if super::is_network_location_by_handle(leaf)? {
+            let source = io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing remote or UNC network location as a pinned workspace",
+            );
+            return Err(super::with_path(
+                pinned.path(),
+                source,
+                "refusing remote or UNC network location as a pinned workspace",
+            ));
+        }
+        let frozen_id = file_id_info(leaf).map_err(|err| path_io(pinned.path(), err))?;
+        let final_verbatim =
+            final_path_by_handle(leaf).map_err(|err| path_io(pinned.path(), err))?;
+        let ordinary_path = super::ordinary_path_from_verbatim(&final_verbatim)?;
+        verify_pinned_leaf_with_policy(&pinned, &frozen_id, true)?;
+        Ok(PinnedWorkspace {
+            pinned,
+            ordinary_path,
+            frozen_id,
+        })
     }
 
     /// Test-only pin whose leaf handle also shares delete, so a test can
@@ -2331,7 +2757,7 @@ mod win {
     pub(super) fn pin_directory_with_unlocked_leaf(
         path: &Path,
     ) -> Result<PinnedDirectory, SecureFileError> {
-        pin_chain(path, PIN_SHARE | FILE_SHARE_DELETE, PIN_SHARE)
+        pin_chain(path, PIN_SHARE | FILE_SHARE_DELETE, PIN_SHARE, false)
     }
 
     /// Test-only pin that holds the chain of `opened` but reports `reported`
@@ -2347,7 +2773,7 @@ mod win {
         reported: &Path,
     ) -> Result<PinnedDirectory, SecureFileError> {
         let share = PIN_SHARE | FILE_SHARE_DELETE;
-        let mut pinned = pin_chain(opened, share, share)?;
+        let mut pinned = pin_chain(opened, share, share, false)?;
         let reported = std::path::absolute(reported).map_err(|err| path_io(reported, err))?;
         assert_eq!(pin_stages(&reported).len(), pinned.files.len());
         pinned.path = reported;
@@ -2358,6 +2784,7 @@ mod win {
         path: &Path,
         leaf_share: u32,
         ancestor_share: u32,
+        strict_workspace: bool,
     ) -> Result<PinnedDirectory, SecureFileError> {
         let absolute = std::path::absolute(path).map_err(|err| path_io(path, err))?;
         let stages = pin_stages(&absolute);
@@ -2373,11 +2800,8 @@ mod win {
         };
         let leaf_index = stages.len() - 1;
         for (index, stage) in stages.into_iter().enumerate() {
-            let share = if index == leaf_index {
-                leaf_share
-            } else {
-                ancestor_share
-            };
+            let is_leaf = index == leaf_index;
+            let share = if is_leaf { leaf_share } else { ancestor_share };
             let opened = create_file(
                 &stage,
                 FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
@@ -2387,21 +2811,31 @@ mod win {
             )
             .map_err(|err| path_io(&stage, err))?;
             let file = opened.into_file();
-            let (attrs, tag) =
-                attributes_and_tag(file.as_raw_handle()).map_err(|err| path_io(&stage, err))?;
-            // Only symlinks and mount points are refused here, which keeps
-            // `pin_directory` as it was. `verify_pinned_leaf` refuses every
-            // name-surrogate tag, so a level with another one (a WSL
-            // symlink, a container or silo link) pins but fails that
-            // recheck. The Windows working-directory entry point that will
-            // call the recheck is planned to use the wide test here too.
-            if is_link_reparse_tag(tag) {
-                pinned.files.push(file);
-                return Err(eloop(&stage));
-            }
-            if attrs & super::FILE_ATTRIBUTE_DIRECTORY == 0 {
-                pinned.files.push(file);
-                return Err(enotdir(&stage));
+            if strict_workspace {
+                let info = handle_boundary_info(file.as_raw_handle())
+                    .map_err(|err| path_io(&stage, err))?;
+                if let Some(violation) = classify_windows_directory_boundary(info, is_leaf) {
+                    pinned.files.push(file);
+                    return Err(boundary_violation_error(Some(&stage), violation));
+                }
+                if info.file_attributes & super::FILE_ATTRIBUTE_DIRECTORY == 0 {
+                    pinned.files.push(file);
+                    return Err(enotdir(&stage));
+                }
+            } else {
+                let (attrs, tag) =
+                    attributes_and_tag(file.as_raw_handle()).map_err(|err| path_io(&stage, err))?;
+                // Legacy `pin_directory` refuses symlinks and mount points
+                // while `pin_workspace_directory` enforces the wider
+                // name-surrogate, link-count, and sensitive-attribute policy.
+                if is_link_reparse_tag(tag) {
+                    pinned.files.push(file);
+                    return Err(eloop(&stage));
+                }
+                if attrs & super::FILE_ATTRIBUTE_DIRECTORY == 0 {
+                    pinned.files.push(file);
+                    return Err(enotdir(&stage));
+                }
             }
             pinned.files.push(file);
         }
@@ -2547,9 +2981,10 @@ mod win {
         super::with_path(path, source, "pinned directory identity changed")
     }
 
-    pub(super) fn verify_pinned_leaf(
+    pub(super) fn verify_pinned_leaf_with_policy(
         pinned: &PinnedDirectory,
         expected: &WindowsFileId,
+        strict_leaf_attributes: bool,
     ) -> Result<(), SecureFileError> {
         let path = pinned.path();
         let held_leaf = file_id_info(pinned.fd()?).map_err(|err| path_io(path, err))?;
@@ -2561,11 +2996,13 @@ mod win {
         if stages.len() != pinned.files.len() {
             return Err(identity_changed(path));
         }
+        let leaf_index = stages.len().saturating_sub(1);
         // Root first: by the time a level is opened by its full path, every
         // level above it has just been found to be the held, non-link
         // directory. `FILE_FLAG_OPEN_REPARSE_POINT` only applies to the last
         // component of each open, which is the level being checked.
-        for (stage, held) in stages.iter().zip(&pinned.files) {
+        for (index, (stage, held)) in stages.iter().zip(&pinned.files).enumerate() {
+            let is_leaf = index == leaf_index;
             let held_id = file_id_info(held).map_err(|err| path_io(stage, err))?;
             // Attribute-only access with full sharing never conflicts with
             // the pinned handles and never takes a lock of its own.
@@ -2578,12 +3015,14 @@ mod win {
             )
             .map_err(|err| path_io(stage, err))?
             .into_file();
-            let (attrs, tag) =
-                attributes_and_tag(reopened.as_raw_handle()).map_err(|err| path_io(stage, err))?;
-            if is_name_surrogate_reparse_tag(tag) {
-                return Err(eloop(stage));
+            let info = handle_boundary_info(reopened.as_raw_handle())
+                .map_err(|err| path_io(stage, err))?;
+            if let Some(violation) =
+                classify_windows_directory_boundary(info, strict_leaf_attributes && is_leaf)
+            {
+                return Err(boundary_violation_error(Some(stage), violation));
             }
-            if attrs & super::FILE_ATTRIBUTE_DIRECTORY == 0 {
+            if info.file_attributes & super::FILE_ATTRIBUTE_DIRECTORY == 0 {
                 return Err(enotdir(stage));
             }
             let found = file_id_info(&reopened).map_err(|err| path_io(stage, err))?;
@@ -2600,9 +3039,6 @@ mod win {
     /// older 64-bit file index. Tests compare it with the FileIdInfo layout.
     #[cfg(test)]
     pub(super) fn legacy_file_index(file: &File) -> io::Result<u64> {
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-        };
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: `file` keeps the handle open and `info` is writable.
         let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
@@ -3504,6 +3940,18 @@ mod tests {
         ] {
             assert!(check(bad).is_some(), "{bad:?}");
         }
+        // Unpaired UTF-16 surrogates would silently drift to U+FFFD under lossy
+        // conversion and must always be rejected.
+        for lone_surrogate in [
+            &[0x0078u16, 0xD800][..],
+            &[0x0078u16, 0xDC00][..],
+            &[0xD800u16][..],
+        ] {
+            assert!(
+                verbatim_name_problem(lone_surrogate).is_some(),
+                "{lone_surrogate:x?}"
+            );
+        }
     }
 
     /// UNC paths in both spellings are network locations; drive, device, and
@@ -3917,5 +4365,220 @@ mod tests {
         let pinned = pin_directory(&leaf).unwrap();
         assert!(fs::rename(&leaf, dir.path().join("moved")).is_err());
         drop(pinned);
+    }
+
+    #[test]
+    fn windows_boundary_decision_tables_reject_hardlinks_reparse_and_sensitive_bits() {
+        const IO_REPARSE_TAG_LX_SYMLINK: u32 = 0xA000_001D;
+        const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+        const DIR_ATTR: u32 = 0x0000_0010;
+        const NORMAL_FILE_ATTR: u32 = 0x0000_0020;
+
+        // Clean regular directory (both ancestor and leaf) and clean file pass.
+        let clean_dir = WindowsHandleBoundaryInfo {
+            file_attributes: DIR_ATTR,
+            reparse_tag: 0,
+            number_of_links: 1,
+        };
+        assert_eq!(classify_windows_directory_boundary(clean_dir, false), None);
+        assert_eq!(classify_windows_directory_boundary(clean_dir, true), None);
+
+        let clean_file = WindowsHandleBoundaryInfo {
+            file_attributes: NORMAL_FILE_ATTR,
+            reparse_tag: 0,
+            number_of_links: 1,
+        };
+        assert_eq!(classify_windows_file_boundary(clean_file), None);
+
+        // Hardlink (`nNumberOfLinks > 1`) is always refused for both files and directories.
+        let hardlinked_file = WindowsHandleBoundaryInfo {
+            number_of_links: 2,
+            ..clean_file
+        };
+        assert_eq!(
+            classify_windows_file_boundary(hardlinked_file),
+            Some(WindowsBoundaryViolation::HardLink { links: 2 })
+        );
+        let hardlinked_dir = WindowsHandleBoundaryInfo {
+            number_of_links: 3,
+            ..clean_dir
+        };
+        assert_eq!(
+            classify_windows_directory_boundary(hardlinked_dir, false),
+            Some(WindowsBoundaryViolation::HardLink { links: 3 })
+        );
+
+        // Name-surrogate and untagged reparse points are refused on directories.
+        for (attrs, tag) in [
+            (
+                DIR_ATTR | FILE_ATTRIBUTE_REPARSE_POINT,
+                IO_REPARSE_TAG_SYMLINK,
+            ),
+            (
+                DIR_ATTR | FILE_ATTRIBUTE_REPARSE_POINT,
+                IO_REPARSE_TAG_MOUNT_POINT,
+            ),
+            (
+                DIR_ATTR | FILE_ATTRIBUTE_REPARSE_POINT,
+                IO_REPARSE_TAG_LX_SYMLINK,
+            ),
+            (DIR_ATTR | FILE_ATTRIBUTE_REPARSE_POINT, 0),
+        ] {
+            let info = WindowsHandleBoundaryInfo {
+                file_attributes: attrs,
+                reparse_tag: tag,
+                number_of_links: 1,
+            };
+            assert_eq!(
+                classify_windows_directory_boundary(info, false),
+                Some(WindowsBoundaryViolation::ReparsePoint { tag }),
+                "attrs={attrs:#x} tag={tag:#x}"
+            );
+        }
+
+        // Non-surrogate cloud placeholder stays allowed on directories,
+        // but strict regular-file boundaries reject every reparse point.
+        let cloud_dir = WindowsHandleBoundaryInfo {
+            file_attributes: DIR_ATTR | FILE_ATTRIBUTE_REPARSE_POINT,
+            reparse_tag: IO_REPARSE_TAG_CLOUD,
+            number_of_links: 1,
+        };
+        assert_eq!(classify_windows_directory_boundary(cloud_dir, true), None);
+        let cloud_file = WindowsHandleBoundaryInfo {
+            file_attributes: NORMAL_FILE_ATTR | FILE_ATTRIBUTE_REPARSE_POINT,
+            reparse_tag: IO_REPARSE_TAG_CLOUD,
+            number_of_links: 1,
+        };
+        assert_eq!(
+            classify_windows_file_boundary(cloud_file),
+            Some(WindowsBoundaryViolation::ReparsePoint {
+                tag: IO_REPARSE_TAG_CLOUD
+            })
+        );
+
+        // HIDDEN and SYSTEM are allowed on ancestor OS dirs (C:\, AppData)
+        // but rejected on the leaf workspace and on regular files.
+        let hidden_system_dir = WindowsHandleBoundaryInfo {
+            file_attributes: DIR_ATTR | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM,
+            reparse_tag: 0,
+            number_of_links: 1,
+        };
+        assert_eq!(
+            classify_windows_directory_boundary(hidden_system_dir, false),
+            None
+        );
+        assert_eq!(
+            classify_windows_directory_boundary(hidden_system_dir, true),
+            Some(WindowsBoundaryViolation::SensitiveAttributes {
+                attributes: FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM
+            })
+        );
+
+        // FILE_ATTRIBUTE_DEVICE is always rejected at any level.
+        let device_dir = WindowsHandleBoundaryInfo {
+            file_attributes: DIR_ATTR | FILE_ATTRIBUTE_DEVICE,
+            reparse_tag: 0,
+            number_of_links: 1,
+        };
+        assert_eq!(
+            classify_windows_directory_boundary(device_dir, false),
+            Some(WindowsBoundaryViolation::SensitiveAttributes {
+                attributes: FILE_ATTRIBUTE_DEVICE
+            })
+        );
+
+        let hidden_file = WindowsHandleBoundaryInfo {
+            file_attributes: NORMAL_FILE_ATTR | FILE_ATTRIBUTE_HIDDEN,
+            reparse_tag: 0,
+            number_of_links: 1,
+        };
+        assert_eq!(
+            classify_windows_file_boundary(hidden_file),
+            Some(WindowsBoundaryViolation::SensitiveAttributes {
+                attributes: FILE_ATTRIBUTE_HIDDEN
+            })
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_pin_workspace_and_regular_file_boundary_enforce_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+
+        // A clean local directory pins, returns an ordinary C:\... path,
+        // passes verify(), and prevents renaming while pinned.
+        {
+            let pinned = pin_workspace_directory(&workspace).unwrap();
+            assert!(
+                !pinned
+                    .ordinary_path()
+                    .to_string_lossy()
+                    .starts_with(r"\\?\")
+            );
+            assert_eq!(pinned.ordinary_path().file_name().unwrap(), "workspace");
+            pinned.verify().unwrap();
+            assert!(fs::rename(&workspace, dir.path().join("moved-ws")).is_err());
+        }
+
+        // A junction leaf or junction parent is refused.
+        let junction_leaf = dir.path().join("junc-leaf");
+        create_junction(&junction_leaf, &workspace);
+        let err = pin_workspace_directory(&junction_leaf).unwrap_err();
+        let _ = fs::remove_dir(&junction_leaf);
+        assert_kind(&err, filesystem_loop_kind());
+
+        // A hidden leaf workspace is refused.
+        let hidden_dir = dir.path().join("hidden-ws");
+        fs::create_dir(&hidden_dir).unwrap();
+        assert!(
+            std::process::Command::new("attrib")
+                .arg("+H")
+                .arg(&hidden_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let err = pin_workspace_directory(&hidden_dir).unwrap_err();
+        assert_kind(&err, std::io::ErrorKind::PermissionDenied);
+
+        // A regular file is refused as a workspace.
+        let regular = dir.path().join("plain.txt");
+        fs::write(&regular, b"hello").unwrap();
+        let err = pin_workspace_directory(&regular).unwrap_err();
+        assert_kind(&err, std::io::ErrorKind::NotADirectory);
+
+        // `verify_regular_file_boundary` accepts a clean file, rejects a
+        // hardlinked file (`nNumberOfLinks > 1`), and rejects a hidden file.
+        {
+            let file = open_nofollow(&regular, OpenFlags::RDONLY, 0).unwrap();
+            verify_regular_file_boundary(&file, Some(&regular)).unwrap();
+        }
+        let hardlink = dir.path().join("hardlink.txt");
+        fs::hard_link(&regular, &hardlink).unwrap();
+        {
+            let file = open_nofollow(&hardlink, OpenFlags::RDONLY, 0).unwrap();
+            let err = verify_regular_file_boundary(&file, Some(&hardlink)).unwrap_err();
+            assert_kind(&err, std::io::ErrorKind::PermissionDenied);
+            assert!(
+                err.to_string().contains("nNumberOfLinks=2"),
+                "unexpected error: {err}"
+            );
+        }
+        fs::remove_file(&hardlink).unwrap();
+        assert!(
+            std::process::Command::new("attrib")
+                .arg("+H")
+                .arg(&regular)
+                .status()
+                .unwrap()
+                .success()
+        );
+        {
+            let file = open_nofollow(&regular, OpenFlags::RDONLY, 0).unwrap();
+            let err = verify_regular_file_boundary(&file, Some(&regular)).unwrap_err();
+            assert_kind(&err, std::io::ErrorKind::PermissionDenied);
+        }
     }
 }

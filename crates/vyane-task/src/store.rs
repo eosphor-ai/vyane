@@ -60,6 +60,27 @@ pub trait TaskStore: Send + Sync {
         at: DateTime<Utc>,
     ) -> Result<TaskRecord>;
 
+    /// Attach the ledger `run_id` written by lost-worker reconciliation onto an
+    /// already-`Interrupted` task row without changing its state or timestamps.
+    ///
+    /// Implementations must be idempotent when the row already carries the
+    /// exact same `ledger_run_id`, and must refuse non-`Interrupted` rows or
+    /// attempts to overwrite a different `ledger_run_id`.
+    fn attach_interrupted_ledger_run_id(
+        &self,
+        _owner: &str,
+        id: &str,
+        _expected_revision: u64,
+        _expected_executor_epoch: u64,
+        _ledger_run_id: &str,
+    ) -> Result<TaskRecord> {
+        Err(crate::TaskStoreError::InvalidState {
+            id: id.to_string(),
+            operation: "attach interrupted ledger run id to",
+            state: crate::TaskState::Interrupted,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn claim_expired(
         &self,

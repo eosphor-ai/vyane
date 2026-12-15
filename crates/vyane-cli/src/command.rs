@@ -1933,12 +1933,42 @@ pub(crate) fn reconcile_detached_process(
     record: TaskRecord,
 ) -> Result<TaskRecord> {
     let reconciled = reconcile_detached_controller(store, paths, record)?;
-    account_lost_worker_run(storage, paths, &reconciled);
-    Ok(reconciled)
+    Ok(account_lost_worker_run(store, storage, paths, reconciled))
 }
 
 /// Stable `error` text of the run record appended for a lost worker.
 const LOST_WORKER_RUN_ERROR: &str = "worker_lost";
+
+/// Link the lost-worker ledger `run_id` back onto the durable `Interrupted`
+/// task row so `vyane task status --json` exposes both `ledger_run_id` and
+/// `failure_summary` directly, matching the `cancelled` settlement path.
+fn attach_lost_worker_ledger_run_id(
+    store: &SqliteTaskStore,
+    id: &str,
+    ledger_run_id: &str,
+) -> Result<TaskRecord> {
+    loop {
+        let latest = store
+            .get(LOCAL_TASK_OWNER, id)?
+            .ok_or_else(|| anyhow!("durable task `{id}` was not found"))?;
+        if latest.state != DurableTaskState::Interrupted
+            || latest.ledger_run_id.as_deref() == Some(ledger_run_id)
+        {
+            return Ok(latest);
+        }
+        match store.attach_interrupted_ledger_run_id(
+            LOCAL_TASK_OWNER,
+            id,
+            latest.revision,
+            latest.executor_epoch,
+            ledger_run_id,
+        ) {
+            Ok(updated) => return Ok(updated),
+            Err(TaskStoreError::Conflict { .. }) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
 
 /// A detached worker that is lost mid-run (killed, crashed, host restarted)
 /// never appends its run record, so `history` would not show the run. Once a
@@ -1951,20 +1981,36 @@ const LOST_WORKER_RUN_ERROR: &str = "worker_lost";
 /// The ledger append is skipped when a record with that `run_id` already
 /// exists (the worker appended it before it died), and the check shares the
 /// ledger lock, so concurrent or repeated reconcilers leave exactly one record.
-/// The plan is removed once the record is accounted for; a failed attempt
-/// keeps it, and the next status, list or cancel retries. A missing plan means
-/// the worker was lost before any dispatch began, so there is no run to record.
-/// Failures are reported on stderr and never fail the read itself.
-fn account_lost_worker_run(storage: &StoragePaths, paths: &TaskPaths, record: &TaskRecord) {
+/// Once the ledger entry is accounted for, the same `run_id` is written back
+/// onto the task row's `ledger_run_id` before removing `run-plan.json`; a
+/// failed attempt keeps the plan so the next status, list, or cancel retries.
+/// A missing plan means the worker was lost before any dispatch began (or was
+/// already accounted for), so there is no run to record. Failures are reported
+/// on stderr and never fail the read itself.
+fn account_lost_worker_run(
+    store: &SqliteTaskStore,
+    storage: &StoragePaths,
+    paths: &TaskPaths,
+    record: TaskRecord,
+) -> TaskRecord {
     if record.state != DurableTaskState::Interrupted
         || record.failure_code != Some(FailureCode::WorkerLost)
     {
-        return;
+        return record;
     }
-    let accounted = (|| -> Result<()> {
+    let accounted = (|| -> Result<Option<TaskRecord>> {
         let Some(plan) = paths.read_run_plan_optional()? else {
-            return Ok(());
+            // A concurrent reconciler may have linked `ledger_run_id` and
+            // removed `run-plan.json` after we read our snapshot. Re-read the
+            // row so every concurrent status caller observes the linked ID.
+            if record.ledger_run_id.is_none()
+                && let Some(fresh) = store.get(LOCAL_TASK_OWNER, &record.id)?
+            {
+                return Ok(Some(fresh));
+            }
+            return Ok(None);
         };
+        let run_id = plan.run_id.clone();
         let run = RunRecord {
             run_id: plan.run_id,
             owner: record.owner.clone(),
@@ -1987,13 +2033,31 @@ fn account_lost_worker_run(storage: &StoragePaths, paths: &TaskPaths, record: &T
             labels: plan.labels,
         };
         vyane_service::record_lost_run(storage, &run)?;
-        paths.remove_run_plan()
+        let linked = attach_lost_worker_ledger_run_id(store, &record.id, &run_id)?;
+        if let Err(error) = paths.remove_run_plan() {
+            eprintln!(
+                "{}",
+                crate::output::format_lost_run_record_failed_line(
+                    &record.id,
+                    &format!("{error:#}")
+                )
+            );
+        }
+        Ok(Some(linked))
     })();
-    if let Err(error) = accounted {
-        eprintln!(
-            "{}",
-            crate::output::format_lost_run_record_failed_line(&record.id, &format!("{error:#}"))
-        );
+    match accounted {
+        Ok(Some(linked)) => linked,
+        Ok(None) => record,
+        Err(error) => {
+            eprintln!(
+                "{}",
+                crate::output::format_lost_run_record_failed_line(
+                    &record.id,
+                    &format!("{error:#}")
+                )
+            );
+            record
+        }
     }
 }
 
@@ -2213,7 +2277,7 @@ async fn run_task_cancel(args: TaskCancelArgs) -> Result<ExitCode> {
         // Cancellation that found the worker already gone settles
         // `worker_lost`; account for its run like a status read would.
         if let Ok(Some(current)) = store.get(LOCAL_TASK_OWNER, &args.id) {
-            account_lost_worker_run(&storage, &paths, &current);
+            let _ = account_lost_worker_run(&store, &storage, &paths, current);
         }
         return code;
     }
@@ -5280,6 +5344,22 @@ mod tests {
         let observed = reconcile_detached_process(&store, &storage, &paths, running).unwrap();
         assert_eq!(observed.state, DurableTaskState::Interrupted);
         assert_eq!(observed.failure_code, Some(FailureCode::WorkerLost));
+        assert_eq!(
+            observed.ledger_run_id.as_deref(),
+            Some(plan.run_id.as_str())
+        );
+        let persisted = store.get(LOCAL_TASK_OWNER, &created.id).unwrap().unwrap();
+        assert_eq!(
+            persisted.ledger_run_id.as_deref(),
+            Some(plan.run_id.as_str())
+        );
+        let summary = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(durable_failure_summary(&storage, &observed))
+            .expect("worker_lost run must produce a failure summary");
+        assert_eq!(summary.ledger_run_id, plan.run_id);
+        assert_eq!(summary.message, LOST_WORKER_RUN_ERROR);
+        assert_eq!(summary.error_kind, None);
         for _ in 0..3 {
             let again =
                 reconcile_detached_process(&store, &storage, &paths, observed.clone()).unwrap();
@@ -5334,6 +5414,10 @@ mod tests {
                     let observed =
                         reconcile_detached_process(&store, &storage, &paths, running).unwrap();
                     assert_eq!(observed.state, DurableTaskState::Interrupted);
+                    assert_eq!(
+                        observed.ledger_run_id.as_deref(),
+                        Some("0198c0de-0000-7000-8000-00000000a002")
+                    );
                 });
             }
         });
@@ -5341,6 +5425,48 @@ mod tests {
         let records = ledger_lines(&storage);
         assert_eq!(records.len(), 1, "{records:?}");
         assert_eq!(records[0]["status"], "interrupted");
+        let persisted = store.get(LOCAL_TASK_OWNER, &created.id).unwrap().unwrap();
+        assert_eq!(
+            persisted.ledger_run_id.as_deref(),
+            Some("0198c0de-0000-7000-8000-00000000a002")
+        );
+    }
+
+    /// A late reconciler holding an Interrupted snapshot from before a peer
+    /// linked `ledger_run_id` and deleted `run-plan.json` must re-read the
+    /// durable row and return the linked `ledger_run_id` instead of `None`.
+    #[test]
+    fn late_reconciler_rereads_linked_ledger_run_id_after_peer_removes_plan() {
+        let directory = crate::test_support::private_tempdir();
+        let storage = test_storage(directory.path());
+        let store = SqliteTaskStore::open(directory.path().join("tasks.sqlite3")).unwrap();
+        let created = create_detached(&store, "lost-worker-late-reader", chrono::Utc::now());
+        let running = attach_dead_controller(&store, &created);
+        let paths = TaskPaths::new(&directory.path().join("tasks"), &created.id);
+        paths.ensure_dir().unwrap();
+        let plan = sample_run_plan("0198c0de-0000-7000-8000-00000000a009");
+        paths.write_run_plan(&plan).unwrap();
+
+        // Reader A observes the interrupted snapshot before accounting runs.
+        let stale_interrupted = reconcile_detached_controller(&store, &paths, running).unwrap();
+        assert_eq!(stale_interrupted.state, DurableTaskState::Interrupted);
+        assert!(stale_interrupted.ledger_run_id.is_none());
+
+        // Reader B accounts the lost run, links ledger_run_id, and removes run-plan.json.
+        let reader_b = account_lost_worker_run(&store, &storage, &paths, stale_interrupted.clone());
+        assert_eq!(
+            reader_b.ledger_run_id.as_deref(),
+            Some(plan.run_id.as_str())
+        );
+        assert!(!paths.run_plan().exists());
+
+        // Reader A enters account_lost_worker_run after the plan is gone and must
+        // still return the linked ledger_run_id from the durable store.
+        let reader_a = account_lost_worker_run(&store, &storage, &paths, stale_interrupted);
+        assert_eq!(
+            reader_a.ledger_run_id.as_deref(),
+            Some(plan.run_id.as_str())
+        );
     }
 
     /// A worker that appended its own record before it died keeps that record
@@ -5382,6 +5508,10 @@ mod tests {
         assert!(vyane_service::record_lost_run(&storage, &own).unwrap());
         let observed = reconcile_detached_process(&store, &storage, &paths, running).unwrap();
         assert_eq!(observed.failure_code, Some(FailureCode::WorkerLost));
+        assert_eq!(
+            observed.ledger_run_id.as_deref(),
+            Some(plan.run_id.as_str())
+        );
         let records = ledger_lines(&storage);
         assert_eq!(records.len(), 1, "{records:?}");
         assert_eq!(records[0]["status"], "success");
@@ -5393,6 +5523,7 @@ mod tests {
         paths.ensure_dir().unwrap();
         let observed = reconcile_detached_process(&store, &storage, &paths, running).unwrap();
         assert_eq!(observed.failure_code, Some(FailureCode::WorkerLost));
+        assert!(observed.ledger_run_id.is_none());
         assert_eq!(ledger_lines(&storage).len(), 1);
     }
 
