@@ -1,0 +1,34 @@
+[package]
+name = "vyane-win-sandbox"
+description = "Read-only workspace snapshots and Windows AppContainer process isolation for Vyane"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vyane-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+fs4.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+getrandom.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_Debug", "Win32_System_Kernel"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+fs4.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true

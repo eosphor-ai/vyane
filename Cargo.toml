@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/vyane-core",
+    "crates/vyane-win-sandbox",
     "crates/vyane-store",
     "crates/vyane-agent",
     "crates/vyane-message",
@@ -32,6 +33,15 @@ rust-version = "1.88"
 [workspace.dependencies]
 # intra-workspace — version required for crates.io publish (path stripped on publish)
 vyane-core = { path = "crates/vyane-core", version = "0.1.0" }
+vyane-win-sandbox = { path = "crates/vyane-win-sandbox", version = "0.1.0" }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation", "Win32_Graphics_Gdi",
+    "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Registry",
+    "Win32_System_StationsAndDesktops", "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
 vyane-store = { path = "crates/vyane-store", version = "0.1.0" }
 vyane-agent = { path = "crates/vyane-agent", version = "0.1.0" }
 vyane-message = { path = "crates/vyane-message", version = "0.1.0" }
