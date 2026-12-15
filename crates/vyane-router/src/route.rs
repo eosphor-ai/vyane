@@ -6,7 +6,7 @@
 use crate::decision::RouteDecision;
 use crate::feedback::{FeedbackNote, FeedbackScoring};
 use crate::intent::classify_intent;
-use crate::preference::{RoutePreferenceTable, normalize_key, parse_effort};
+use crate::preference::{RoutePreferenceTable, parse_effort};
 use crate::score::{
     ComplexitySignals, complexity_score_with_feedback, effort_for_tier, tier_for_score,
 };
@@ -26,8 +26,9 @@ pub struct RoutedTask {
 ///
 /// - `task` — the task/prompt text.
 /// - `available_providers` — provider ids that are configured and available.
-///   The router only considers these when falling back (a preference pointing
-///   to an unavailable provider is skipped).
+///   Preference matching skips an unavailable provider and considers the next
+///   match in stage, tag, tier, default order. An explicit frontier rejection
+///   stops preference lookup; the unkeyed provider fallback is unchanged.
 /// - `signals` — optional structural signals (stage, changed_files, retry_count,
 ///   explicit_tier, etc.). Defaults to a permissive zero-signal set.
 /// - `preferences` — optional preference table (tag/stage/tier → target). When
@@ -85,52 +86,56 @@ pub fn route_task_with_feedback(
     let scored = complexity_score_with_feedback(task, &signals, &tags, feedback, feedback_scoring);
     let score = scored.score;
     let tier = tier_for_score(score, &signals);
-    let mut effort = effort_for_tier(tier);
+    let effort = effort_for_tier(tier);
 
-    // Resolve a preference (stage → tag → tier → default).
-    let matched = if let Some(table) = preferences
-        && let Some(pref) = table.resolve(&signals.stage, &tags, tier)
-    {
-        // Check frontier guard: if the preference is frontier-tier but
-        // frontier is disallowed, skip it and fall through.
-        let is_frontier_pref = pref.tier.trim().eq_ignore_ascii_case("frontier")
-            || signals
-                .frontier_providers
-                .iter()
-                .any(|p| p.eq_ignore_ascii_case(&pref.provider))
-            || signals
-                .frontier_models
-                .iter()
-                .any(|m| m.eq_ignore_ascii_case(&pref.model));
-
-        let available = available_providers
-            .iter()
-            .any(|p| p.eq_ignore_ascii_case(&pref.provider));
-
-        if (!is_frontier_pref || signals.allow_frontier) && available {
-            if !pref.effort.is_empty() {
-                effort = parse_effort(&pref.effort);
+    let mut matched = None;
+    if let Some(table) = preferences {
+        for (preference, tag) in table.matching(&signals.stage, &tags, tier) {
+            let is_frontier = preference.tier.trim().eq_ignore_ascii_case("frontier")
+                || signals
+                    .frontier_providers
+                    .iter()
+                    .any(|provider| provider.eq_ignore_ascii_case(&preference.provider))
+                || signals
+                    .frontier_models
+                    .iter()
+                    .any(|model| model.eq_ignore_ascii_case(&preference.model));
+            if is_frontier && !signals.allow_frontier {
+                // Preserve the existing frontier guard's terminal fallback.
+                // Only an unavailable provider is skipped.
+                break;
             }
-            Some(RouteDecision {
-                selection_key: pref.selection_key.clone(),
-                provider: pref.provider.clone(),
-                model: pref.model.clone(),
-                effort,
-                tier,
-                tag: first_matching_tag(&tags, table),
-                intent: intent.primary.as_str().to_string(),
-                complexity_score: score,
-                reason: format!("preference matched (tag/stage/tier): {}", pref.provider),
-            })
-        } else {
-            None
+            if available_providers
+                .iter()
+                .any(|provider| provider.eq_ignore_ascii_case(&preference.provider))
+            {
+                matched = Some((preference, tag));
+                break;
+            }
+        }
+    }
+
+    let decision = if let Some((preference, tag)) = matched {
+        RouteDecision {
+            selection_key: preference.selection_key.clone(),
+            provider: preference.provider.clone(),
+            model: preference.model.clone(),
+            effort: if preference.effort.is_empty() {
+                effort
+            } else {
+                parse_effort(&preference.effort)
+            },
+            tier,
+            tag: tag.unwrap_or_default().to_string(),
+            intent: intent.primary.as_str().to_string(),
+            complexity_score: score,
+            reason: format!(
+                "preference matched (tag/stage/tier): {}",
+                preference.provider
+            ),
         }
     } else {
-        None
-    };
-
-    let decision = matched.unwrap_or_else(|| {
-        // Fallback: use the default provider, or the first available one.
+        // Fallback: use the first available provider, or the caller's default.
         let provider = available_providers
             .first()
             .map(|s| s.as_str())
@@ -146,26 +151,12 @@ pub fn route_task_with_feedback(
             complexity_score: score,
             reason: "default fallback".to_string(),
         }
-    });
+    };
 
     RoutedTask {
         decision,
         feedback_notes: scored.feedback_notes,
     }
-}
-
-/// Find the first tag that has a preference entry, for diagnostic tagging.
-///
-/// Uses the same key normalization as [`RoutePreferenceTable::resolve`] for
-/// tag lookup, while preserving the original matching tag in the diagnostic.
-fn first_matching_tag(tags: &[String], table: &RoutePreferenceTable) -> String {
-    for tag in tags {
-        let key = normalize_key(tag);
-        if table.tag_preferences.contains_key(&key) {
-            return tag.clone();
-        }
-    }
-    String::new()
 }
 
 #[cfg(test)]

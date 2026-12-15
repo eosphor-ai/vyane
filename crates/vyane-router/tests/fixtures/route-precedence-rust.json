@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "reference_capture": "not_captured",
+  "task": "Ping.",
+  "tags": [
+    "Quick Check",
+    "Deep Check"
+  ],
+  "explicit_tier": "mainline",
+  "default_provider": "user-default",
+  "preferences": {
+    "stage_preferences": {
+      "build-preview": {
+        "selection_key": "stage-profile",
+        "provider": "stage-lane",
+        "model": "m-stage",
+        "effort": "high"
+      }
+    },
+    "tag_preferences": {
+      "quick-check": {
+        "selection_key": "quick-profile",
+        "provider": "quick-lane",
+        "model": "m-quick",
+        "effort": "low"
+      },
+      "deep-check": {
+        "selection_key": "deep-profile",
+        "provider": "deep-lane",
+        "model": "m-deep",
+        "effort": "max"
+      }
+    },
+    "tier_preferences": {
+      "mainline": {
+        "selection_key": "tier-profile",
+        "provider": "tier-lane",
+        "model": "m-tier",
+        "effort": "xhigh"
+      }
+    },
+    "default": {
+      "selection_key": "default-profile",
+      "provider": "default-lane",
+      "model": "m-default",
+      "effort": "low"
+    }
+  },
+  "cases": [
+    {
+      "id": "stage-available",
+      "stage": "Build Preview",
+      "available_providers": ["plain", "STAGE-LANE", "quick-lane", "deep-lane", "tier-lane", "default-lane"],
+      "expected_rust": {"selection_key": "stage-profile", "provider": "stage-lane", "model": "m-stage", "effort": "high", "tier": "mainline", "tag": ""}
+    },
+    {
+      "id": "stage-unavailable",
+      "stage": "Build Preview",
+      "available_providers": ["plain", "quick-lane", "deep-lane", "tier-lane", "default-lane"],
+      "expected_rust": {"selection_key": "quick-profile", "provider": "quick-lane", "model": "m-quick", "effort": "low", "tier": "mainline", "tag": "Quick Check"}
+    },
+    {
+      "id": "first-tag-unavailable",
+      "stage": "",
+      "available_providers": ["plain", "deep-lane", "tier-lane", "default-lane"],
+      "expected_rust": {"selection_key": "deep-profile", "provider": "deep-lane", "model": "m-deep", "effort": "max", "tier": "mainline", "tag": "Deep Check"}
+    },
+    {
+      "id": "tags-unavailable",
+      "stage": "",
+      "available_providers": ["plain", "tier-lane", "default-lane"],
+      "expected_rust": {"selection_key": "tier-profile", "provider": "tier-lane", "model": "m-tier", "effort": "xhigh", "tier": "mainline", "tag": ""}
+    },
+    {
+      "id": "tier-unavailable",
+      "stage": "",
+      "available_providers": ["plain", "default-lane"],
+      "expected_rust": {"selection_key": "default-profile", "provider": "default-lane", "model": "m-default", "effort": "low", "tier": "mainline", "tag": ""}
+    },
+    {
+      "id": "all-preferences-unavailable",
+      "stage": "Build Preview",
+      "available_providers": ["plain"],
+      "expected_rust": {"selection_key": "", "provider": "plain", "model": "", "effort": "medium", "tier": "mainline", "tag": ""}
+    },
+    {
+      "id": "no-providers",
+      "stage": "Build Preview",
+      "available_providers": [],
+      "expected_rust": {"selection_key": "", "provider": "user-default", "model": "", "effort": "medium", "tier": "mainline", "tag": ""}
+    }
+  ]
+}
