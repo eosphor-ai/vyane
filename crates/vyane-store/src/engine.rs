@@ -545,13 +545,15 @@ impl SqliteEngine {
         let lookup = lookup_entry(&key);
 
         if let Some(engine) = lookup.engine {
-            return attach_existing(engine, path, spec, config).map(|engine| (engine, false));
+            return attach_existing(engine, path, spec, config, create)
+                .map(|engine| (engine, false));
         }
 
         // Cold open path: serialize initialization for this canonical path only.
         let _init = acquire_mutex(&lookup.init_lock);
         if let Some(engine) = lookup_entry(&key).engine {
-            return attach_existing(engine, path, spec, config).map(|engine| (engine, false));
+            return attach_existing(engine, path, spec, config, create)
+                .map(|engine| (engine, false));
         }
 
         let _life = acquire_write(&lookup.lifecycle);
@@ -1006,13 +1008,30 @@ fn attach_existing(
     path: &Path,
     spec: SchemaSpec,
     config: EngineConfig,
+    create: bool,
 ) -> Result<Arc<SqliteEngine>> {
+    #[cfg(not(unix))]
+    let _ = create;
     {
         let _life = acquire_read(&engine.lifecycle);
         #[cfg(unix)]
-        if let Err(error) = crate::path::validate_existing_parent(path) {
-            engine.security.taint();
-            return Err(error);
+        {
+            let parent = if create {
+                crate::path::ensure_open_parent_directory(path)
+            } else {
+                crate::path::validate_existing_parent(path)
+            };
+            if let Err(error) = parent {
+                // A missing alias component need not invalidate a healthy resident path.
+                let missing_alias = !create
+                    && matches!(&error, StoreError::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
+                    && crate::path::validate_existing_parent(&engine.path).is_ok()
+                    && engine.validate_resident_files().is_ok();
+                if !missing_alias {
+                    engine.security.taint();
+                }
+                return Err(error);
+            }
         }
         if let Err(error) = engine.validate_files_at(path) {
             engine.security.taint();
@@ -1436,6 +1455,36 @@ mod tests {
             SqliteEngine::open(&path, test_spec(), EngineConfig::default()),
             Err(StoreError::InvalidInput(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resident_alias_only_creates_missing_parents_for_open() {
+        let dir = private_tempdir();
+        let direct = dir.path().join("shared.sqlite3");
+        let nested = dir.path().join("nested");
+        let alias = nested.join("..").join("shared.sqlite3");
+        let resident = SqliteEngine::open(&direct, test_spec(), EngineConfig::default()).unwrap();
+
+        assert!(matches!(
+            SqliteEngine::open_existing(&alias, test_spec(), EngineConfig::default()),
+            Err(StoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound
+        ));
+        assert!(!nested.try_exists().unwrap());
+        assert!(!resident.security.tainted.load(Ordering::Acquire));
+
+        let attached = SqliteEngine::open(&alias, test_spec(), EngineConfig::default()).unwrap();
+        assert!(nested.is_dir());
+        assert!(Arc::ptr_eq(&resident, &attached));
+
+        let link = dir.path().join("dangling");
+        std::os::unix::fs::symlink("missing", &link).unwrap();
+        let linked = link.join("..").join("shared.sqlite3");
+        assert!(matches!(
+            SqliteEngine::open_existing(&linked, test_spec(), EngineConfig::default()),
+            Err(StoreError::InvalidInput(_))
+        ));
+        assert!(resident.security.tainted.load(Ordering::Acquire));
     }
 
     #[test]

@@ -417,8 +417,19 @@ fn ensure_parent_directory(parent: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
+pub(crate) fn ensure_open_parent_directory(path: &Path) -> Result<()> {
+    ensure_parent_directory(database_parent(path))
+}
+
+#[cfg(unix)]
 pub(crate) fn validate_existing_parent(path: &Path) -> Result<()> {
-    validate_private_directory(database_parent(path))
+    let parent = database_parent(path);
+    let result = validate_private_directory(parent);
+    if matches!(&result, Err(StoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound) {
+        // A dangling symlink in an ancestor can also produce NotFound.
+        reject_symlink_components(parent)?;
+    }
+    result
 }
 
 #[cfg(unix)]
