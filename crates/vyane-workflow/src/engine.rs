@@ -224,10 +224,28 @@ impl WorkflowEngine {
                 continue;
             };
             let task = TaskSpec::new("workflow permission validation").with_sandbox(step.sandbox);
-            let chains = match resolved {
+            match resolved {
                 ResolvedStepTargets::Single {
-                    chain: Some(chain), ..
-                } => std::slice::from_ref(chain),
+                    target,
+                    chain: Some(chain),
+                } => {
+                    if let Err(error) = self
+                        .resolver
+                        .validate_target_admission(target, step.sandbox)
+                    {
+                        problems.push(format!(
+                            "step `{}` target `{target}` failed execution admission: {}",
+                            step.id, error.message
+                        ));
+                        continue;
+                    }
+                    if let Err(error) = self.dispatcher.validate_harness_sandbox(&task, chain) {
+                        problems.push(format!(
+                            "step `{}` failed CLI-harness permission admission: {}",
+                            step.id, error.message
+                        ));
+                    }
+                }
                 ResolvedStepTargets::Single {
                     target,
                     chain: None,
@@ -242,16 +260,26 @@ impl WorkflowEngine {
                             step.id, error.message
                         ));
                     }
-                    continue;
                 }
-                ResolvedStepTargets::FanOut { chains, .. } => chains.as_slice(),
-            };
-            for chain in chains {
-                if let Err(error) = self.dispatcher.validate_harness_sandbox(&task, chain) {
-                    problems.push(format!(
-                        "step `{}` failed CLI-harness permission admission: {}",
-                        step.id, error.message
-                    ));
+                ResolvedStepTargets::FanOut { targets, chains } => {
+                    for (target, chain) in targets.iter().zip(chains.iter()) {
+                        if let Err(error) = self
+                            .resolver
+                            .validate_target_admission(target, step.sandbox)
+                        {
+                            problems.push(format!(
+                                "step `{}` fan_out target `{target}` failed execution admission: {}",
+                                step.id, error.message
+                            ));
+                            continue;
+                        }
+                        if let Err(error) = self.dispatcher.validate_harness_sandbox(&task, chain) {
+                            problems.push(format!(
+                                "step `{}` failed CLI-harness permission admission: {}",
+                                step.id, error.message
+                            ));
+                        }
+                    }
                 }
             }
         }

@@ -37,6 +37,14 @@ pub trait TargetResolver: Send + Sync {
         Ok(())
     }
 
+    /// Validate per-target execution admission (such as configured profile
+    /// monotonic `sandbox` / `max_sandbox` ceilings and single-leg harness
+    /// capability constraints) for a non-deferred `target` requested at
+    /// `sandbox` before any workflow step starts or publishes a journal.
+    fn validate_target_admission(&self, _target: &str, _sandbox: Sandbox) -> VyaneResult<()> {
+        Ok(())
+    }
+
     /// Validate execution admission for a deferred selector whose concrete
     /// chain is unavailable to the workflow engine.
     ///

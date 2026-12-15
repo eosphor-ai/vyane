@@ -1875,3 +1875,114 @@ max_sandbox = "write"
 
     accept_task.abort();
 }
+
+#[tokio::test]
+async fn medium_1_failover_leg_max_sandbox_blocks_dispatch_and_broadcast_escalation_zero_spawn() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let canary_hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&canary_hits);
+    let accept_task = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            drop(socket);
+        }
+    });
+
+    let root = tempfile::tempdir().unwrap();
+    let cfg_path = root.path().join("failover-ceiling-m4.toml");
+    // Primary `http-with-ro-leg` has NO `sandbox` or `max_sandbox`, while its named
+    // failover leg `ro-codex-leg` sets `max_sandbox = "read-only"`. Both `dispatch`
+    // and `broadcast` requesting `write` or `full` MUST reject the whole chain before
+    // hitting `http-with-ro-leg`!
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[providers.canary-http]
+base_url = "http://{addr}/v1"
+api_key_env = "CANARY_M4_KEY"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "canary-model"
+
+[profiles.ro-codex-leg]
+harness = "codex-cli"
+model = "codex-m"
+max_sandbox = "read-only"
+
+[profiles.http-with-ro-leg]
+provider = "canary-http"
+protocol = "openai_chat"
+harness = "none"
+model = "canary-model"
+failover = ["ro-codex-leg"]
+"#
+        ),
+    )
+    .unwrap();
+
+    let mut loaded = vyane_service::load_config(Some(&cfg_path)).unwrap();
+    loaded
+        .secrets
+        .insert("CANARY_M4_KEY".into(), "sk-m4-test".into());
+    let service = VyaneService::from_loaded_with_paths(
+        loaded,
+        StoragePaths::from_data_dir(root.path().join("data")),
+    )
+    .unwrap();
+
+    for escalated in [Sandbox::Write, Sandbox::Full] {
+        let dispatch_err = service
+            .plan_and_validate_dispatch_admission(&DispatchParams {
+                task: "m4 dispatch probe".into(),
+                target: "http-with-ro-leg".into(),
+                sandbox: Some(escalated),
+                workdir: Some(root.path().to_path_buf()),
+                ..Default::default()
+            })
+            .expect_err("dispatch must enforce named failover leg max_sandbox ceiling");
+        assert_eq!(
+            dispatch_err.downcast_ref::<VyaneError>().map(|e| e.kind),
+            Some(ErrorKind::Config),
+            "dispatch @ {escalated}: {dispatch_err:#}"
+        );
+        assert!(
+            format!("{dispatch_err:#}").contains("exceeds profile max_sandbox"),
+            "{dispatch_err:#}"
+        );
+
+        let broadcast_err = service
+            .broadcast(
+                vyane_service::BroadcastParams {
+                    task: "m4 broadcast probe".into(),
+                    targets: "http-with-ro-leg".into(),
+                    workdir: Some(root.path().to_path_buf()),
+                    sandbox: escalated,
+                    system: None,
+                    timeout_secs: Some(5),
+                    labels: Vec::new(),
+                    effort: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("broadcast must enforce named failover leg max_sandbox ceiling");
+        assert_eq!(
+            broadcast_err.downcast_ref::<VyaneError>().map(|e| e.kind),
+            Some(ErrorKind::Config),
+            "broadcast @ {escalated}: {broadcast_err:#}"
+        );
+        assert!(
+            format!("{broadcast_err:#}").contains("exceeds profile max_sandbox"),
+            "{broadcast_err:#}"
+        );
+        assert_eq!(
+            canary_hits.load(Ordering::SeqCst),
+            0,
+            "zero requests may hit primary leg when failover leg ceiling rejects ({escalated})"
+        );
+    }
+
+    accept_task.abort();
+}

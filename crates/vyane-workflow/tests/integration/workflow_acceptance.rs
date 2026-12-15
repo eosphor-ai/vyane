@@ -344,7 +344,7 @@ fn workflow_from(dir: &TempDir, text: &str) -> Workflow {
 
 fn workflow_engine(
     factory: MockFactory,
-    resolver: MockResolver,
+    resolver: impl TargetResolver + 'static,
     journal_dir: &Path,
 ) -> (WorkflowEngine, Arc<Probe>) {
     let probe = factory.probe();
@@ -1957,4 +1957,88 @@ async fn workflow_name_placeholder_resolves() {
         "workflow name was substituted: {:?}",
         prompts
     );
+}
+
+#[tokio::test]
+async fn target_admission_rejects_single_and_fanout_steps_before_any_step_runs() {
+    struct CappedTargetResolver {
+        inner: MockResolver,
+    }
+
+    impl TargetResolver for CappedTargetResolver {
+        fn resolve(&self, target: &str) -> vyane_core::Result<Vec<vyane_core::BoundTarget>> {
+            self.inner.resolve(target)
+        }
+
+        fn validate_target_admission(
+            &self,
+            target: &str,
+            sandbox: vyane_core::Sandbox,
+        ) -> vyane_core::Result<()> {
+            if target == "ro-only" && sandbox != vyane_core::Sandbox::ReadOnly {
+                return Err(vyane_core::VyaneError::config(format!(
+                    "requested sandbox `{sandbox}` exceeds profile max_sandbox `read-only`"
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let journal_dir = TempDir::new().unwrap();
+    for wf_toml in [
+        r#"
+        [workflow]
+        name = "single-capped"
+
+        [[step]]
+        id = "first"
+        target = "ok"
+        prompt = "must never run"
+
+        [[step]]
+        id = "second"
+        needs = ["first"]
+        target = "ro-only"
+        sandbox = "write"
+        prompt = "escalate"
+        "#,
+        r#"
+        [workflow]
+        name = "fanout-capped"
+
+        [[step]]
+        id = "first"
+        target = "ok"
+        prompt = "must never run"
+
+        [[step]]
+        id = "fan"
+        needs = ["first"]
+        fan_out = ["ok", "ro-only"]
+        sandbox = "full"
+        prompt = "fanout escalate"
+        "#,
+    ] {
+        let wf = workflow_from(&dir, wf_toml);
+        let (engine, probe) = workflow_engine(
+            factory_ok(),
+            CappedTargetResolver {
+                inner: MockResolver::with_targets(&["ok", "ro-only"]),
+            },
+            journal_dir.path(),
+        );
+        let err = engine
+            .run(&wf, BTreeMap::new(), CancellationToken::new())
+            .await
+            .expect_err("target admission failure must abort before running any step");
+        assert!(
+            err.to_string().contains("exceeds profile max_sandbox"),
+            "{err}"
+        );
+        assert!(
+            probe.prompts().is_empty(),
+            "zero steps may execute when any step violates target admission"
+        );
+    }
 }

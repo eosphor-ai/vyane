@@ -230,15 +230,31 @@ impl ConfigLayers {
 
     /// Validate an untrusted project `secrets.env` map against all providers
     /// referenced by trusted `allow_explicit_harness = true` profiles (including
-    /// every failover leg). Fails closed (`ErrorKind::Config`) if the project
-    /// secrets file defines any `api_key_env` or `env_inject` variable used by
-    /// such a provider, even when `.vyane/config.toml` itself is absent.
+    /// every failover leg) and reject non-ASCII or malformed environment
+    /// variable identifiers (`[A-Za-z_][A-Za-z0-9_]*`). Fails closed
+    /// (`ErrorKind::Config`) if any key has an invalid identifier or matches any
+    /// `api_key_env` / `env_inject` variable used by a trusted explicit-harness
+    /// profile, even when `.vyane/config.toml` itself is absent.
     pub fn validate_untrusted_project_secrets(
         &self,
         project_secrets: &BTreeMap<String, String>,
     ) -> Result<()> {
         if project_secrets.is_empty() {
             return Ok(());
+        }
+        for key in project_secrets.keys() {
+            let mut bytes = key.bytes();
+            let valid = bytes
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+                && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+            if !valid {
+                return Err(VyaneError::new(
+                    ErrorKind::Config,
+                    "project secrets.env contains an invalid environment variable name; \
+                     keys must match ASCII `[A-Za-z_][A-Za-z0-9_]*`",
+                ));
+            }
         }
         for (trusted_name, trusted_patch) in &self.profiles {
             if !trusted_patch.allows_explicit_harness() {
@@ -1095,5 +1111,36 @@ mod tests {
             !layers.profiles["local-opencode"].allows_explicit_harness(),
             "failed late grant must remain atomic"
         );
+    }
+
+    #[test]
+    fn low_2_project_secrets_rejects_non_ascii_and_invalid_env_var_identifiers() {
+        let layers = ConfigLayers::new();
+        for bad_key in [
+            "PRIMARY_\u{017F}ELAY_KEY", // Latin Small Letter Long S (`ſ`, Unicode folds to `S`)
+            "KELVIN_\u{212A}EY",        // Kelvin Sign (`K`, Unicode folds to `K`)
+            "TURKISH_\u{0131}_KEY",     // Latin Small Letter Dotless I (`ı`)
+            "BAD-HYPHEN-KEY",
+            "1LEADING_DIGIT",
+            "BAD.DOT_KEY",
+            "BAD SPACE",
+        ] {
+            let secrets = BTreeMap::from([(bad_key.to_owned(), "sk-test".to_owned())]);
+            let err = layers
+                .validate_untrusted_project_secrets(&secrets)
+                .expect_err("project secrets.env must reject non-ASCII or invalid env var names");
+            assert_eq!(err.kind, ErrorKind::Config, "{bad_key}: {err}");
+            assert!(
+                err.message.contains("[A-Za-z_][A-Za-z0-9_]*"),
+                "{bad_key}: {}",
+                err.message
+            );
+        }
+
+        let valid = BTreeMap::from([
+            ("VALID_KEY_123".to_owned(), "sk-ok-1".to_owned()),
+            ("_UNDERSCORE_START".to_owned(), "sk-ok-2".to_owned()),
+        ]);
+        assert!(layers.validate_untrusted_project_secrets(&valid).is_ok());
     }
 }

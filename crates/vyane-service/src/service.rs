@@ -209,6 +209,46 @@ pub fn resolve_and_adjudicate_broadcast_target(
     Ok(Ok(target_plan.chain))
 }
 
+/// Resolve one workflow target selector and enforce monotonic sandbox ceilings
+/// (`Managed Ceiling ∩ [harness_permissions].max_sandbox ∩ profile_effective_ceiling
+/// ∩ HarnessCapabilities`) against `sandbox` via [`adjudicate_dispatch_plan`].
+///
+/// Workflow steps never admit `explicit-only` harnesses (`profile_admits_explicit_harness`
+/// is forced to `false`).
+pub fn adjudicate_workflow_target(
+    loaded: &LoadedConfig,
+    raw_target: &str,
+    sandbox: Sandbox,
+) -> vyane_core::Result<Vec<BoundTarget>> {
+    let resolved = crate::selector::resolve_dispatch_chain_with_origin(
+        loaded,
+        raw_target,
+        &RequestTargetOverrides::default(),
+        crate::selector::DispatchCallerOrigin::RemoteBoundary,
+    )
+    .map_err(|err| match err.downcast::<VyaneError>() {
+        Ok(vyane_err) => vyane_err,
+        Err(other) => VyaneError::config(other.to_string()),
+    })?;
+    let target_plan = DispatchPlan {
+        selector: resolved.selector,
+        chain: resolved.chain,
+        route: None,
+        profile_default_sandbox: resolved.profile_default_sandbox,
+        profile_max_sandbox: resolved.profile_max_sandbox,
+        profile_admits_explicit_harness: false,
+    };
+    let mut scratch_task = TaskSpec::new("workflow target admission").with_sandbox(sandbox);
+    adjudicate_dispatch_plan(
+        loaded,
+        &target_plan,
+        Some(sandbox),
+        false,
+        &mut scratch_task,
+    )?;
+    Ok(target_plan.chain)
+}
+
 /// Parameters for a single-target dispatch. Maps 1:1 to the CLI's `DispatchArgs`
 /// (minus CLI-specific flags like `--detach`/`--stream`/`--json`).
 #[derive(Debug, Clone, Default)]
@@ -1523,8 +1563,10 @@ impl VyaneService {
     /// becomes a per-target `Err` in the result vector — it does NOT abort the
     /// whole broadcast. This matches the kernel's own partial-failure contract
     /// for `Dispatcher::broadcast`: the good targets still run, the bad ones
-    /// surface their resolution error in their slot. Only a failure in task-spec
-    /// construction or target-list parsing (caller-fault input) aborts early.
+    /// surface their resolution error in their slot. Caller-fault input errors
+    /// (task-spec construction or target-list parsing) and any configured
+    /// sandbox ceiling or single-leg harness capability violation on a resolved
+    /// target abort the entire broadcast fail-closed before any target runs.
     pub async fn broadcast(
         &self,
         params: BroadcastParams,

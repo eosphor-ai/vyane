@@ -2244,3 +2244,361 @@ allow_explicit_harness = true
         "stdout={stdout} stderr={stderr}"
     );
 }
+
+#[tokio::test]
+async fn high_1_cli_workflow_run_resume_replay_and_auto_enforce_profile_sandbox_ceiling_zero_spawn()
+{
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let canary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let canary_addr = canary_listener.local_addr().unwrap();
+    let canary_hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&canary_hits);
+    let accept_task = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        while let Ok((mut socket, _)) = canary_listener.accept().await {
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = socket
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            drop(socket);
+        }
+    });
+
+    let dir = common::private_tempdir();
+    let bin = dir.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let claude_marker = dir.path().join("claude-wf-spawned");
+    let codex_marker = dir.path().join("codex-wf-spawned");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (name, marker) in [("claude", &claude_marker), ("codex", &codex_marker)] {
+            let p = bin.join(name);
+            fs::write(
+                &p,
+                format!("#!/bin/sh\nprintf spawned > \"{}\"\n", marker.display()),
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+        }
+    }
+    #[cfg(windows)]
+    {
+        for (name, marker) in [("claude.cmd", &claude_marker), ("codex.cmd", &codex_marker)] {
+            fs::write(
+                bin.join(name),
+                format!("@echo off\r\necho spawned>\"{}\"\r\n", marker.display()),
+            )
+            .unwrap();
+        }
+    }
+
+    let cfg = dir.path().join("wf-profile-ceiling.toml");
+    // No `[harness_permissions]` so per-profile `sandbox` / `max_sandbox` ceilings
+    // are exercised directly across `vyane workflow run/resume/replay`!
+    fs::write(
+        &cfg,
+        format!(
+            r#"
+[providers.canary-http]
+base_url = "http://{canary_addr}/v1"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "canary-m"
+
+[providers.cli-prov]
+base_url = ""
+auth_style = "bearer"
+protocol = "anthropic_messages"
+default_model = "cli-m"
+
+[providers.codex-prov]
+base_url = ""
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "codex-m"
+
+[profiles.http-canary]
+provider = "canary-http"
+protocol = "openai_chat"
+harness = "none"
+model = "canary-m"
+
+[profiles.ro-implicit]
+provider = "cli-prov"
+protocol = "anthropic_messages"
+harness = "claude-code"
+model = "cli-m"
+sandbox = "read-only"
+tier = "economy"
+
+[profiles.ro-explicit-max]
+provider = "cli-prov"
+protocol = "anthropic_messages"
+harness = "claude-code"
+model = "cli-m"
+max_sandbox = "read-only"
+
+[profiles.full-codex]
+provider = "codex-prov"
+protocol = "openai_chat"
+harness = "codex-cli"
+model = "codex-m"
+sandbox = "full"
+tier = "economy"
+"#
+        ),
+    )
+    .unwrap();
+
+    let workdir = dir.path().join("work");
+    fs::create_dir_all(&workdir).unwrap();
+
+    let cases = [
+        (
+            "wf-single-implicit.toml",
+            r#"[workflow]
+name = "wf-single-implicit"
+
+[[step]]
+id = "s1"
+target = "http-canary"
+prompt = "step 1"
+
+[[step]]
+id = "s2"
+needs = ["s1"]
+target = "ro-implicit"
+sandbox = "full"
+prompt = "step 2"
+"#,
+        ),
+        (
+            "wf-single-explicit-max.toml",
+            r#"[workflow]
+name = "wf-single-explicit-max"
+
+[[step]]
+id = "s1"
+target = "http-canary"
+prompt = "step 1"
+
+[[step]]
+id = "s2"
+needs = ["s1"]
+target = "ro-explicit-max"
+sandbox = "write"
+prompt = "step 2"
+"#,
+        ),
+        (
+            "wf-fanout.toml",
+            r#"[workflow]
+name = "wf-fanout"
+
+[[step]]
+id = "s1"
+target = "http-canary"
+prompt = "step 1"
+
+[[step]]
+id = "fan"
+needs = ["s1"]
+fan_out = ["full-codex", "ro-implicit"]
+sandbox = "write"
+prompt = "fanout"
+"#,
+        ),
+        (
+            "wf-auto.toml",
+            r#"[workflow]
+name = "wf-auto"
+
+[[step]]
+id = "s1"
+target = "http-canary"
+prompt = "step 1"
+
+[[step]]
+id = "auto_step"
+needs = ["s1"]
+target = "auto"
+sandbox = "write"
+prompt = "auto"
+[step.route]
+candidates = ["full-codex", "ro-implicit"]
+"#,
+        ),
+    ];
+
+    for (filename, wf_body) in cases {
+        let wf_path = dir.path().join(filename);
+        fs::write(&wf_path, wf_body).unwrap();
+        let mut cmd = vyane(dir.path());
+        prepend_path(&mut cmd, &bin);
+        let out = cmd
+            .arg("--config")
+            .arg(&cfg)
+            .arg("workflow")
+            .arg("run")
+            .arg(&wf_path)
+            .output()
+            .unwrap();
+        let (_, stderr) = output_text(&out);
+        assert_exit_2(&out, "exceeds profile max_sandbox");
+        assert!(
+            !stderr.contains("started"),
+            "{filename} must fail before starting any step: {stderr}"
+        );
+        assert_eq!(
+            canary_hits.load(Ordering::SeqCst),
+            0,
+            "{filename} must not start step 1 when step 2 violates profile ceiling"
+        );
+        assert!(!claude_marker.exists() && !codex_marker.exists());
+    }
+
+    // Also verify `vyane workflow resume` and `vyane workflow replay` re-check
+    // profile `max_sandbox` before running non-reused steps!
+    let mock_http = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/ok/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "chatcmpl-s1",
+            "model": "ok-m",
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "step1-done" },
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 2, "completion_tokens": 2 }
+        })))
+        .mount(&mock_http)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/fail/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+        .mount(&mock_http)
+        .await;
+
+    let resume_cfg = dir.path().join("wf-resume.toml");
+    fs::write(
+        &resume_cfg,
+        format!(
+            r#"
+[providers.ok-http]
+base_url = "{uri}/ok/v1"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "ok-m"
+
+[providers.fail-http]
+base_url = "{uri}/fail/v1"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "fail-m"
+
+[profiles.step1-ok]
+provider = "ok-http"
+protocol = "openai_chat"
+harness = "none"
+model = "ok-m"
+
+[profiles.step2-target]
+provider = "fail-http"
+protocol = "openai_chat"
+harness = "none"
+model = "fail-m"
+"#,
+            uri = mock_http.uri()
+        ),
+    )
+    .unwrap();
+
+    let resume_wf = dir.path().join("resume-replay-wf.toml");
+    fs::write(
+        &resume_wf,
+        r#"[workflow]
+name = "resume-replay-ceiling"
+
+[[step]]
+id = "first"
+target = "step1-ok"
+prompt = "run first"
+
+[[step]]
+id = "second"
+needs = ["first"]
+target = "step2-target"
+sandbox = "write"
+prompt = "run second after {{steps.first.output}}"
+"#,
+    )
+    .unwrap();
+
+    let initial = vyane(dir.path())
+        .arg("--config")
+        .arg(&resume_cfg)
+        .args(["workflow", "run", "--json"])
+        .arg(&resume_wf)
+        .output()
+        .unwrap();
+    assert!(!initial.status.success());
+    let initial_json: Value = serde_json::from_slice(&initial.stdout).unwrap();
+    let wf_run_id = initial_json["wf_run_id"].as_str().unwrap().to_owned();
+
+    // Operator now rebinds `step2-target` to a `max_sandbox = "read-only"` CLI profile:
+    // both `workflow resume` and `workflow replay` must fail closed (exit 2, zero spawn)!
+    fs::write(
+        &resume_cfg,
+        format!(
+            r#"
+[providers.ok-http]
+base_url = "{uri}/ok/v1"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "ok-m"
+
+[profiles.step1-ok]
+provider = "ok-http"
+protocol = "openai_chat"
+harness = "none"
+model = "ok-m"
+
+[profiles.step2-target]
+harness = "claude-code"
+model = "claude-m"
+max_sandbox = "read-only"
+"#,
+            uri = mock_http.uri()
+        ),
+    )
+    .unwrap();
+
+    for subcmd in ["resume", "replay"] {
+        let mut cmd = vyane(dir.path());
+        prepend_path(&mut cmd, &bin);
+        let out = cmd
+            .arg("--config")
+            .arg(&resume_cfg)
+            .arg("workflow")
+            .arg(subcmd)
+            .arg(&wf_run_id)
+            .arg("--file")
+            .arg(&resume_wf)
+            .output()
+            .unwrap();
+        let (_, stderr) = output_text(&out);
+        assert_exit_2(&out, "exceeds profile max_sandbox");
+        assert!(!stderr.contains("started"), "{subcmd}: {stderr}");
+        assert!(!claude_marker.exists(), "{subcmd} must not spawn claude");
+    }
+
+    accept_task.abort();
+}

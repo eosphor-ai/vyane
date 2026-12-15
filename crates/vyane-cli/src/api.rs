@@ -2504,9 +2504,11 @@ async fn broadcast(
 
     let cancel = CancellationToken::new();
     let results = state.service.broadcast(params, cancel).await.map_err(|e| {
-        // Only caller-fault errors (bad targets list, bad labels, bad task
-        // spec) reach here — per-target resolution errors are already in
-        // the per-item results.
+        // Caller-fault errors (bad targets list, bad labels, bad task spec)
+        // and any target sandbox ceiling or single-leg harness capability
+        // violation reach here and abort the whole broadcast with HTTP 400
+        // before any target executes — per-target lookup/resolution errors
+        // remain in the per-item results.
         eprintln!(
             "{}",
             crate::output::format_broadcast_setup_error_line(&format!("{e:#}"))

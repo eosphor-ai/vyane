@@ -1463,62 +1463,54 @@ async fn worker_body(
     // monotonic sandbox ceiling + explicit-harness admission in the worker
     // process so any config mutation between parent submission and worker start
     // fails closed (zero TOCTOU privilege escalation).
-    let (chain, admit_explicit) = if task.labels.get("routing.mode").map(String::as_str)
-        == Some("auto")
-    {
-        let chain = vyane_service::replay_recorded_auto_chain(&loaded, &job.target, &task.labels)?;
-        let worker_plan = vyane_service::DispatchPlan {
-            selector: job.target.clone(),
-            chain,
-            route: None,
-            profile_default_sandbox: None,
-            profile_max_sandbox: None,
-            profile_admits_explicit_harness: false,
-        };
-        let _ = vyane_service::adjudicate_dispatch_plan(
-            &loaded,
-            &worker_plan,
-            Some(Sandbox::from(job.sandbox)),
-            false,
-            &mut task,
-        )?;
-        Ok::<_, anyhow::Error>((worker_plan.chain, false))
-    } else {
-        let overrides = vyane_service::RequestTargetOverrides {
-            harness: job.harness.clone(),
-            model: job.model.clone(),
-        };
-        vyane_service::resolve_dispatch_chain_with_origin(
-            &loaded,
-            &job.target,
-            &overrides,
-            vyane_service::DispatchCallerOrigin::LocalCli {
-                allow_explicit_harness_flag: false,
-            },
-        )
-        .and_then(|mut resolved| {
-            if let Some(effort) = job.effort {
-                vyane_service::apply_request_effort(&mut resolved.chain, effort)?;
-            }
-            let worker_plan = vyane_service::DispatchPlan {
-                selector: job.target.clone(),
-                chain: resolved.chain,
-                route: None,
-                profile_default_sandbox: resolved.profile_default_sandbox,
-                profile_max_sandbox: resolved.profile_max_sandbox,
-                profile_admits_explicit_harness: resolved.profile_admits_explicit_harness,
-            };
-            let verdict = vyane_service::adjudicate_dispatch_plan(
+    let (chain, admit_explicit) =
+        if task.labels.get("routing.mode").map(String::as_str) == Some("auto") {
+            let worker_plan =
+                vyane_service::replay_recorded_auto_plan(&loaded, &job.target, &task.labels)?;
+            let _ = vyane_service::adjudicate_dispatch_plan(
                 &loaded,
                 &worker_plan,
                 Some(Sandbox::from(job.sandbox)),
                 false,
                 &mut task,
             )?;
-            Ok((worker_plan.chain, verdict.admit_explicit))
-        })
-    }
-    .with_context(|| format!("resolve config/target for {}", args.id))?;
+            Ok::<_, anyhow::Error>((worker_plan.chain, false))
+        } else {
+            let overrides = vyane_service::RequestTargetOverrides {
+                harness: job.harness.clone(),
+                model: job.model.clone(),
+            };
+            vyane_service::resolve_dispatch_chain_with_origin(
+                &loaded,
+                &job.target,
+                &overrides,
+                vyane_service::DispatchCallerOrigin::LocalCli {
+                    allow_explicit_harness_flag: false,
+                },
+            )
+            .and_then(|mut resolved| {
+                if let Some(effort) = job.effort {
+                    vyane_service::apply_request_effort(&mut resolved.chain, effort)?;
+                }
+                let worker_plan = vyane_service::DispatchPlan {
+                    selector: job.target.clone(),
+                    chain: resolved.chain,
+                    route: None,
+                    profile_default_sandbox: resolved.profile_default_sandbox,
+                    profile_max_sandbox: resolved.profile_max_sandbox,
+                    profile_admits_explicit_harness: resolved.profile_admits_explicit_harness,
+                };
+                let verdict = vyane_service::adjudicate_dispatch_plan(
+                    &loaded,
+                    &worker_plan,
+                    Some(Sandbox::from(job.sandbox)),
+                    false,
+                    &mut task,
+                )?;
+                Ok((worker_plan.chain, verdict.admit_explicit))
+            })
+        }
+        .with_context(|| format!("resolve config/target for {}", args.id))?;
     task.harness_lifecycle_reporter = Some(detached_harness_reporter(paths.clone()));
     verify_target_snapshot(&job.target_snapshot, &chain, &loaded.config)?;
     let runtime = Runtime::new(loaded.config.clone(), storage)?;
@@ -4787,14 +4779,36 @@ impl TargetResolver for CliWorkflowResolver {
         target: &str,
         task: &mut TaskSpec,
     ) -> vyane_core::Result<Vec<BoundTarget>> {
+        let step_sandbox = task.sandbox;
         if !target.eq_ignore_ascii_case("auto") {
-            return self.resolve(target);
+            return vyane_service::adjudicate_workflow_target(&self.loaded, target, step_sandbox);
         }
-        vyane_service::plan_dispatch(&self.loaded, target, task)
-            .map(|plan| plan.chain)
-            .map_err(|error| {
-                vyane_core::VyaneError::new(vyane_core::ErrorKind::Config, error.to_string())
-            })
+        let mut plan =
+            vyane_service::plan_dispatch(&self.loaded, target, task).map_err(|error| {
+                match error.downcast::<vyane_core::VyaneError>() {
+                    Ok(vyane_err) => vyane_err,
+                    Err(other) => vyane_core::VyaneError::new(
+                        vyane_core::ErrorKind::Config,
+                        other.to_string(),
+                    ),
+                }
+            })?;
+        plan.profile_admits_explicit_harness = false;
+        let _ = vyane_service::adjudicate_dispatch_plan(
+            &self.loaded,
+            &plan,
+            Some(step_sandbox),
+            false,
+            task,
+        )?;
+        Ok(plan.chain)
+    }
+
+    fn validate_target_admission(&self, target: &str, sandbox: Sandbox) -> vyane_core::Result<()> {
+        let chain = vyane_service::adjudicate_workflow_target(&self.loaded, target, sandbox)?;
+        let task = TaskSpec::new("workflow permission validation").with_sandbox(sandbox);
+        self.dispatcher.validate_harness_sandbox(&task, &chain)?;
+        Ok(())
     }
 
     fn validate_deferred(
@@ -4823,12 +4837,21 @@ impl TargetResolver for CliWorkflowResolver {
         }
         let mut task = TaskSpec::new("workflow permission validation").with_sandbox(sandbox);
         route.apply_to_labels(&mut task.labels);
-        let chains = vyane_service::resolve_auto_route_candidate_chains(&self.loaded, &task.labels)
+        let plans = vyane_service::resolve_auto_route_candidate_plans(&self.loaded, &task.labels)
             .map_err(|error| {
-                vyane_core::VyaneError::new(vyane_core::ErrorKind::Config, error.to_string())
-            })?;
-        for chain in chains {
-            self.dispatcher.validate_harness_sandbox(&task, &chain)?;
+            vyane_core::VyaneError::new(vyane_core::ErrorKind::Config, error.to_string())
+        })?;
+        for candidate_plan in plans {
+            let mut candidate_task = task.clone();
+            let _ = vyane_service::adjudicate_dispatch_plan(
+                &self.loaded,
+                &candidate_plan,
+                Some(sandbox),
+                false,
+                &mut candidate_task,
+            )?;
+            self.dispatcher
+                .validate_harness_sandbox(&candidate_task, &candidate_plan.chain)?;
         }
         Ok(())
     }

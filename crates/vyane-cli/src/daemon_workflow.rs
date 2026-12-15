@@ -2806,4 +2806,172 @@ effort = "{canary}"
         assert_eq!(supervisor.initializers.load(Ordering::Acquire), 0);
         assert_eq!(supervisor.blocking_operations.load(Ordering::Acquire), 0);
     }
+
+    #[tokio::test]
+    async fn high_1_daemon_workflow_enforces_profile_sandbox_ceiling_before_task_or_journal_creation()
+     {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let canary_hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&canary_hits);
+        let accept_task = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                drop(socket);
+            }
+        });
+
+        let directory = crate::test_support::private_tempdir();
+        let config_path = directory.path().join("daemon-profile-ceiling.toml");
+        let data_dir = directory.path().join("data");
+        // Deliberately omit `[harness_permissions]` so per-profile `sandbox` /
+        // `max_sandbox` ceilings are tested directly on daemon `POST /v1/workflows`!
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[providers.canary-http]
+base_url = "http://{addr}/v1"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "canary-model"
+
+[providers.cli-prov]
+base_url = ""
+auth_style = "bearer"
+protocol = "anthropic_messages"
+default_model = "cli-model"
+
+[profiles.http-canary]
+provider = "canary-http"
+protocol = "openai_chat"
+harness = "none"
+model = "canary-model"
+
+[profiles.ro-implicit]
+provider = "cli-prov"
+protocol = "anthropic_messages"
+harness = "claude-code"
+model = "cli-model"
+sandbox = "read-only"
+tier = "economy"
+
+[profiles.ro-explicit-max]
+provider = "cli-prov"
+protocol = "anthropic_messages"
+harness = "claude-code"
+model = "cli-model"
+max_sandbox = "read-only"
+
+[profiles.full-worker]
+provider = "cli-prov"
+protocol = "anthropic_messages"
+harness = "claude-code"
+model = "cli-model"
+sandbox = "full"
+tier = "economy"
+"#
+            ),
+        )
+        .unwrap();
+        let mut layers = vyane_config::ConfigLayers::new();
+        layers.merge_file(&config_path).unwrap();
+        let service = VyaneService::from_loaded_with_paths(
+            vyane_service::LoadedConfig {
+                config: layers.into(),
+                files: Vec::new(),
+                secrets: BTreeMap::new(),
+            },
+            StoragePaths::from_data_dir(&data_dir),
+        )
+        .unwrap();
+        let supervisor =
+            DaemonWorkflowSupervisor::open(Arc::new(service), "daemon:profile-ceiling-test".into())
+                .await
+                .unwrap();
+
+        let workflows = [
+            // 1. Single-target step exceeding `sandbox = "read-only"` (after a read-only step 1)
+            r#"[workflow]
+name = "daemon-single-ro-implicit"
+
+[[step]]
+id = "canary"
+target = "http-canary"
+prompt = "step 1"
+
+[[step]]
+id = "escalate"
+needs = ["canary"]
+target = "ro-implicit"
+sandbox = "full"
+prompt = "step 2"
+"#,
+            // 2. Single-target step exceeding `max_sandbox = "read-only"`
+            r#"[workflow]
+name = "daemon-single-ro-max"
+
+[[step]]
+id = "escalate"
+target = "ro-explicit-max"
+sandbox = "write"
+prompt = "step 1"
+"#,
+            // 3. Fan-out step containing a read-only capped profile
+            r#"[workflow]
+name = "daemon-fanout-ro"
+
+[[step]]
+id = "fan"
+fan_out = ["full-worker", "ro-implicit"]
+sandbox = "write"
+prompt = "fanout"
+"#,
+            // 4. Deferred `target = "auto"` step whose candidates include a read-only capped profile
+            r#"[workflow]
+name = "daemon-auto-ro"
+
+[[step]]
+id = "auto_step"
+target = "auto"
+sandbox = "write"
+prompt = "auto"
+[step.route]
+candidates = ["full-worker", "ro-implicit"]
+"#,
+        ];
+
+        for wf_toml in workflows {
+            let run_id = WorkflowRunId::generate();
+            let request = WorkflowSubmitRequest {
+                run_id: run_id.clone(),
+                execution_cwd: std::fs::canonicalize(directory.path()).unwrap(),
+                bundle: WorkflowSourceBundle {
+                    workflow_toml: wf_toml.to_owned(),
+                    prompt_files: Vec::new(),
+                },
+                vars: BTreeMap::new(),
+            };
+            let error = supervisor
+                .submit(request)
+                .await
+                .expect_err("daemon workflow exceeding profile max_sandbox must fail closed");
+            let text = format!("{error:#}");
+            assert!(
+                text.contains("exceeds profile max_sandbox"),
+                "expected profile max_sandbox rejection for:\n{wf_toml}\ngot: {text}"
+            );
+            let api_err = DaemonWorkflowApiError::from_anyhow(error);
+            assert_eq!(api_err.status, StatusCode::BAD_REQUEST);
+            assert!(supervisor.get(run_id.as_str()).await.unwrap().is_none());
+            assert!(supervisor.live.is_empty());
+            assert_eq!(canary_hits.load(Ordering::SeqCst), 0);
+        }
+        assert!(
+            vyane_workflow::list_journals(&supervisor.service.storage_paths().workflows_dir)
+                .unwrap()
+                .is_empty()
+        );
+        accept_task.abort();
+    }
 }

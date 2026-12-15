@@ -871,4 +871,60 @@ mod tests {
         assert_eq!(burst.sandbox, Some(Sandbox::ReadOnly));
         assert_eq!(burst.max_sandbox, Some(Sandbox::Write));
     }
+
+    #[test]
+    fn medium_1_failover_profile_leg_narrows_effective_max_sandbox_monotonically() {
+        let config = config_from_toml(
+            r#"
+            [providers.http-prov]
+            base_url = "https://api.example.invalid/v1"
+            auth_style = "bearer"
+            protocol = "openai_chat"
+            default_model = "m-http"
+
+            [profiles.ro-backup]
+            harness = "codex-cli"
+            model = "codex-m"
+            max_sandbox = "read-only"
+
+            [profiles.write-backup]
+            harness = "claude-code"
+            model = "claude-m"
+            sandbox = "write"
+
+            [profiles.uncapped-with-ro-failover]
+            provider = "http-prov"
+            protocol = "openai_chat"
+            harness = "none"
+            model = "m-http"
+            failover = ["ro-backup"]
+
+            [profiles.full-with-write-and-ro-failover]
+            harness = "codex-cli"
+            model = "codex-m"
+            max_sandbox = "full"
+            failover = ["write-backup", "ro-backup"]
+            "#,
+        );
+
+        let (uncapped_meta, uncapped_chain) = config
+            .resolve_failover_targets_with("uncapped-with-ro-failover", &|_| None)
+            .unwrap();
+        assert_eq!(uncapped_chain.len(), 2);
+        assert_eq!(
+            uncapped_meta.max_sandbox,
+            Some(Sandbox::ReadOnly),
+            "uncapped primary with read-only failover leg must narrow max_sandbox to ReadOnly"
+        );
+
+        let (full_meta, full_chain) = config
+            .resolve_failover_targets_with("full-with-write-and-ro-failover", &|_| None)
+            .unwrap();
+        assert_eq!(full_chain.len(), 3);
+        assert_eq!(
+            full_meta.max_sandbox,
+            Some(Sandbox::ReadOnly),
+            "full primary must narrow monotonically across all named failover legs"
+        );
+    }
 }
