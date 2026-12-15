@@ -4120,6 +4120,54 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn cold_readonly_resolves_pending_approval_in_non_private_parent() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("icacls")
+                .arg(root.path())
+                .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let receipt_id = "rcpt-cold";
+        drop(seed_pending_ask(root.path(), receipt_id, "run-cold", 1));
+        assert!(!root.path().join("kernel.sqlite-wal").exists());
+        assert!(!root.path().join("kernel.sqlite-shm").exists());
+
+        // Resolution probes the file before looking up the pending approval.
+        let adapter = LocalKernelAdapter::new(principal());
+        adapter.register_durable_root(root.path());
+        let event = adapter.handle(
+            read_cmd("rd-cold", KernelCommandKind::Status, receipt_id, None),
+            now(),
+        );
+        assert_eq!(event.error, None);
+        assert!(matches!(
+            event.projection,
+            Some(KernelProjection::Receipt { .. })
+        ));
+        let path = root.path().join("kernel.sqlite");
+        assert_approval_stays_pending(&KernelStore::probe_existing(&path).unwrap(), receipt_id);
+        let reopened = KernelStore::open_existing(path).unwrap();
+        assert!(
+            reopened
+                .apply_effect_once(
+                    &principal().owner,
+                    "effect-cold",
+                    &digest_hex("ef"),
+                    None,
+                    None,
+                    now()
+                )
+                .unwrap()
+        );
+        assert_approval_stays_pending(&reopened, receipt_id);
+    }
+
     #[test]
     fn root_resolution_replaced_cached_sqlite_is_revalidated() {
         let root = tempfile::tempdir().unwrap();

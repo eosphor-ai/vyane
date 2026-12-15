@@ -761,10 +761,17 @@ impl SqliteEngine {
         connection
             .pragma_update(None, "query_only", true)
             .map_err(|e| E::from(StoreError::from(e)))?;
-        require_current_schema(&connection).map_err(E::from)?;
-        let value = read_fn(&connection)?;
+        let result = require_current_schema(&connection)
+            .map_err(E::from)
+            .and_then(|()| read_fn(&connection));
+        // Even a failed read can recreate WAL sidecars with inherited ACLs.
+        // Tighten them while the database is pinned and both locks are held.
+        #[cfg(windows)]
+        if crate::path::parent_has_non_private_mode(path) {
+            crate::path::validate_after_commit(path).map_err(E::from)?;
+        }
         drop(connection);
-        Ok(Some(value))
+        result.map(Some)
     }
 
     fn read_existing_engine<T, E>(
@@ -1706,8 +1713,7 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
-    fn reopen_and_write_in_non_private_parent_keeps_sidecars_private() {
+    fn non_private_tempdir() -> tempfile::TempDir {
         use std::process::Command;
         use vyane_core::securefile::{PrivateProblem, SecureTarget, private_problem};
 
@@ -1723,7 +1729,106 @@ mod tests {
             private_problem(SecureTarget::Path(dir.path()), None, false).unwrap(),
             Some(PrivateProblem::Mode)
         );
+        dir
+    }
 
+    #[cfg(windows)]
+    fn cold_readonly_round_trip(
+        check: SchemaCheckFn,
+        read: fn(&Connection) -> Result<i64>,
+    ) -> Result<i64> {
+        use vyane_core::securefile::{SecureTarget, private_problem};
+
+        let dir = non_private_tempdir();
+        let path = dir.path().join("cold.sqlite");
+        let spec = test_spec();
+        SqliteEngine::open(&path, spec, EngineConfig::default())
+            .unwrap()
+            .write::<_, StoreError, _>(|db| {
+                db.execute("INSERT INTO kv VALUES ('init', '1')", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let sidecars = ["-wal", "-shm"].map(|suffix| crate::path::sqlite_sidecar(&path, suffix));
+        assert!(sidecars.iter().all(|file| !file.exists()));
+
+        let cold_read = |check, read: fn(&Connection) -> Result<i64>| {
+            SqliteEngine::read_readonly_without_create(
+                &path,
+                spec.schema_tag,
+                spec.schema_mismatch_message,
+                |_| Ok(()),
+                check,
+                read,
+            )
+        };
+        let first = cold_read(check, read);
+        for file in &sidecars {
+            assert_eq!(
+                private_problem(SecureTarget::Path(file), None, false).unwrap(),
+                None,
+                "cold read left a non-private sidecar: {file:?}"
+            );
+        }
+        assert_eq!(
+            cold_read(spec.require_current_schema, |db| {
+                Ok(db.query_row("SELECT count(*) FROM kv", [], |row| row.get(0))?)
+            })
+            .unwrap(),
+            Some(1)
+        );
+        SqliteEngine::open(&path, spec, EngineConfig::default()).unwrap();
+        first.map(Option::unwrap)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cold_readonly_keeps_sidecars_private() {
+        let value = cold_readonly_round_trip(test_spec().require_current_schema, |db| {
+            Ok(db.query_row("SELECT count(*) FROM kv", [], |row| row.get(0))?)
+        })
+        .unwrap();
+        assert_eq!(value, 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cold_readonly_keeps_sidecars_private_on_schema_error() {
+        let error = cold_readonly_round_trip(
+            |db| {
+                Err(StoreError::UnsupportedSchema {
+                    found: crate::pragma::user_version(db)?,
+                    supported: 0,
+                })
+            },
+            |_| panic!("must reject before reading"),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            StoreError::UnsupportedSchema {
+                found: 1,
+                supported: 0
+            }
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cold_readonly_keeps_sidecars_private_on_callback_error() {
+        let error = cold_readonly_round_trip(test_spec().require_current_schema, |_| {
+            Err(StoreError::CorruptData("read failed".into()))
+        })
+        .unwrap_err();
+        assert!(matches!(error, StoreError::CorruptData(msg) if msg == "read failed"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reopen_and_write_in_non_private_parent_keeps_sidecars_private() {
+        use vyane_core::securefile::{SecureTarget, private_problem};
+
+        let dir = non_private_tempdir();
         let path = dir.path().join("reopen-sidecar.sqlite3");
         {
             let initial = SqliteEngine::open(&path, test_spec(), EngineConfig::default()).unwrap();

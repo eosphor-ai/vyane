@@ -3390,6 +3390,15 @@ mod windows_securefile_tests {
             store.get("local", "any"),
             Err(TaskStoreError::InvalidInput(_))
         ));
+        drop(store);
+        assert!(matches!(
+            SqliteTaskStore::get_readonly(&db_path, "local", "any"),
+            Err(TaskStoreError::InvalidInput(_))
+        ));
+        assert_eq!(
+            private_problem(SecureTarget::Path(&db_path), None, false).unwrap(),
+            Some(PrivateProblem::Mode)
+        );
 
         let wal_db = root.path().join("wal-check.sqlite");
         let wal_store = SqliteTaskStore::open(&wal_db).unwrap();
