@@ -1012,10 +1012,7 @@ mod tests {
     fn an_unrelated_sqlite_file_names_an_unsupported_kernel_schema() {
         let directory = private_tempdir();
         let kernel_db = directory.path().join("unrelated.sqlite");
-        rusqlite::Connection::open(&kernel_db)
-            .unwrap()
-            .execute("CREATE TABLE unrelated(id INTEGER)", [])
-            .unwrap();
+        crate::kernel_boundary::seed_unrelated_sqlite(&kernel_db, 0);
         let list = collect_waiting_list(&WaitingQuery {
             owner: "local",
             goal_db: None,
@@ -1033,6 +1030,24 @@ mod tests {
         );
         assert_eq!(list.sources[2].status, WaitingSourceStatus::Off);
         assert!(list.items.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_world_readable_kernel_database_fails_both_kernel_reads() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let fixture = seed_fixture();
+        std::fs::set_permissions(&fixture.kernel_db, std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        let list = collect_waiting_list(&query(&fixture, &[])).unwrap();
+        for source in &list.sources[..2] {
+            assert_eq!(source.status, WaitingSourceStatus::Unavailable);
+            assert_eq!(source.reason, Some(WaitingSourceReason::ReadFailed));
+        }
+        assert_eq!(list.sources[2].status, WaitingSourceStatus::Ok);
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].id, "decide-goal");
     }
 
     #[test]

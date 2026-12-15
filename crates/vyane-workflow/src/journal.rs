@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use vyane_core::{OpenFlags, open_nofollow, text::sha256_hex};
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -448,6 +449,119 @@ enum JournalPublish {
     Replace,
 }
 
+// Keep small answers inline for compatibility. Large answers are immutable
+// siblings, published and synced before the journal can reference them.
+// Neither a step id nor a path from JSON is used as a filename.
+const INLINE_OUTPUT_BYTES: usize = 4096;
+
+#[derive(Serialize, Deserialize)]
+struct StoredJournal<T> {
+    #[serde(flatten)]
+    journal: T,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    output_refs: BTreeMap<String, String>,
+}
+
+fn artifact_path(dir: &Path, run: &WorkflowRunId, digest: &str) -> PathBuf {
+    dir.join(format!("{run}.{digest}.output"))
+}
+
+fn output_is_large(step: &JournalStep) -> bool {
+    let single = step.output.as_ref().map_or(0, String::len);
+    let fanout = step
+        .outputs
+        .iter()
+        .flatten()
+        .map(|item| item.target.len() + item.output.as_ref().map_or(0, String::len) + 32)
+        .sum::<usize>();
+    single + fanout >= INLINE_OUTPUT_BYTES
+}
+
+fn store_output(dir: &Path, run: &WorkflowRunId, bytes: &[u8]) -> std::io::Result<String> {
+    let digest = sha256_hex(bytes);
+    let path = artifact_path(dir, run, &digest);
+    if !path.try_exists()? {
+        let (mut file, temp) = open_unique_temp(dir, run)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        match temp.publish_new(&path) {
+            Ok(()) => return Ok(digest),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e),
+        }
+    }
+    // A competing create-only publisher can have won. Never overwrite its
+    // file or adopt a symlink, directory or truncated object.
+    let file = open_nofollow(&path, OpenFlags::RDONLY, 0).map_err(std::io::Error::other)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() != bytes.len() as u64 {
+        return Err(std::io::Error::other("invalid workflow output artifact"));
+    }
+    Ok(digest)
+}
+
+fn journal_bytes(dir: &Path, journal: &mut WorkflowJournal) -> std::io::Result<Vec<u8>> {
+    let mut output_refs = BTreeMap::new();
+    for (id, step) in &journal.steps {
+        if output_is_large(step) {
+            let bytes = serde_json::to_vec(&(&step.output, &step.outputs))?;
+            output_refs.insert(id.clone(), store_output(dir, &journal.wf_run_id, &bytes)?);
+        }
+    }
+    if !output_refs.is_empty() {
+        sync_journal_directory(dir)?;
+    }
+    // Move large values out only for metadata serialization. Restore them
+    // even on an encoding error so callers can retry the same journal.
+    let mut bodies = Vec::with_capacity(output_refs.len());
+    for (id, step) in &mut journal.steps {
+        if output_refs.contains_key(id) {
+            bodies.push((id.clone(), step.output.take(), step.outputs.take()));
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&StoredJournal {
+        journal: &*journal,
+        output_refs,
+    });
+    for (id, output, outputs) in bodies {
+        if let Some(step) = journal.steps.get_mut(&id) {
+            step.output = output;
+            step.outputs = outputs;
+        }
+    }
+    Ok(bytes?)
+}
+
+fn restore_output(
+    dir: &Path,
+    run: &WorkflowRunId,
+    step: &mut JournalStep,
+    digest: &str,
+) -> std::io::Result<()> {
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        || step.output.is_some()
+        || step.outputs.is_some()
+    {
+        return Err(std::io::Error::other("invalid workflow output reference"));
+    }
+    let mut file = open_nofollow(artifact_path(dir, run, digest), OpenFlags::RDONLY, 0)
+        .map_err(std::io::Error::other)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("invalid workflow output file"));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    if sha256_hex(&bytes) != digest {
+        return Err(std::io::Error::other("workflow output digest mismatch"));
+    }
+    (step.output, step.outputs) = serde_json::from_slice(&bytes)?;
+    Ok(())
+}
+
 fn write_journal(
     journal_dir: &Path,
     journal: &mut WorkflowJournal,
@@ -459,8 +573,16 @@ fn write_journal(
     })?;
     journal.updated_at = Utc::now();
     let path = journal_path(journal_dir, &journal.wf_run_id);
+    // Avoid publishing unused artifacts on a retry of a completed create.
+    // The hard link below still arbitrates concurrent first publishers.
+    if matches!(publish, JournalPublish::CreateOnly) && std::fs::symlink_metadata(&path).is_ok() {
+        return Err(WorkflowError::JournalAlreadyExists {
+            path,
+            wf_run_id: journal.wf_run_id.to_string(),
+        });
+    }
     let bytes =
-        serde_json::to_vec_pretty(journal).map_err(|source| WorkflowError::ParseJournal {
+        journal_bytes(journal_dir, journal).map_err(|source| WorkflowError::WriteJournal {
             path: path.clone(),
             source,
         })?;
@@ -540,6 +662,9 @@ fn open_unique_temp(
         match options.open(&path) {
             Ok(file) => {
                 let temp = TempPath::new(path);
+                #[cfg(windows)]
+                vyane_core::make_private_fd(&file, vyane_core::PRIVATE_FILE_MODE)
+                    .map_err(std::io::Error::other)?;
                 #[cfg(unix)]
                 file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
                 return Ok((file, temp));
@@ -572,16 +697,7 @@ impl TempPath {
         &self.path
     }
 
-    /// Atomically rename the temporary file over `destination`.
-    ///
-    /// `std::fs::rename` uses POSIX rename semantics on Windows, so a reader
-    /// that holds `destination` open with delete sharing (the default for
-    /// Rust and most tools) does not block it. A holder without delete
-    /// sharing, such as an antivirus or indexing scan of the previous
-    /// journal, makes it fail with `ERROR_ACCESS_DENIED` or
-    /// `ERROR_SHARING_VIOLATION`; [`rename_retrying_transient_holds`] then
-    /// falls back to the classic replace, which retries exactly those errors
-    /// for about one second. POSIX is a plain `rename`.
+    /// Atomically replace the metadata, allowing bounded transient scanner holds.
     fn replace(mut self, destination: &Path) -> std::io::Result<()> {
         rename_retrying_transient_holds(self.path(), destination)?;
         self.committed = true;
@@ -589,6 +705,9 @@ impl TempPath {
     }
 
     fn publish_new(mut self, destination: &Path) -> std::io::Result<()> {
+        #[cfg(windows)]
+        retry_share_conflicts(self.path(), || std::fs::hard_link(self.path(), destination))?;
+        #[cfg(not(windows))]
         std::fs::hard_link(self.path(), destination)?;
         // The hard link is the atomic, create-only commit point. Failure to
         // unlink the private temporary name must not turn a known-successful
@@ -614,35 +733,46 @@ fn rename_retrying_transient_holds(source: &Path, destination: &Path) -> std::io
     std::fs::rename(source, destination)
 }
 
-/// `std::fs::rename` first, then the retrying classic replace.
-///
-/// The POSIX-semantics rename succeeds at once when `destination` is held
-/// open with delete sharing, however long the reader keeps it. When it
-/// reports `ERROR_ACCESS_DENIED` or `ERROR_SHARING_VIOLATION` (a holder
-/// without delete sharing, such as an antivirus or indexing scan) and
-/// `source` still exists, fall back to [`vyane_core::securefile::replace`],
-/// which retries exactly those errors for about one second. Every other
-/// error is returned at once.
+// Only transient Windows holds are retryable. Keep the rename atomic,
+// including when a scanner holds the old name longer than one second.
+#[cfg(windows)]
+fn retry_share_conflicts(
+    source: &Path,
+    mut op: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::time::Duration;
+    for ms in [10, 20, 40, 80, 160, 320, 640, 1000, 1000, 1000, 1000] {
+        match op() {
+            Err(e)
+                if matches!(e.raw_os_error(), Some(5 | 32 | 33))
+                    && std::fs::symlink_metadata(source).is_ok() =>
+            {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            result => return result,
+        }
+    }
+    op()
+}
+
 #[cfg(windows)]
 fn rename_retrying_transient_holds(source: &Path, destination: &Path) -> std::io::Result<()> {
-    const ERROR_ACCESS_DENIED: i32 = 5;
-    const ERROR_SHARING_VIOLATION: i32 = 32;
-
-    match std::fs::rename(source, destination) {
-        Ok(()) => Ok(()),
-        Err(error)
-            if matches!(
-                error.raw_os_error(),
-                Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
-            ) && std::fs::symlink_metadata(source).is_ok() =>
-        {
-            vyane_core::securefile::replace(source, destination).map_err(|error| match error {
-                vyane_core::securefile::SecureFileError::Io { source, .. } => source,
-                other => std::io::Error::other(other),
-            })
+    retry_share_conflicts(source, || {
+        match std::fs::rename(source, destination) {
+            // Keep the classic replace fallback for read-only destinations.
+            Err(e)
+                if e.raw_os_error() == Some(5)
+                    && std::fs::symlink_metadata(destination)
+                        .is_ok_and(|m| m.is_file() && m.permissions().readonly()) =>
+            {
+                vyane_core::replace(source, destination).map_err(|error| match error {
+                    vyane_core::SecureFileError::Io { source, .. } => source,
+                    other => std::io::Error::other(other),
+                })
+            }
+            result => result,
         }
-        Err(error) => Err(error),
-    }
+    })
 }
 
 fn parse_run_id(value: &str) -> WorkflowResult<WorkflowRunId> {
@@ -666,7 +796,10 @@ fn read_journal_at_path(path: &Path, wf_run_id: &WorkflowRunId) -> WorkflowResul
         path: path.to_path_buf(),
         source,
     })?;
-    let journal: WorkflowJournal =
+    let StoredJournal {
+        mut journal,
+        output_refs,
+    }: StoredJournal<WorkflowJournal> =
         serde_json::from_slice(&bytes).map_err(|source| WorkflowError::ParseJournal {
             path: path.to_path_buf(),
             source,
@@ -677,6 +810,18 @@ fn read_journal_at_path(path: &Path, wf_run_id: &WorkflowRunId) -> WorkflowResul
             requested: wf_run_id.to_string(),
             actual: journal.wf_run_id.to_string(),
         });
+    }
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    for (id, digest) in output_refs {
+        journal
+            .steps
+            .get_mut(&id)
+            .ok_or_else(|| std::io::Error::other("unknown workflow output step"))
+            .and_then(|step| restore_output(dir, wf_run_id, step, &digest))
+            .map_err(|source| WorkflowError::ReadJournal {
+                path: path.to_owned(),
+                source,
+            })?;
     }
     Ok(journal)
 }
@@ -737,6 +882,114 @@ pub fn list_journals(journal_dir: &Path) -> WorkflowResult<Vec<WorkflowJournalSu
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+
+    #[test]
+    fn legacy_inline_journals_upgrade_without_losing_the_last_successful_step() {
+        let dir = TempDir::new().unwrap();
+        let mut j = journal(ID_A);
+        let body = "legacy".repeat(2000);
+        j.steps.insert("step".into(), success_step(Some(&body)));
+        let path = journal_path(dir.path(), &j.wf_run_id);
+        let old = serde_json::to_vec_pretty(&j).unwrap();
+        std::fs::write(&path, &old).unwrap();
+        let mut loaded = read_journal(dir.path(), ID_A).unwrap();
+        assert_eq!(loaded.steps["step"].output.as_ref(), Some(&body));
+        assert!(matches!(
+            write_journal_create_atomic(dir.path(), &mut loaded),
+            Err(WorkflowError::JournalAlreadyExists { .. })
+        ));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let step = &loaded.steps["step"];
+        let digest = sha256_hex(&serde_json::to_vec(&(&step.output, &step.outputs)).unwrap());
+        let artifact = artifact_path(dir.path(), &j.wf_run_id, &digest);
+        std::fs::create_dir(&artifact).unwrap();
+        assert!(write_journal_atomic(dir.path(), &mut loaded).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        assert_eq!(loaded.steps["step"].output.as_ref(), Some(&body));
+        std::fs::remove_dir(&artifact).unwrap();
+        write_journal_atomic(dir.path(), &mut loaded).unwrap();
+        assert_eq!(
+            read_journal(dir.path(), ID_A).unwrap().steps["step"]
+                .output
+                .as_ref(),
+            Some(&body)
+        );
+        let mut metadata: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(metadata["output_refs"]["step"], digest);
+        metadata["output_refs"]["step"] = "../not-a-reference".into();
+        std::fs::write(&path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+        assert!(read_journal(dir.path(), ID_A).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn non_sharing_errors_do_not_retry_or_hide_the_failure() {
+        let dir = TempDir::new().unwrap();
+        let mut attempts = 0;
+        let error = retry_share_conflicts(dir.path(), || {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(112))
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert_eq!(error.raw_os_error(), Some(112));
+    }
+
+    #[test]
+    fn write_path_large_outputs_are_immutable_and_checked_on_resume() {
+        let dir = TempDir::new().unwrap();
+        let mut j = journal(ID_A);
+        let body = "answer".repeat(20_000);
+        let mut step = success_step(Some(&body));
+        step.outputs = Some(vec![JournalTargetOutput {
+            target: "t".into(),
+            ok: true,
+            output: Some(body.clone()),
+        }]);
+        j.steps.insert("../step".into(), step);
+        write_journal_create_atomic(dir.path(), &mut j).unwrap();
+        let path = journal_path(dir.path(), &j.wf_run_id);
+        let first = std::fs::read(&path).unwrap();
+        assert!(first.len() < 2048);
+        let saved = read_journal(dir.path(), ID_A).unwrap();
+        assert_eq!(saved.steps["../step"].output.as_ref(), Some(&body));
+        assert_eq!(
+            saved.steps["../step"].outputs.as_ref().unwrap()[0]
+                .output
+                .as_ref(),
+            Some(&body)
+        );
+        let artifact = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p != &path)
+            .unwrap();
+        let handle = OpenOptions::new().write(true).open(&artifact).unwrap();
+        let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        handle.set_modified(stamp).unwrap();
+        write_journal_atomic(dir.path(), &mut j).unwrap();
+        assert_eq!(artifact.metadata().unwrap().modified().unwrap(), stamp);
+        j.steps.get_mut("../step").unwrap().output = Some("changed".repeat(20_000));
+        write_journal_atomic(dir.path(), &mut j).unwrap();
+        // A crash before metadata publication leaves the old reference usable.
+        std::fs::write(&path, first).unwrap();
+        assert_eq!(
+            read_journal(dir.path(), ID_A).unwrap().steps["../step"]
+                .output
+                .as_ref(),
+            Some(&body)
+        );
+        let mut corrupted = std::fs::read(&artifact).unwrap();
+        corrupted[3] ^= 1;
+        std::fs::write(&artifact, corrupted).unwrap();
+        assert!(read_journal(dir.path(), ID_A).is_err());
+        std::fs::write(&artifact, b"{}").unwrap();
+        assert!(read_journal(dir.path(), ID_A).is_err());
+        std::fs::remove_file(&artifact).unwrap();
+        assert!(read_journal(dir.path(), ID_A).is_err());
+    }
+
     use super::*;
     use tempfile::TempDir;
 
@@ -1089,8 +1342,6 @@ mod tests {
     /// user-mode handle held for 1.5 s.
     #[cfg(windows)]
     #[test]
-    #[ignore = "fails today: the replace retry window is about 1 s, shorter \
-                than observed scanner holds; how long to wait is undecided"]
     fn replace_waits_out_a_hold_longer_than_one_second() {
         use std::os::windows::fs::OpenOptionsExt as _;
         const FILE_SHARE_READ: u32 = 0x1;

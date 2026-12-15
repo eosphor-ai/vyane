@@ -216,6 +216,9 @@ pub(crate) async fn run_daemon(
     // Binding happens before ownership/recovery. A port conflict must never
     // mutate another supervisor's task state or control files.
     let _supervisor_lock = acquire_task_supervisor_lock(&paths.supervisor_lock())?;
+    if std::env::var_os("VYANE_INTERNAL_DAEMON_LOG").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        crate::app::install_log(&paths.log())?;
+    }
     let token = generate_bearer_token()?;
     let descriptor = current_descriptor(addr)?;
     let workflows =
@@ -434,6 +437,7 @@ pub(crate) async fn start_daemon(
         command.arg("--config").arg(config_path);
     }
     command
+        .env("VYANE_INTERNAL_DAEMON_LOG", "1")
         .arg("daemon")
         .arg("run")
         .arg("--addr")
@@ -1296,28 +1300,7 @@ fn open_private_log(path: &Path) -> Result<std::fs::File> {
         .parent()
         .with_context(|| format!("{} has no parent", path.display()))?;
     secure_directory(parent)?;
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true).read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let file = options
-        .open(path)
-        .with_context(|| format!("open daemon log {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("chmod daemon log {}", path.display()))?;
-    }
-    #[cfg(windows)]
-    {
-        make_private(path, Some(PRIVATE_FILE_MODE))
-            .with_context(|| format!("restrict daemon log {}", path.display()))?;
-    }
-    Ok(file)
+    crate::task::spawn::open_private_log(path).context("open daemon log")
 }
 
 fn require_owner_only(path: &Path) -> Result<()> {
@@ -1615,6 +1598,20 @@ mod schedule_tick_tests {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+
+    #[test]
+    fn write_path_rotate_full_daemon_log_before_redirect() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("daemon.log");
+        std::fs::File::create(&log)
+            .unwrap()
+            .set_len(10 * 1024 * 1024)
+            .unwrap();
+        let file = open_private_log(&log).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 0);
+        assert!(dir.path().join("daemon.log.1").is_file());
+    }
+
     use super::*;
     use axum::body::Body;
     use axum::http::Request as HttpRequest;

@@ -25,7 +25,8 @@
 //! waits for both locks so a busy lock does not drop a line.
 //!
 //! `vyane-service` appends dispatch and security rows through this module and
-//! uses [`count_recent`] when enforcing call-rate limits.
+//! uses [`count_recent`] when enforcing call-rate limits. All reads include
+//! the current log and up to three retained 10 MiB generations.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
@@ -42,6 +43,53 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use vyane_core::securefile::{OpenFlags, PRIVATE_FILE_MODE, SecureFileError, open_nofollow};
+
+/// Maximum bytes per audit or diagnostic log generation.
+pub const LOG_BYTES: u64 = 10 * 1024 * 1024;
+/// Number of completed generations retained beside the current file.
+pub const LOG_BACKUPS: usize = 3;
+
+fn generation(path: &Path, n: usize) -> PathBuf {
+    if n == 0 {
+        return path.to_owned();
+    }
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{n}"));
+    PathBuf::from(name)
+}
+
+/// Shift regular log generations under the caller's writer lock. A
+/// directory or link in any slot is an error, never a rotation target.
+pub fn rotate_log(path: &Path) -> io::Result<()> {
+    let mut present = [false; LOG_BACKUPS + 1];
+    for (i, exists) in present.iter_mut().enumerate() {
+        match std::fs::symlink_metadata(generation(path, i)) {
+            Ok(meta) if meta.file_type().is_file() => *exists = true,
+            Ok(_) => return Err(io::Error::other("expected a regular log file")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+    }
+    for n in (0..LOG_BACKUPS).rev() {
+        if present[n] {
+            std::fs::rename(generation(path, n), generation(path, n + 1))?;
+        }
+    }
+    Ok(())
+}
+
+// Open newest first so a rotation cannot hide a generation between opens.
+// Scan oldest first to preserve chronological order for read_recent.
+fn retained_files(path: &Path) -> impl Iterator<Item = File> {
+    (0..=LOG_BACKUPS)
+        .filter_map(|n| {
+            let file = open_nofollow(generation(path, n), OpenFlags::RDONLY, 0).ok()?;
+            file.metadata().ok()?.is_file().then_some(file)
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+}
 
 /// Fallback owner identifier when an entry or caller omits `owner_user_id` or
 /// passes only whitespace.
@@ -406,8 +454,8 @@ pub fn count_recent(
 ///
 /// Element `i` of the result equals `count_recent(audit_file, now, hours[i],
 /// owner_user_id)`; a NaN window counts zero. Rate-limit admission asks for
-/// the last hour and the last day on every dispatch, and this reads the
-/// append-only audit file once for both.
+/// the last hour and the last day on every dispatch. Each retained
+/// generation is scanned once for both.
 #[must_use]
 pub fn count_recent_windows(
     audit_file: &Path,
@@ -509,9 +557,6 @@ fn scan_recent(
     dispatch_only: bool,
     mut on_entry: impl FnMut(&[bool], AuditEntry),
 ) {
-    let Ok(file) = open_nofollow(audit_file, OpenFlags::RDONLY, 0) else {
-        return;
-    };
     let now_epoch = datetime_to_epoch_secs(now);
     let cutoffs: Vec<f64> = hours
         .iter()
@@ -520,73 +565,75 @@ fn scan_recent(
     let owner_filter = normalize_owner_filter(owner_user_id);
     let mut inside = vec![false; cutoffs.len()];
 
-    let mut reader = BufReader::new(file);
-    let mut raw_line = Vec::new();
-    loop {
-        raw_line.clear();
-        let Ok(n) = reader.read_until(b'\n', &mut raw_line) else {
-            break;
-        };
-        if n == 0 {
-            break;
-        }
-        let Ok(line_str) = std::str::from_utf8(&raw_line) else {
-            continue;
-        };
-        let trimmed = line_str.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let peeked = if trimmed.starts_with('{') {
-            serde_json::from_str::<AuditLinePeek<'_>>(trimmed).ok()
-        } else {
-            None
-        };
-        // `value` is decoded at most once per line: here when the peek could
-        // not decide, or below only for a row inside a window.
-        let mut value = None;
-        let filter = match peeked {
-            Some(peek) => LineFilter::from_peek(&peek),
-            None => {
-                let Ok(parsed) = serde_json::from_str::<Value>(trimmed) else {
-                    continue;
-                };
-                let Some(obj) = parsed.as_object() else {
-                    continue;
-                };
-                let filter = LineFilter::from_object(obj);
-                value = Some(parsed);
-                filter
+    for file in retained_files(audit_file) {
+        let mut reader = BufReader::new(file);
+        let mut raw_line = Vec::new();
+        loop {
+            raw_line.clear();
+            let Ok(n) = reader.read_until(b'\n', &mut raw_line) else {
+                break;
+            };
+            if n == 0 {
+                break;
             }
-        };
-        if let Some(ref wanted) = owner_filter
-            && filter.owner != *wanted
-        {
-            continue;
-        }
-        if dispatch_only && !filter.dispatch {
-            continue;
-        }
-        let Some(epoch) = filter.epoch else {
-            continue;
-        };
-        let mut any = false;
-        for (hit, cutoff) in inside.iter_mut().zip(&cutoffs) {
-            *hit = epoch >= *cutoff;
-            any |= *hit;
-        }
-        if !any {
-            continue;
-        }
-        let value = match value {
-            Some(value) => value,
-            None => match serde_json::from_str::<Value>(trimmed) {
-                Ok(value) => value,
-                Err(_) => continue,
-            },
-        };
-        if let Ok(entry) = serde_json::from_value::<AuditEntry>(value) {
-            on_entry(&inside, entry);
+            let Ok(line_str) = std::str::from_utf8(&raw_line) else {
+                continue;
+            };
+            let trimmed = line_str.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let peeked = if trimmed.starts_with('{') {
+                serde_json::from_str::<AuditLinePeek<'_>>(trimmed).ok()
+            } else {
+                None
+            };
+            // `value` is decoded at most once per line: here when the peek could
+            // not decide, or below only for a row inside a window.
+            let mut value = None;
+            let filter = match peeked {
+                Some(peek) => LineFilter::from_peek(&peek),
+                None => {
+                    let Ok(parsed) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+                    let Some(obj) = parsed.as_object() else {
+                        continue;
+                    };
+                    let filter = LineFilter::from_object(obj);
+                    value = Some(parsed);
+                    filter
+                }
+            };
+            if let Some(ref wanted) = owner_filter
+                && filter.owner != *wanted
+            {
+                continue;
+            }
+            if dispatch_only && !filter.dispatch {
+                continue;
+            }
+            let Some(epoch) = filter.epoch else {
+                continue;
+            };
+            let mut any = false;
+            for (hit, cutoff) in inside.iter_mut().zip(&cutoffs) {
+                *hit = epoch >= *cutoff;
+                any |= *hit;
+            }
+            if !any {
+                continue;
+            }
+            let value = match value {
+                Some(value) => value,
+                None => match serde_json::from_str::<Value>(trimmed) {
+                    Ok(value) => value,
+                    Err(_) => continue,
+                },
+            };
+            if let Ok(entry) = serde_json::from_value::<AuditEntry>(value) {
+                on_entry(&inside, entry);
+            }
         }
     }
 }
@@ -596,7 +643,7 @@ fn scan_recent(
 ///
 /// When `owner_user_id` is non-empty after trimming, `file_size_bytes` is the
 /// sum of UTF-8 byte lengths of matching raw lines (including line endings);
-/// otherwise it is the full file byte length. Malformed lines are skipped
+/// otherwise it is the combined length of all retained files. Malformed lines are skipped
 /// silently.
 #[must_use]
 pub fn get_audit_stats(audit_file: &Path, owner_user_id: Option<&str>) -> AuditStats {
@@ -608,57 +655,55 @@ pub fn get_audit_stats(audit_file: &Path, owner_user_id: Option<&str>) -> AuditS
         audit_file: audit_file.to_path_buf(),
     };
 
-    let Ok(file) = open_nofollow(audit_file, OpenFlags::RDONLY, 0) else {
-        return stats;
-    };
-    let full_size = file.metadata().map(|m| m.len()).unwrap_or(0);
     let owner_filter = normalize_owner_filter(owner_user_id);
-
     let mut scoped_bytes: u64 = 0;
-    let mut reader = BufReader::new(file);
-    let mut raw_line = Vec::new();
-    loop {
-        raw_line.clear();
-        let Ok(n) = reader.read_until(b'\n', &mut raw_line) else {
-            break;
-        };
-        if n == 0 {
-            break;
+    let mut full_size: u64 = 0;
+    for file in retained_files(audit_file) {
+        full_size = full_size.saturating_add(file.metadata().map(|m| m.len()).unwrap_or(0));
+        let mut reader = BufReader::new(file);
+        let mut raw_line = Vec::new();
+        loop {
+            raw_line.clear();
+            let Ok(n) = reader.read_until(b'\n', &mut raw_line) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            let Ok(line_str) = std::str::from_utf8(&raw_line) else {
+                continue;
+            };
+            let trimmed = line_str.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let Some(obj) = value.as_object() else {
+                continue;
+            };
+            if let Some(ref wanted) = owner_filter
+                && entry_owner_user_id(obj) != *wanted
+            {
+                continue;
+            }
+            stats.total_entries += 1;
+            if owner_filter.is_some() {
+                scoped_bytes = scoped_bytes.saturating_add(raw_line.len() as u64);
+            }
+            let provider = obj
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            *stats.by_provider.entry(provider.to_owned()).or_insert(0) += 1;
+            let status = obj
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            *stats.by_status.entry(status.to_owned()).or_insert(0) += 1;
         }
-        let Ok(line_str) = std::str::from_utf8(&raw_line) else {
-            continue;
-        };
-        let trimmed = line_str.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        let Some(obj) = value.as_object() else {
-            continue;
-        };
-        if let Some(ref wanted) = owner_filter
-            && entry_owner_user_id(obj) != *wanted
-        {
-            continue;
-        }
-        stats.total_entries += 1;
-        if owner_filter.is_some() {
-            scoped_bytes = scoped_bytes.saturating_add(raw_line.len() as u64);
-        }
-        let provider = obj
-            .get("provider")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        *stats.by_provider.entry(provider.to_owned()).or_insert(0) += 1;
-        let status = obj
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        *stats.by_status.entry(status.to_owned()).or_insert(0) += 1;
     }
-
     stats.file_size_bytes = if owner_filter.is_some() {
         scoped_bytes
     } else {
@@ -823,6 +868,26 @@ fn write_audit_line(
             continue;
         }
         if !crate::live_file::same_file_nofollow(&appender.data, audit_file)? {
+            (appender.data, appender.reusable) = open_data_for_append(audit_file)?;
+            if !crate::live_file::same_file_nofollow(&appender.data, audit_file)? {
+                held.release()?;
+                *cached = None;
+                continue;
+            }
+        }
+        let bytes = line.len() as u64 + 1;
+        if bytes > LOG_BYTES {
+            return Err(AuditError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "audit record exceeds log size limit",
+            )));
+        }
+        let len = appender.data.metadata()?.len();
+        if len.saturating_add(bytes) > LOG_BYTES
+            || (len.saturating_add(bytes) == LOG_BYTES
+                && !ends_at_line_boundary(&mut appender.data)?)
+        {
+            rotate_log(audit_file)?;
             (appender.data, appender.reusable) = open_data_for_append(audit_file)?;
             if !crate::live_file::same_file_nofollow(&appender.data, audit_file)? {
                 held.release()?;
@@ -1033,6 +1098,69 @@ fn parse_iso_timestamp(ts: &str) -> Option<DateTime<Utc>> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+
+    #[test]
+    fn audit_queries_include_retained_generations_in_order_and_respect_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let now = Utc::now();
+        let stamp = now.to_rfc3339();
+        for i in 0..5 {
+            if i != 0 {
+                rotate_log(&path).unwrap();
+            }
+            log_dispatch(
+                &path,
+                &AuditEntry {
+                    timestamp: stamp.clone(),
+                    owner_user_id: if i == 2 { "other" } else { "local" }.to_owned(),
+                    task_summary: format!("dispatch-{i}"),
+                    ..AuditEntry::default()
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(count_recent_windows(&path, now, &[1., 24.], None), [4, 4]);
+        assert_eq!(count_recent(&path, now, 1., Some("local")), 3);
+        assert_eq!(get_audit_stats(&path, Some("other")).total_entries, 1);
+        assert_eq!(
+            read_recent(&path, now, 1., Some("local"), true)
+                .iter()
+                .map(|row| row.task_summary.as_str())
+                .collect::<Vec<_>>(),
+            ["dispatch-1", "dispatch-3", "dispatch-4"]
+        );
+    }
+
+    #[test]
+    fn rotation_refuses_an_unexpected_slot_before_moving_any_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        std::fs::write(&path, b"active").unwrap();
+        std::fs::write(generation(&path, 1), b"previous").unwrap();
+        std::fs::create_dir(generation(&path, 2)).unwrap();
+        assert!(rotate_log(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"active");
+        assert_eq!(std::fs::read(generation(&path, 1)).unwrap(), b"previous");
+        assert!(generation(&path, 2).is_dir());
+    }
+
+    #[test]
+    fn write_path_audit_rotation_keeps_records_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        append_jsonl_line(&path, r#"{"n":1}"#).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(10 * 1024 * 1024)
+            .unwrap();
+        append_jsonl_line(&path, r#"{"n":2}"#).unwrap();
+        assert!(dir.path().join("audit.jsonl.1").is_file());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"n\":2}\n");
+    }
+
     use chrono::TimeZone;
 
     use super::*;

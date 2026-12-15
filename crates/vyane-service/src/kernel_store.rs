@@ -7,10 +7,12 @@
 //! JSON files are **not** the multi-process authority.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use vyane_store::{EngineConfig, SchemaSpec, SqliteEngine, StoreError, user_version};
 
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OpenFlags, OptionalExtension as _, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use vyane_core::{
     CompletionReceipt, GATE_CI_PACKAGING, GATE_INDEPENDENT_REVIEW, GATE_INTEGRATION,
@@ -73,6 +75,18 @@ impl std::fmt::Display for KernelStoreError {
 }
 
 impl std::error::Error for KernelStoreError {}
+
+impl From<StoreError> for KernelStoreError {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::UnsupportedSchema { found, supported } => {
+                Self::UnsupportedSchema { found, supported }
+            }
+            StoreError::Sqlite(error) => error.into(),
+            other => Self::Io(other.to_string()),
+        }
+    }
+}
 
 impl From<rusqlite::Error> for KernelStoreError {
     fn from(value: rusqlite::Error) -> Self {
@@ -202,139 +216,119 @@ pub struct ArtifactMeta {
     pub created_at_ms: i64,
 }
 
+fn require_kernel_schema(conn: &Connection) -> vyane_store::Result<()> {
+    let found = user_version(conn)?;
+    if found != SCHEMA_VERSION {
+        return Err(StoreError::UnsupportedSchema {
+            found,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    let identity: Option<String> = conn
+        .prepare_cached("SELECT value FROM kernel_meta WHERE key = 'schema_version'")?
+        .query_row([], |row| row.get(0))
+        .optional()?;
+    if identity != Some(SCHEMA_VERSION.to_string()) {
+        return Err(StoreError::CorruptData(
+            "missing kernel schema identity".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn kernel_schema() -> SchemaSpec {
+    SchemaSpec {
+        schema_tag: "vyane-kernel",
+        schema_mismatch_message: "not a kernel database",
+        pre_wal_check: |conn| {
+            if user_version(conn)? != 0 {
+                require_kernel_schema(conn)?;
+            }
+            Ok(())
+        },
+        configure_connection: |_| Ok(()),
+        migrate_and_validate: |conn, _| {
+            if user_version(conn)? != 0 {
+                require_kernel_schema(conn)?;
+                return Ok(false);
+            }
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let create = user_version(&tx)? == 0;
+            if create {
+                tx.execute_batch(MIGRATION_0001)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+                tx.execute(
+                    "INSERT INTO kernel_meta(key, value) VALUES ('schema_version', ?1)",
+                    params![SCHEMA_VERSION.to_string()],
+                )?;
+            }
+            require_kernel_schema(&tx)?;
+            tx.commit()?;
+            Ok(create)
+        },
+        require_current_schema: require_kernel_schema,
+    }
+}
+
+fn kernel_config() -> EngineConfig {
+    // Effect identities and approval decisions must survive a power loss.
+    EngineConfig {
+        busy_timeout: BUSY_TIMEOUT,
+        ..EngineConfig::default()
+    }
+}
+
 /// Multi-process kernel durable store.
 #[derive(Debug, Clone)]
 pub struct KernelStore {
     path: PathBuf,
-    /// When false, SQLite opens without CREATE so a probe cannot materialize
-    /// an empty `kernel.sqlite` after a missing-file race.
-    allow_create: bool,
-    /// When true, connections are read-only and `query_only`. This store does
-    /// not create the file, migrate it, or change its journal mode.
+    // Discovery stays non-creating and does not pin every candidate. A
+    // probed handle attaches the resident writer only on its first mutation.
+    engine: Arc<OnceLock<Arc<SqliteEngine>>>,
     read_only: bool,
 }
 
 impl KernelStore {
-    /// Open or create `kernel.sqlite` at `path` (file path, not directory).
+    /// Open or create the kernel database at this file path.
     pub fn open(path: impl Into<PathBuf>) -> KernelStoreResult<Self> {
         let path = path.into();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| KernelStoreError::Io(e.to_string()))?;
-        }
-        let store = Self {
-            path,
-            allow_create: true,
-            read_only: false,
-        };
-        store.initialize()?;
-        Ok(store)
-    }
-
-    /// Open an existing sqlite file. Missing paths are not created.
-    ///
-    /// Probe paths (approve/deny discovery) must use this so a candidate miss
-    /// cannot materialize an empty `kernel.sqlite`. SQLite is opened without
-    /// `CREATE`, so `is_file()` is not the existence guarantee: a deleted or
-    /// replaced path fails closed instead of creating a new empty database.
-    pub fn open_existing(path: impl Into<PathBuf>) -> KernelStoreResult<Self> {
-        let path = path.into();
-        if !path.is_file() {
-            return Err(KernelStoreError::Io(format!(
-                "kernel sqlite does not exist: {}",
-                path.display()
-            )));
-        }
-        let store = Self {
-            path,
-            allow_create: false,
-            read_only: false,
-        };
-        store.initialize()?;
-        Ok(store)
-    }
-
-    /// Open an existing kernel database for queries only.
-    ///
-    /// Missing files and schema mismatches fail closed. The connection cannot
-    /// create, migrate, or update rows.
-    pub fn open_readonly(path: impl Into<PathBuf>) -> KernelStoreResult<Self> {
-        let path = path.into();
-        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                KernelStoreError::Io("kernel sqlite does not exist".into())
-            } else {
-                KernelStoreError::Io("kernel sqlite metadata is unreadable".into())
-            }
-        })?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(KernelStoreError::InvalidInput(
-                "kernel sqlite must be a regular file",
-            ));
-        }
-        let store = Self {
-            path,
-            allow_create: false,
-            read_only: true,
-        };
-        let conn = store.connect()?;
-        let found: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if found != SCHEMA_VERSION {
-            return Err(KernelStoreError::UnsupportedSchema {
-                found,
-                supported: SCHEMA_VERSION,
-            });
-        }
-        let identity: Option<String> = conn
-            .query_row(
-                "SELECT value FROM kernel_meta WHERE key = 'schema_version'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if identity.as_deref() != Some(SCHEMA_VERSION.to_string().as_str()) {
-            return Err(KernelStoreError::InvalidInput(
-                "missing kernel schema identity",
-            ));
-        }
-        Ok(store)
-    }
-
-    /// Discover an existing kernel store without initialization or migration.
-    /// Read-only schema and kernel metadata checks also reject unrelated SQLite
-    /// files, including ones whose application uses the same `user_version`.
-    pub(crate) fn probe_existing(path: impl Into<PathBuf>) -> KernelStoreResult<Self> {
-        let path = path.into();
-        let conn = Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        conn.busy_timeout(BUSY_TIMEOUT)?;
-        let found: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if found != SCHEMA_VERSION {
-            return Err(KernelStoreError::UnsupportedSchema {
-                found,
-                supported: SCHEMA_VERSION,
-            });
-        }
-        let identity: Option<String> = conn
-            .query_row(
-                "SELECT value FROM kernel_meta WHERE key = 'schema_version'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if identity.as_deref() != Some(SCHEMA_VERSION.to_string().as_str()) {
-            return Err(KernelStoreError::InvalidInput(
-                "missing kernel schema identity",
-            ));
-        }
+        let engine = SqliteEngine::open(&path, kernel_schema(), kernel_config())?;
         Ok(Self {
             path,
-            allow_create: false,
+            engine: Arc::new(OnceLock::from(engine)),
             read_only: false,
         })
+    }
+
+    /// Initialize an existing database without CREATE, even in a deletion race.
+    pub fn open_existing(path: impl Into<PathBuf>) -> KernelStoreResult<Self> {
+        let path = path.into();
+        // A discovery handle must allow the file to be removed before use.
+        // Only a successful mutation path holds a resident connection.
+        SqliteEngine::open_existing(&path, kernel_schema(), kernel_config())?;
+        Ok(Self {
+            path,
+            engine: Arc::default(),
+            read_only: false,
+        })
+    }
+
+    /// Discover an existing database without creating, migrating or changing its journal mode.
+    pub(crate) fn probe_existing(path: impl Into<PathBuf>) -> KernelStoreResult<Self> {
+        let mut store = Self::open_readonly(path)?;
+        store.read_only = false;
+        Ok(store)
+    }
+
+    /// Open for queries only. Missing files and schema mismatches fail closed.
+    pub fn open_readonly(path: impl Into<PathBuf>) -> KernelStoreResult<Self> {
+        let store = Self {
+            path: path.into(),
+            engine: Arc::default(),
+            read_only: true,
+        };
+        store.read(|_| Ok(()))?;
+        Ok(store)
     }
 
     #[must_use]
@@ -347,92 +341,52 @@ impl KernelStore {
         SCHEMA_VERSION
     }
 
-    fn existing_open_flags() -> OpenFlags {
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW
+    fn read<T>(
+        &self,
+        op: impl FnOnce(&Connection) -> KernelStoreResult<T>,
+    ) -> KernelStoreResult<T> {
+        if let Some(engine) = self.engine.get() {
+            return engine.read(|db| op(db));
+        }
+        let spec = kernel_schema();
+        SqliteEngine::read_readonly_without_create(
+            &self.path,
+            spec.schema_tag,
+            spec.schema_mismatch_message,
+            |_| Ok(()),
+            require_kernel_schema,
+            op,
+        )?
+        .ok_or_else(|| KernelStoreError::Io("kernel sqlite does not exist".into()))
     }
 
-    fn connect(&self) -> KernelStoreResult<Connection> {
-        let conn = if self.read_only {
-            Connection::open_with_flags(
-                &self.path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                    | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-            )?
-        } else if self.allow_create {
-            Connection::open(&self.path)?
-        } else {
-            Connection::open_with_flags(&self.path, Self::existing_open_flags())?
-        };
-        conn.busy_timeout(BUSY_TIMEOUT)?;
-        conn.pragma_update(None, "foreign_keys", true)?;
+    // Receipt mutations can borrow caller state. Use the resident inline
+    // writer so callbacks, validation and COMMIT stay in one transaction.
+    fn write<T>(
+        &self,
+        op: impl FnOnce(&rusqlite::Transaction<'_>) -> KernelStoreResult<T>,
+    ) -> KernelStoreResult<T> {
         if self.read_only {
-            conn.pragma_update(None, "query_only", true)?;
+            return Err(KernelStoreError::Sqlite("read-only kernel store".into()));
         }
-        Ok(conn)
-    }
-
-    fn initialize(&self) -> KernelStoreResult<()> {
-        // Retry on SQLITE_BUSY so concurrent first-open does not fail closed spuriously.
-        let mut last_err = None;
-        for attempt in 0..64 {
-            match self.initialize_once() {
-                Ok(()) => return Ok(()),
-                Err(KernelStoreError::Sqlite(msg))
-                    if msg.contains("locked")
-                        || msg.contains("busy")
-                        || msg.contains("database is locked") =>
-                {
-                    last_err = Some(KernelStoreError::Sqlite(msg));
-                    // Exponential-ish backoff capped at 50ms.
-                    let delay = (1u64 << attempt.min(5)).min(50);
-                    std::thread::sleep(Duration::from_millis(delay));
-                }
-                Err(e) => return Err(e),
-            }
+        if self.engine.get().is_none() {
+            let mut spec = kernel_schema();
+            spec.pre_wal_check = require_kernel_schema;
+            spec.migrate_and_validate = |db, _| {
+                require_kernel_schema(db)?;
+                Ok(false)
+            };
+            let engine = SqliteEngine::open_existing(&self.path, spec, kernel_config())?;
+            let _ = self.engine.set(engine);
         }
-        Err(last_err
-            .unwrap_or_else(|| KernelStoreError::Sqlite("initialize busy after retries".into())))
-    }
-
-    fn initialize_once(&self) -> KernelStoreResult<()> {
-        let mut conn = self.connect()?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        let found: u32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if found > SCHEMA_VERSION {
-            return Err(KernelStoreError::UnsupportedSchema {
-                found,
-                supported: SCHEMA_VERSION,
-            });
-        }
-        // Re-check user_version inside Immediate txn so concurrent first-open
-        // does not double-apply CREATE TABLE.
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let found: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if found > SCHEMA_VERSION {
-            return Err(KernelStoreError::UnsupportedSchema {
-                found,
-                supported: SCHEMA_VERSION,
-            });
-        }
-        if found == 0 {
-            tx.execute_batch(MIGRATION_0001)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO kernel_meta(key, value) VALUES ('schema_version', ?1)",
-                params![SCHEMA_VERSION.to_string()],
-            )?;
-        } else if found < SCHEMA_VERSION {
-            // Future migrations land here; v1 has none yet.
-            return Err(KernelStoreError::UnsupportedSchema {
-                found,
-                supported: SCHEMA_VERSION,
-            });
-        }
-        tx.commit()?;
-        Ok(())
+        let engine = self.engine.get().expect("kernel writer attached");
+        engine.write_inline(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            require_kernel_schema(&tx)?;
+            let value = op(&tx)?;
+            tx.commit()?;
+            Ok(value)
+        })
     }
 
     // ── Effects ──────────────────────────────────────────────────────────
@@ -451,67 +405,62 @@ impl KernelStore {
         validate_owner(owner)?;
         validate_id("effect_id", effect_id, 256)?;
         validate_digest(payload_digest)?;
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing: Option<String> = tx
-            .query_row(
-                "SELECT payload_digest FROM kernel_effects WHERE owner = ?1 AND effect_id = ?2",
-                params![owner, effect_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match existing {
-            Some(d) if d == payload_digest => {
-                tx.commit()?;
-                Ok(false)
-            }
-            Some(_) => Err(KernelStoreError::DuplicateEffect {
-                effect_id: effect_id.to_string(),
-            }),
-            None => {
-                tx.execute(
-                    "INSERT INTO kernel_effects(owner, effect_id, payload_digest, run_id, receipt_id, applied_at_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![
+        self.write(|tx| {
+            let existing: Option<String> = tx
+                .prepare_cached(
+                    "SELECT payload_digest FROM kernel_effects WHERE owner = ?1 AND effect_id = ?2",
+                )?
+                .query_row(params![owner, effect_id], |row| row.get(0))
+                .optional()?;
+            match existing {
+                Some(d) if d == payload_digest => Ok(false),
+                Some(_) => Err(KernelStoreError::DuplicateEffect {
+                    effect_id: effect_id.to_string(),
+                }),
+                None => {
+                    tx.prepare_cached(
+                        "INSERT INTO kernel_effects(
+                            owner, effect_id, payload_digest, run_id, receipt_id, applied_at_ms)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    )?
+                    .execute(params![
                         owner,
                         effect_id,
                         payload_digest,
                         run_id,
                         receipt_id,
                         now.timestamp_millis()
-                    ],
-                )?;
-                tx.commit()?;
-                Ok(true)
+                    ])?;
+                    Ok(true)
+                }
             }
-        }
+        })
     }
 
     #[must_use]
     pub fn was_effect_applied(&self, owner: &str, effect_id: &str) -> bool {
-        self.connect()
-            .ok()
-            .and_then(|conn| {
-                conn.query_row(
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
                     "SELECT 1 FROM kernel_effects WHERE owner = ?1 AND effect_id = ?2",
                     params![owner, effect_id],
                     |row| row.get::<_, i64>(0),
                 )
-                .optional()
-                .ok()
-                .flatten()
-            })
-            .is_some()
+                .optional()?
+                .is_some())
+        })
+        .unwrap_or(false)
     }
 
     pub fn effect_count(&self, owner: &str) -> KernelStoreResult<usize> {
-        let conn = self.connect()?;
-        let n: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM kernel_effects WHERE owner = ?1",
-            params![owner],
-            |row| row.get(0),
-        )?;
-        Ok(usize::try_from(n).unwrap_or(0))
+        self.read(|conn| {
+            let n: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM kernel_effects WHERE owner = ?1",
+                params![owner],
+                |row| row.get(0),
+            )?;
+            Ok(usize::try_from(n).unwrap_or(0))
+        })
     }
 
     // ── Receipts ─────────────────────────────────────────────────────────
@@ -526,35 +475,34 @@ impl KernelStore {
         let body = receipt
             .to_canonical_json()
             .map_err(|e| KernelStoreError::Receipt(e.to_string()))?;
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let exists: Option<i64> = tx
-            .query_row(
-                "SELECT 1 FROM kernel_receipts WHERE owner = ?1 AND receipt_id = ?2",
-                params![receipt.owner, receipt.receipt_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if exists.is_some() {
-            return Err(KernelStoreError::Conflict(
-                "receipt_id already exists".into(),
-            ));
-        }
-        tx.execute(
-            "INSERT INTO kernel_receipts(owner, receipt_id, revision, final_status, body_json, created_at_ms, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                receipt.owner,
-                receipt.receipt_id,
-                receipt.revision as i64,
-                final_status_str(receipt.final_status),
-                body,
-                receipt.created_at.timestamp_millis(),
-                receipt.updated_at.timestamp_millis()
-            ],
-        )?;
-        tx.commit()?;
-        Ok(())
+        self.write(|tx| {
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM kernel_receipts WHERE owner = ?1 AND receipt_id = ?2",
+                    params![receipt.owner, receipt.receipt_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if exists.is_some() {
+                return Err(KernelStoreError::Conflict(
+                    "receipt_id already exists".into(),
+                ));
+            }
+            tx.execute(
+                "INSERT INTO kernel_receipts(owner, receipt_id, revision, final_status, body_json, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    receipt.owner,
+                    receipt.receipt_id,
+                    receipt.revision as i64,
+                    final_status_str(receipt.final_status),
+                    body,
+                    receipt.created_at.timestamp_millis(),
+                    receipt.updated_at.timestamp_millis()
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn get_receipt(
@@ -562,25 +510,26 @@ impl KernelStore {
         owner: &str,
         receipt_id: &str,
     ) -> KernelStoreResult<Option<CompletionReceipt>> {
-        let conn = self.connect()?;
-        let body: Option<String> = conn
-            .query_row(
-                "SELECT body_json FROM kernel_receipts WHERE owner = ?1 AND receipt_id = ?2",
-                params![owner, receipt_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match body {
-            None => Ok(None),
-            Some(json) => {
-                let receipt = CompletionReceipt::from_canonical_json(&json)
-                    .map_err(|e| KernelStoreError::Receipt(e.to_string()))?;
-                if receipt.owner != owner {
-                    return Err(KernelStoreError::OwnerMismatch);
+        self.read(|conn| {
+            let body: Option<String> = conn
+                .query_row(
+                    "SELECT body_json FROM kernel_receipts WHERE owner = ?1 AND receipt_id = ?2",
+                    params![owner, receipt_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match body {
+                None => Ok(None),
+                Some(json) => {
+                    let receipt = CompletionReceipt::from_canonical_json(&json)
+                        .map_err(|e| KernelStoreError::Receipt(e.to_string()))?;
+                    if receipt.owner != owner {
+                        return Err(KernelStoreError::OwnerMismatch);
+                    }
+                    Ok(Some(receipt))
                 }
-                Ok(Some(receipt))
             }
-        }
+        })
     }
 
     /// CAS transition of a receipt body. Persist only after mutate + validate.
@@ -595,65 +544,64 @@ impl KernelStore {
     where
         F: FnOnce(&mut CompletionReceipt) -> Result<(), ReceiptError>,
     {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row: Option<(i64, String, String)> = tx
-            .query_row(
-                "SELECT revision, final_status, body_json FROM kernel_receipts
+        self.write(|tx| {
+            let row: Option<(i64, String, String)> = tx
+                .query_row(
+                    "SELECT revision, final_status, body_json FROM kernel_receipts
                  WHERE owner = ?1 AND receipt_id = ?2",
-                params![owner, receipt_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()?;
-        let Some((rev, status, body)) = row else {
-            return Err(KernelStoreError::NotFound);
-        };
-        let actual = u64::try_from(rev).unwrap_or(0);
-        if actual != expected_revision {
-            return Err(KernelStoreError::StaleRevision {
-                expected: expected_revision,
-                actual,
-            });
-        }
-        if status != "open" {
-            return Err(KernelStoreError::TerminalImmutable);
-        }
-        let mut next = CompletionReceipt::from_canonical_json(&body)
-            .map_err(|e| KernelStoreError::Receipt(e.to_string()))?;
-        if next.owner != owner {
-            return Err(KernelStoreError::OwnerMismatch);
-        }
-        mutate(&mut next)?;
-        next.revision = expected_revision
-            .checked_add(1)
-            .ok_or(KernelStoreError::InvalidInput("revision overflow"))?;
-        next.updated_at = now;
-        next.validate()?;
-        let json = next
-            .to_canonical_json()
-            .map_err(|e| KernelStoreError::Receipt(e.to_string()))?;
-        let n = tx.execute(
-            "UPDATE kernel_receipts
+                    params![owner, receipt_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let Some((rev, status, body)) = row else {
+                return Err(KernelStoreError::NotFound);
+            };
+            let actual = u64::try_from(rev).unwrap_or(0);
+            if actual != expected_revision {
+                return Err(KernelStoreError::StaleRevision {
+                    expected: expected_revision,
+                    actual,
+                });
+            }
+            if status != "open" {
+                return Err(KernelStoreError::TerminalImmutable);
+            }
+            let mut next = CompletionReceipt::from_canonical_json(&body)
+                .map_err(|e| KernelStoreError::Receipt(e.to_string()))?;
+            if next.owner != owner {
+                return Err(KernelStoreError::OwnerMismatch);
+            }
+            mutate(&mut next)?;
+            next.revision = expected_revision
+                .checked_add(1)
+                .ok_or(KernelStoreError::InvalidInput("revision overflow"))?;
+            next.updated_at = now;
+            next.validate()?;
+            let json = next
+                .to_canonical_json()
+                .map_err(|e| KernelStoreError::Receipt(e.to_string()))?;
+            let n = tx.execute(
+                "UPDATE kernel_receipts
              SET revision = ?1, final_status = ?2, body_json = ?3, updated_at_ms = ?4
              WHERE owner = ?5 AND receipt_id = ?6 AND revision = ?7",
-            params![
-                next.revision as i64,
-                final_status_str(next.final_status),
-                json,
-                now.timestamp_millis(),
-                owner,
-                receipt_id,
-                expected_revision as i64
-            ],
-        )?;
-        if n != 1 {
-            return Err(KernelStoreError::StaleRevision {
-                expected: expected_revision,
-                actual,
-            });
-        }
-        tx.commit()?;
-        Ok(next)
+                params![
+                    next.revision as i64,
+                    final_status_str(next.final_status),
+                    json,
+                    now.timestamp_millis(),
+                    owner,
+                    receipt_id,
+                    expected_revision as i64
+                ],
+            )?;
+            if n != 1 {
+                return Err(KernelStoreError::StaleRevision {
+                    expected: expected_revision,
+                    actual,
+                });
+            }
+            Ok(next)
+        })
     }
 
     pub fn record_attempt(
@@ -788,44 +736,43 @@ impl KernelStore {
     ) -> KernelStoreResult<ApprovalDecision> {
         validate_owner(owner)?;
         validate_digest(request_digest)?;
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing: Option<(String, String)> = tx
-            .query_row(
-                "SELECT approval_id, decision FROM kernel_approvals
+        self.write(|tx| {
+            let existing: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT approval_id, decision FROM kernel_approvals
                  WHERE owner = ?1 AND receipt_id = ?2 AND request_digest = ?3",
-                params![owner, receipt_id, request_digest],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        if let Some((id, decision)) = existing {
-            let kind = ApprovalDecisionKind::parse(&decision)?;
-            let row = load_approval(&tx, owner, &id)?;
-            if kind == ApprovalDecisionKind::Pending {
+                    params![owner, receipt_id, request_digest],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((id, decision)) = existing {
+                let kind = ApprovalDecisionKind::parse(&decision)?;
+                let row = load_approval(tx, owner, &id)?;
+                if kind == ApprovalDecisionKind::Pending {
+                    return Ok(row);
+                }
                 return Ok(row);
             }
-            return Ok(row);
-        }
-        let ms = now.timestamp_millis();
-        tx.execute(
-            "INSERT INTO kernel_approvals(
+            let ms = now.timestamp_millis();
+            tx.execute(
+                "INSERT INTO kernel_approvals(
                 owner, approval_id, receipt_id, run_id, request_digest, decision,
                 decided_by, bound_revision, bound_lease_owner, bound_generation,
                 decided_at_ms, created_at_ms, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, 'pending', NULL, ?6, NULL, NULL, NULL, ?7, ?7)",
-            params![
-                owner,
-                approval_id,
-                receipt_id,
-                run_id,
-                request_digest,
-                bound_revision as i64,
-                ms
-            ],
-        )?;
-        let row = load_approval(&tx, owner, approval_id)?;
-        tx.commit()?;
-        Ok(row)
+                params![
+                    owner,
+                    approval_id,
+                    receipt_id,
+                    run_id,
+                    request_digest,
+                    bound_revision as i64,
+                    ms
+                ],
+            )?;
+            let row = load_approval(tx, owner, approval_id)?;
+            Ok(row)
+        })
     }
 
     /// Bound grant. Idempotent if already approved with the same run_id,
@@ -835,11 +782,7 @@ impl KernelStore {
         binding: &ApprovalGrantBinding,
         now: DateTime<Utc>,
     ) -> KernelStoreResult<ApprovalDecision> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row = grant_approval_in_tx(&tx, binding, now)?;
-        tx.commit()?;
-        Ok(row)
+        self.write(|tx| grant_approval_in_tx(tx, binding, now))
     }
 
     /// Bound grant plus delivery `GrantAccepted` in one Immediate transaction.
@@ -850,20 +793,19 @@ impl KernelStore {
         binding: &ApprovalGrantBinding,
         now: DateTime<Utc>,
     ) -> KernelStoreResult<ApprovalDecision> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row = grant_approval_in_tx(&tx, binding, now)?;
-        apply_existing_delivery_event_in_tx(
-            &tx,
-            &binding.owner,
-            &binding.receipt_id,
-            &row.run_id,
-            DeliveryEvent::GrantAccepted,
-            Some(row.approval_id.as_str()),
-            now,
-        )?;
-        tx.commit()?;
-        Ok(row)
+        self.write(|tx| {
+            let row = grant_approval_in_tx(tx, binding, now)?;
+            apply_existing_delivery_event_in_tx(
+                tx,
+                &binding.owner,
+                &binding.receipt_id,
+                &row.run_id,
+                DeliveryEvent::GrantAccepted,
+                Some(row.approval_id.as_str()),
+                now,
+            )?;
+            Ok(row)
+        })
     }
 
     /// Bound deny. Idempotent if already denied with the same binding.
@@ -872,11 +814,7 @@ impl KernelStore {
         binding: &ApprovalDenyBinding,
         now: DateTime<Utc>,
     ) -> KernelStoreResult<ApprovalDecision> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row = deny_approval_in_tx(&tx, binding, now)?;
-        tx.commit()?;
-        Ok(row)
+        self.write(|tx| deny_approval_in_tx(tx, binding, now))
     }
 
     /// Bound deny plus delivery `DenyAccepted` in one Immediate transaction.
@@ -887,20 +825,19 @@ impl KernelStore {
         binding: &ApprovalDenyBinding,
         now: DateTime<Utc>,
     ) -> KernelStoreResult<ApprovalDecision> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row = deny_approval_in_tx(&tx, binding, now)?;
-        apply_existing_delivery_event_in_tx(
-            &tx,
-            &binding.owner,
-            &binding.receipt_id,
-            &row.run_id,
-            DeliveryEvent::DenyAccepted,
-            None,
-            now,
-        )?;
-        tx.commit()?;
-        Ok(row)
+        self.write(|tx| {
+            let row = deny_approval_in_tx(tx, binding, now)?;
+            apply_existing_delivery_event_in_tx(
+                tx,
+                &binding.owner,
+                &binding.receipt_id,
+                &row.run_id,
+                DeliveryEvent::DenyAccepted,
+                None,
+                now,
+            )?;
+            Ok(row)
+        })
     }
 
     pub fn get_approval(
@@ -908,20 +845,21 @@ impl KernelStore {
         owner: &str,
         receipt_id: &str,
     ) -> KernelStoreResult<Option<ApprovalDecision>> {
-        let conn = self.connect()?;
-        let id: Option<String> = conn
-            .query_row(
-                "SELECT approval_id FROM kernel_approvals
+        self.read(|conn| {
+            let id: Option<String> = conn
+                .query_row(
+                    "SELECT approval_id FROM kernel_approvals
                  WHERE owner = ?1 AND receipt_id = ?2
                  ORDER BY updated_at_ms DESC LIMIT 1",
-                params![owner, receipt_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        match id {
-            None => Ok(None),
-            Some(approval_id) => Ok(Some(load_approval(&conn, owner, &approval_id)?)),
-        }
+                    params![owner, receipt_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match id {
+                None => Ok(None),
+                Some(approval_id) => Ok(Some(load_approval(conn, owner, &approval_id)?)),
+            }
+        })
     }
 
     // ── Lease fence ──────────────────────────────────────────────────────
@@ -931,32 +869,31 @@ impl KernelStore {
     pub fn put_lease_fence(&self, fence: &LeaseFence, now: DateTime<Utc>) -> KernelStoreResult<()> {
         validate_owner(&fence.owner)?;
         validate_digest(&fence.policy_digest)?;
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing: Option<(String, i64)> = tx
-            .query_row(
-                "SELECT lease_owner, generation FROM kernel_lease_fences
+        self.write(|tx| {
+            let existing: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT lease_owner, generation FROM kernel_lease_fences
                  WHERE owner = ?1 AND run_id = ?2",
-                params![fence.owner, fence.run_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        if let Some((existing_owner, existing_gen_i)) = existing {
-            let existing_gen = u64::try_from(existing_gen_i).unwrap_or(0);
-            if fence.generation < existing_gen {
-                return Err(KernelStoreError::Conflict(
-                    "stale lease generation cannot overwrite newer fence".into(),
-                ));
+                    params![fence.owner, fence.run_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((existing_owner, existing_gen_i)) = existing {
+                let existing_gen = u64::try_from(existing_gen_i).unwrap_or(0);
+                if fence.generation < existing_gen {
+                    return Err(KernelStoreError::Conflict(
+                        "stale lease generation cannot overwrite newer fence".into(),
+                    ));
+                }
+                // Same generation must keep the same lease_owner (no silent steal).
+                if fence.generation == existing_gen && existing_owner != fence.lease_owner {
+                    return Err(KernelStoreError::Conflict(
+                        "lease_owner mismatch for same generation".into(),
+                    ));
+                }
             }
-            // Same generation must keep the same lease_owner (no silent steal).
-            if fence.generation == existing_gen && existing_owner != fence.lease_owner {
-                return Err(KernelStoreError::Conflict(
-                    "lease_owner mismatch for same generation".into(),
-                ));
-            }
-        }
-        tx.execute(
-            "INSERT INTO kernel_lease_fences(
+            tx.execute(
+                "INSERT INTO kernel_lease_fences(
                 owner, run_id, lease_owner, generation, revision, token, policy_digest,
                 expires_at_ms, updated_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -969,20 +906,20 @@ impl KernelStore {
                 expires_at_ms = excluded.expires_at_ms,
                 updated_at_ms = excluded.updated_at_ms
              WHERE excluded.generation >= kernel_lease_fences.generation",
-            params![
-                fence.owner,
-                fence.run_id,
-                fence.lease_owner,
-                fence.generation as i64,
-                fence.revision as i64,
-                fence.token,
-                fence.policy_digest,
-                fence.expires_at_ms,
-                now.timestamp_millis()
-            ],
-        )?;
-        tx.commit()?;
-        Ok(())
+                params![
+                    fence.owner,
+                    fence.run_id,
+                    fence.lease_owner,
+                    fence.generation as i64,
+                    fence.revision as i64,
+                    fence.token,
+                    fence.policy_digest,
+                    fence.expires_at_ms,
+                    now.timestamp_millis()
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn get_lease_fence(
@@ -990,26 +927,27 @@ impl KernelStore {
         owner: &str,
         run_id: &str,
     ) -> KernelStoreResult<Option<LeaseFence>> {
-        let conn = self.connect()?;
-        conn.query_row(
-            "SELECT owner, run_id, lease_owner, generation, revision, token, policy_digest, expires_at_ms
-             FROM kernel_lease_fences WHERE owner = ?1 AND run_id = ?2",
-            params![owner, run_id],
-            |row| {
-                Ok(LeaseFence {
-                    owner: row.get(0)?,
-                    run_id: row.get(1)?,
-                    lease_owner: row.get(2)?,
-                    generation: row.get::<_, i64>(3)? as u64,
-                    revision: row.get::<_, i64>(4)? as u64,
-                    token: row.get(5)?,
-                    policy_digest: row.get(6)?,
-                    expires_at_ms: row.get(7)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(Into::into)
+        self.read(|conn| {
+            conn.query_row(
+                "SELECT owner, run_id, lease_owner, generation, revision, token, policy_digest, expires_at_ms
+                 FROM kernel_lease_fences WHERE owner = ?1 AND run_id = ?2",
+                params![owner, run_id],
+                |row| {
+                    Ok(LeaseFence {
+                        owner: row.get(0)?,
+                        run_id: row.get(1)?,
+                        lease_owner: row.get(2)?,
+                        generation: row.get::<_, i64>(3)? as u64,
+                        revision: row.get::<_, i64>(4)? as u64,
+                        token: row.get(5)?,
+                        policy_digest: row.get(6)?,
+                        expires_at_ms: row.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+        })
     }
 
     /// Fail closed when caller generation does not match durable fence.
@@ -1035,40 +973,38 @@ impl KernelStore {
 
     pub fn put_artifact_meta(&self, meta: &ArtifactMeta) -> KernelStoreResult<()> {
         validate_digest(&meta.digest)?;
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // Same digest + same path is idempotent; conflicting path for digest fails.
-        let existing: Option<(String, i64)> = tx
-            .query_row(
-                "SELECT path, content_bytes FROM kernel_artifacts
-                 WHERE owner = ?1 AND receipt_id = ?2 AND digest = ?3",
-                params![meta.owner, meta.receipt_id, meta.digest],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        if let Some((path, bytes)) = existing {
-            if path != meta.path || bytes as u64 != meta.content_bytes {
-                return Err(KernelStoreError::Conflict(
-                    "artifact digest collision with different metadata".into(),
-                ));
+        self.write(|tx| {
+            // Same digest + same path is idempotent; conflicting path for digest fails.
+            let existing: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT path, content_bytes FROM kernel_artifacts
+                     WHERE owner = ?1 AND receipt_id = ?2 AND digest = ?3",
+                    params![meta.owner, meta.receipt_id, meta.digest],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((path, bytes)) = existing {
+                if path != meta.path || bytes as u64 != meta.content_bytes {
+                    return Err(KernelStoreError::Conflict(
+                        "artifact digest collision with different metadata".into(),
+                    ));
+                }
+                return Ok(());
             }
-            tx.commit()?;
-            return Ok(());
-        }
-        tx.execute(
-            "INSERT INTO kernel_artifacts(owner, receipt_id, digest, path, content_bytes, created_at_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                meta.owner,
-                meta.receipt_id,
-                meta.digest,
-                meta.path,
-                meta.content_bytes as i64,
-                meta.created_at_ms
-            ],
-        )?;
-        tx.commit()?;
-        Ok(())
+            tx.execute(
+                "INSERT INTO kernel_artifacts(owner, receipt_id, digest, path, content_bytes, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    meta.owner,
+                    meta.receipt_id,
+                    meta.digest,
+                    meta.path,
+                    meta.content_bytes as i64,
+                    meta.created_at_ms
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn get_artifact_meta(
@@ -1076,25 +1012,26 @@ impl KernelStore {
         owner: &str,
         receipt_id: &str,
     ) -> KernelStoreResult<Option<ArtifactMeta>> {
-        let conn = self.connect()?;
-        conn.query_row(
-            "SELECT owner, receipt_id, digest, path, content_bytes, created_at_ms
+        self.read(|conn| {
+            conn.query_row(
+                "SELECT owner, receipt_id, digest, path, content_bytes, created_at_ms
              FROM kernel_artifacts WHERE owner = ?1 AND receipt_id = ?2
              ORDER BY created_at_ms DESC LIMIT 1",
-            params![owner, receipt_id],
-            |row| {
-                Ok(ArtifactMeta {
-                    owner: row.get(0)?,
-                    receipt_id: row.get(1)?,
-                    digest: row.get(2)?,
-                    path: row.get(3)?,
-                    content_bytes: row.get::<_, i64>(4)? as u64,
-                    created_at_ms: row.get(5)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(Into::into)
+                params![owner, receipt_id],
+                |row| {
+                    Ok(ArtifactMeta {
+                        owner: row.get(0)?,
+                        receipt_id: row.get(1)?,
+                        digest: row.get(2)?,
+                        path: row.get(3)?,
+                        content_bytes: row.get::<_, i64>(4)? as u64,
+                        created_at_ms: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+        })
     }
 
     // ── Delivery phase ───────────────────────────────────────────────────
@@ -1110,86 +1047,85 @@ impl KernelStore {
         approval_id: Option<&str>,
         now: DateTime<Utc>,
     ) -> KernelStoreResult<(DeliveryPhase, u64)> {
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row: Option<(String, i64)> = tx
-            .query_row(
-                "SELECT phase, revision FROM kernel_delivery
-                 WHERE owner = ?1 AND receipt_id = ?2",
-                params![owner, receipt_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let insert_new = row.is_none();
-        let (current, rev) = match row {
-            None => {
-                if expected_revision != 0 {
-                    return Err(KernelStoreError::StaleRevision {
-                        expected: expected_revision,
-                        actual: 0,
-                    });
+        self.write(|tx| {
+            let row: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT phase, revision FROM kernel_delivery
+                     WHERE owner = ?1 AND receipt_id = ?2",
+                    params![owner, receipt_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let insert_new = row.is_none();
+            let (current, rev) = match row {
+                None => {
+                    if expected_revision != 0 {
+                        return Err(KernelStoreError::StaleRevision {
+                            expected: expected_revision,
+                            actual: 0,
+                        });
+                    }
+                    (DeliveryPhase::Running, 0u64)
                 }
-                (DeliveryPhase::Running, 0u64)
-            }
-            Some((phase_s, rev_i)) => {
-                let actual = u64::try_from(rev_i).unwrap_or(0);
-                if actual != expected_revision {
-                    return Err(KernelStoreError::StaleRevision {
-                        expected: expected_revision,
-                        actual,
-                    });
+                Some((phase_s, rev_i)) => {
+                    let actual = u64::try_from(rev_i).unwrap_or(0);
+                    if actual != expected_revision {
+                        return Err(KernelStoreError::StaleRevision {
+                            expected: expected_revision,
+                            actual,
+                        });
+                    }
+                    let phase = DeliveryPhase::parse(&phase_s).ok_or(
+                        KernelStoreError::InvalidInput("unknown delivery phase in store"),
+                    )?;
+                    (phase, actual)
                 }
-                let phase = DeliveryPhase::parse(&phase_s).ok_or(
-                    KernelStoreError::InvalidInput("unknown delivery phase in store"),
+            };
+            let next = approval_fsm::transition(current, event)?;
+            let next_rev = rev
+                .checked_add(1)
+                .ok_or(KernelStoreError::InvalidInput("phase revision overflow"))?;
+            let ms = now.timestamp_millis();
+            if insert_new {
+                tx.execute(
+                    "INSERT INTO kernel_delivery(owner, receipt_id, run_id, phase, revision, approval_id, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        owner,
+                        receipt_id,
+                        run_id,
+                        next.as_str(),
+                        next_rev as i64,
+                        approval_id,
+                        ms
+                    ],
                 )?;
-                (phase, actual)
+            } else {
+                let n = tx.execute(
+                    "UPDATE kernel_delivery
+                     SET phase = ?1, revision = ?2, approval_id = COALESCE(?3, approval_id),
+                         run_id = ?4, updated_at_ms = ?5
+                     WHERE owner = ?6 AND receipt_id = ?7 AND revision = ?8",
+                    params![
+                        next.as_str(),
+                        next_rev as i64,
+                        approval_id,
+                        run_id,
+                        ms,
+                        owner,
+                        receipt_id,
+                        expected_revision as i64
+                    ],
+                )?;
+                if n != 1 {
+                    return Err(KernelStoreError::StaleRevision {
+                        expected: expected_revision,
+                        actual: rev,
+                    });
+                }
             }
-        };
-        let next = approval_fsm::transition(current, event)?;
-        let next_rev = rev
-            .checked_add(1)
-            .ok_or(KernelStoreError::InvalidInput("phase revision overflow"))?;
-        let ms = now.timestamp_millis();
-        if insert_new {
-            tx.execute(
-                "INSERT INTO kernel_delivery(owner, receipt_id, run_id, phase, revision, approval_id, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    owner,
-                    receipt_id,
-                    run_id,
-                    next.as_str(),
-                    next_rev as i64,
-                    approval_id,
-                    ms
-                ],
-            )?;
-        } else {
-            let n = tx.execute(
-                "UPDATE kernel_delivery
-                 SET phase = ?1, revision = ?2, approval_id = COALESCE(?3, approval_id),
-                     run_id = ?4, updated_at_ms = ?5
-                 WHERE owner = ?6 AND receipt_id = ?7 AND revision = ?8",
-                params![
-                    next.as_str(),
-                    next_rev as i64,
-                    approval_id,
-                    run_id,
-                    ms,
-                    owner,
-                    receipt_id,
-                    expected_revision as i64
-                ],
-            )?;
-            if n != 1 {
-                return Err(KernelStoreError::StaleRevision {
-                    expected: expected_revision,
-                    actual: rev,
-                });
-            }
-        }
-        tx.commit()?;
-        Ok((next, next_rev))
+            Ok((next, next_rev))
+        })
     }
 
     pub fn get_delivery_phase(
@@ -1197,24 +1133,25 @@ impl KernelStore {
         owner: &str,
         receipt_id: &str,
     ) -> KernelStoreResult<Option<(DeliveryPhase, u64)>> {
-        let conn = self.connect()?;
-        let row: Option<(String, i64)> = conn
-            .query_row(
-                "SELECT phase, revision FROM kernel_delivery
+        self.read(|conn| {
+            let row: Option<(String, i64)> = conn
+                .query_row(
+                    "SELECT phase, revision FROM kernel_delivery
                  WHERE owner = ?1 AND receipt_id = ?2",
-                params![owner, receipt_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        match row {
-            None => Ok(None),
-            Some((phase_s, rev)) => {
-                let phase = DeliveryPhase::parse(&phase_s).ok_or(
-                    KernelStoreError::InvalidInput("unknown delivery phase in store"),
-                )?;
-                Ok(Some((phase, u64::try_from(rev).unwrap_or(0))))
+                    params![owner, receipt_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            match row {
+                None => Ok(None),
+                Some((phase_s, rev)) => {
+                    let phase = DeliveryPhase::parse(&phase_s).ok_or(
+                        KernelStoreError::InvalidInput("unknown delivery phase in store"),
+                    )?;
+                    Ok(Some((phase, u64::try_from(rev).unwrap_or(0))))
+                }
             }
-        }
+        })
     }
 
     /// Ensure delivery row exists at Running revision 0→1 bootstrap when absent.
@@ -1228,14 +1165,14 @@ impl KernelStore {
         if let Some(existing) = self.get_delivery_phase(owner, receipt_id)? {
             return Ok(existing);
         }
-        let mut conn = self.connect()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT OR IGNORE INTO kernel_delivery(owner, receipt_id, run_id, phase, revision, approval_id, updated_at_ms)
-             VALUES (?1, ?2, ?3, 'running', 1, NULL, ?4)",
-            params![owner, receipt_id, run_id, now.timestamp_millis()],
-        )?;
-        tx.commit()?;
+        self.write(|tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO kernel_delivery(owner, receipt_id, run_id, phase, revision, approval_id, updated_at_ms)
+                 VALUES (?1, ?2, ?3, 'running', 1, NULL, ?4)",
+                params![owner, receipt_id, run_id, now.timestamp_millis()],
+            )?;
+            Ok(())
+        })?;
         self.get_delivery_phase(owner, receipt_id)?
             .ok_or(KernelStoreError::NotFound)
     }
@@ -1251,18 +1188,19 @@ impl KernelStore {
     ) -> KernelStoreResult<Vec<ApprovalDecision>> {
         validate_owner(owner)?;
         let limit = i64::try_from(limit).map_err(|_| KernelStoreError::InvalidInput("limit"))?;
-        let conn = self.connect()?;
-        let mut statement = conn.prepare(
-            "SELECT owner, approval_id, receipt_id, run_id, request_digest, decision,
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT owner, approval_id, receipt_id, run_id, request_digest, decision,
                     decided_by, bound_revision, bound_lease_owner, bound_generation,
                     decided_at_ms, created_at_ms, updated_at_ms
              FROM kernel_approvals
              WHERE owner = ?1 AND decision = 'pending'
              ORDER BY created_at_ms ASC, approval_id ASC
              LIMIT ?2",
-        )?;
-        let rows = statement.query_map(params![owner, limit], approval_from_row)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+            )?;
+            let rows = statement.query_map(params![owner, limit], approval_from_row)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        })
     }
 
     /// Deliveries currently in the approval-required phase, oldest first.
@@ -1276,24 +1214,25 @@ impl KernelStore {
     ) -> KernelStoreResult<Vec<ApprovalStageDelivery>> {
         validate_owner(owner)?;
         let limit = i64::try_from(limit).map_err(|_| KernelStoreError::InvalidInput("limit"))?;
-        let conn = self.connect()?;
-        let mut statement = conn.prepare(
-            "SELECT owner, receipt_id, run_id, approval_id, updated_at_ms
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT owner, receipt_id, run_id, approval_id, updated_at_ms
              FROM kernel_delivery
              WHERE owner = ?1 AND phase = 'approval_required'
              ORDER BY updated_at_ms ASC, receipt_id ASC
              LIMIT ?2",
-        )?;
-        let rows = statement.query_map(params![owner, limit], |row| {
-            Ok(ApprovalStageDelivery {
-                owner: row.get(0)?,
-                receipt_id: row.get(1)?,
-                run_id: row.get(2)?,
-                approval_id: row.get(3)?,
-                updated_at_ms: row.get(4)?,
-            })
-        })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+            )?;
+            let rows = statement.query_map(params![owner, limit], |row| {
+                Ok(ApprovalStageDelivery {
+                    owner: row.get(0)?,
+                    receipt_id: row.get(1)?,
+                    run_id: row.get(2)?,
+                    approval_id: row.get(3)?,
+                    updated_at_ms: row.get(4)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        })
     }
 }
 
@@ -1674,6 +1613,70 @@ fn validate_digest(digest: &str) -> KernelStoreResult<()> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+
+    #[test]
+    fn effect_receipt_survives_process_exit_without_connection_drop() {
+        const CHILD: &str = "VYANE_TEST_EFFECT_CRASH_PATH";
+        let digest = "b".repeat(64);
+        if let Some(path) = std::env::var_os(CHILD) {
+            let store = KernelStore::open(PathBuf::from(path)).unwrap();
+            assert!(
+                store
+                    .apply_effect_once("o", "committed", &digest, None, None, now())
+                    .unwrap()
+            );
+            let _: KernelStoreResult<()> = store.write(|tx| {
+                tx.execute("DELETE FROM kernel_effects WHERE owner='o'", [])?;
+                // Terminate with both a committed WAL entry and an unfinished transaction.
+                std::process::exit(17);
+            });
+            unreachable!();
+        }
+        let dir = crate::test_support::private_tempdir();
+        let path = dir.path().join("kernel.sqlite3");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
+            .env(CHILD, &path)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(17));
+        assert!(dir.path().join("kernel.sqlite3-wal").is_file());
+        let store = KernelStore::open_existing(&path).unwrap();
+        assert!(
+            !store
+                .apply_effect_once("o", "committed", &digest, None, None, now())
+                .unwrap()
+        );
+        assert_eq!(store.effect_count("o").unwrap(), 1);
+    }
+
+    #[test]
+    fn write_path_effects_keep_sidecars_open_and_recover_after_shutdown() {
+        let dir = crate::test_support::private_tempdir();
+        let path = dir.path().join("kernel.sqlite3");
+        let store = KernelStore::open(&path).unwrap();
+        let digest = "a".repeat(64);
+        for key in ["first", "second"] {
+            assert!(
+                store
+                    .apply_effect_once("o", key, &digest, None, None, now())
+                    .unwrap()
+            );
+            for suffix in ["-wal", "-shm"] {
+                assert!(dir.path().join(format!("kernel.sqlite3{suffix}")).is_file());
+            }
+        }
+        drop(store);
+        let reopened = KernelStore::open(&path).unwrap();
+        assert!(
+            !reopened
+                .apply_effect_once("o", "first", &digest, None, None, now())
+                .unwrap()
+        );
+        assert_eq!(reopened.effect_count("o").unwrap(), 2);
+    }
+
     use super::*;
     use chrono::TimeZone as _;
     use std::sync::{Arc, Barrier};

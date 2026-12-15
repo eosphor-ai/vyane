@@ -37,9 +37,7 @@ pub struct SchemaSpec {
     /// writer or reader pragmas on every connection the engine opens (the
     /// resident writer, pooled readers, and exclusive maintenance
     /// connections). Use it for limits such as `SQLITE_LIMIT_LENGTH` or
-    /// `PRAGMA trusted_schema = OFF`; it cannot override
-    /// `PRAGMA synchronous = FULL` on the writer because the engine applies
-    /// durability pragmas first and stores must not weaken them.
+    /// `PRAGMA trusted_schema = OFF`. The engine verifies WAL and sync mode afterwards.
     pub configure_connection: fn(&Connection) -> Result<()>,
     /// Run once on cold engine initialization after WAL, writer pragmas and
     /// [`Self::configure_connection`] are applied. Receives the database path
@@ -458,7 +456,7 @@ impl Drop for ExclusiveConnectionGuard<'_> {
 /// Resident SQLite engine shared across same-process handles via a `Weak`
 /// process registry keyed by [`canonical_db_key`].
 ///
-/// Keeps a dedicated read-write connection (`PRAGMA synchronous = FULL`,
+/// Keeps a dedicated read-write connection (FULL sync by default,
 /// WAL mode, `prepare_cached`, `mmap_size`) and a bounded pool of read-only
 /// WAL connections. Dropping the last `Arc<SqliteEngine>` synchronously closes
 /// the writer thread and every SQLite handle before returning.
@@ -529,24 +527,45 @@ impl SqliteEngine {
         spec: SchemaSpec,
         config: EngineConfig,
     ) -> Result<(Arc<Self>, bool)> {
-        let path = path.as_ref();
+        Self::open_impl(path.as_ref(), spec, config, true)
+    }
+
+    /// Open for writes without ever creating a missing database or parent.
+    pub fn open_existing(path: &Path, spec: SchemaSpec, config: EngineConfig) -> Result<Arc<Self>> {
+        Self::open_impl(path, spec, config, false).map(|(engine, _)| engine)
+    }
+
+    fn open_impl(
+        path: &Path,
+        spec: SchemaSpec,
+        config: EngineConfig,
+        create: bool,
+    ) -> Result<(Arc<Self>, bool)> {
         let key = canonical_db_key(path)?;
         let lookup = lookup_entry(&key);
 
         if let Some(engine) = lookup.engine {
-            return attach_existing(engine, path, spec).map(|engine| (engine, false));
+            return attach_existing(engine, path, spec, config, create)
+                .map(|engine| (engine, false));
         }
 
         // Cold open path: serialize initialization for this canonical path only.
         let _init = acquire_mutex(&lookup.init_lock);
         if let Some(engine) = lookup_entry(&key).engine {
-            return attach_existing(engine, path, spec).map(|engine| (engine, false));
+            return attach_existing(engine, path, spec, config, create)
+                .map(|engine| (engine, false));
         }
 
         let _life = acquire_write(&lookup.lifecycle);
         let _oc = acquire_mutex(&lookup.open_close_lock);
 
-        prepare_database_path(path)?;
+        if create {
+            prepare_database_path(path)?;
+        } else {
+            validate_path_strict(path)?;
+            #[cfg(unix)]
+            crate::path::validate_existing_parent(path)?;
+        }
         let mut connection = open_database_unchecked(path)?;
         #[cfg(unix)]
         let identity = file_identity(path)?;
@@ -558,8 +577,12 @@ impl SqliteEngine {
         enable_wal_with_timeout(&connection, config.busy_timeout)?;
         configure_writer_connection(&connection, &config)?;
         (spec.configure_connection)(&connection)?;
+        crate::pragma::verify_writer(&connection, &config)?;
 
         let mutated = (spec.migrate_and_validate)(&mut connection, path)?;
+        // A migration also owns the connection. Verify its final PRAGMAs
+        // before publishing a handle another caller could attach to.
+        crate::pragma::verify_writer(&connection, &config)?;
         #[cfg(windows)]
         let parent_non_private = crate::path::parent_has_non_private_mode(path);
         #[cfg(not(windows))]
@@ -649,7 +672,7 @@ impl SqliteEngine {
     }
 
     /// Execute an atomic write operation inside a `BEGIN IMMEDIATE` transaction
-    /// on the dedicated writer thread with `PRAGMA synchronous = FULL` and
+    /// on the dedicated writer thread with the selected WAL durability and
     /// automatic `SAVEPOINT` group commit under concurrency.
     pub fn write<T, E, F>(&self, operation: F) -> std::result::Result<T, E>
     where
@@ -666,7 +689,7 @@ impl SqliteEngine {
     }
 
     /// Execute an explicit batch of write steps in a single `BEGIN IMMEDIATE`
-    /// transaction with `PRAGMA synchronous = FULL`.
+    /// transaction with the selected WAL durability.
     pub fn write_batch<T, E, F>(&self, operation: F) -> std::result::Result<T, E>
     where
         T: Send + 'static,
@@ -740,10 +763,17 @@ impl SqliteEngine {
         connection
             .pragma_update(None, "query_only", true)
             .map_err(|e| E::from(StoreError::from(e)))?;
-        require_current_schema(&connection).map_err(E::from)?;
-        let value = read_fn(&connection)?;
+        let result = require_current_schema(&connection)
+            .map_err(E::from)
+            .and_then(|()| read_fn(&connection));
+        // Even a failed read can recreate WAL sidecars with inherited ACLs.
+        // Tighten them while the database is pinned and both locks are held.
+        #[cfg(windows)]
+        if crate::path::parent_has_non_private_mode(path) {
+            crate::path::validate_after_commit(path).map_err(E::from)?;
+        }
         drop(connection);
-        Ok(Some(value))
+        result.map(Some)
     }
 
     fn read_existing_engine<T, E>(
@@ -784,6 +814,7 @@ impl SqliteEngine {
         (self.require_current_schema)(&connection)?;
         configure_writer_connection(&connection, &self.config)?;
         (self.configure_connection)(&connection)?;
+        crate::pragma::verify_writer(&connection, &self.config)?;
         validate_database_files(&self.path)?;
         Ok(ExclusiveConnectionGuard {
             connection: Some(connection),
@@ -852,6 +883,7 @@ impl SqliteEngine {
         let conn = open_database_unchecked(&self.path)?;
         configure_writer_connection(&conn, &self.config)?;
         (self.configure_connection)(&conn)?;
+        crate::pragma::verify_writer(&conn, &self.config)?;
         Ok(conn)
     }
 
@@ -859,13 +891,13 @@ impl SqliteEngine {
     /// connection on the caller thread.
     ///
     /// The connection is the same one [`Self::open`] configured with
-    /// `PRAGMA synchronous = FULL`, WAL and the store's
+    /// the selected WAL durability and the store's
     /// [`SchemaSpec::configure_connection`]; it stays open across calls, so
     /// `prepare_cached` statements are reused. Unlike [`Self::write`], the
     /// operation may borrow from the caller and owns its own transaction:
     /// it must begin (`BEGIN IMMEDIATE`), validate its schema and commit
     /// itself. Writes are serialized per engine but are not group-committed;
-    /// each operation pays its own commit fsync.
+    /// each operation commits under the configured sync policy.
     ///
     /// On Windows, when the database lives in a non-private parent directory,
     /// the WAL sidecars are revalidated and tightened after every successful
@@ -955,7 +987,7 @@ impl SqliteEngine {
                         conn,
                         self.path.clone(),
                         self.require_current_schema,
-                        self.config.max_write_batch,
+                        self.config,
                         tighten_sidecars,
                     )?);
                     *slot = WriterSlot::Active(Arc::clone(&writer));
@@ -975,19 +1007,42 @@ fn attach_existing(
     engine: Arc<SqliteEngine>,
     path: &Path,
     spec: SchemaSpec,
+    config: EngineConfig,
+    create: bool,
 ) -> Result<Arc<SqliteEngine>> {
+    #[cfg(not(unix))]
+    let _ = create;
     {
         let _life = acquire_read(&engine.lifecycle);
         #[cfg(unix)]
-        if let Err(error) = crate::path::ensure_open_parent_directory(path) {
-            engine.security.taint();
-            return Err(error);
+        {
+            let parent = if create {
+                crate::path::ensure_open_parent_directory(path)
+            } else {
+                crate::path::validate_existing_parent(path)
+            };
+            if let Err(error) = parent {
+                // A missing alias component need not invalidate a healthy resident path.
+                let missing_alias = !create
+                    && matches!(&error, StoreError::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
+                    && crate::path::validate_existing_parent(&engine.path).is_ok()
+                    && engine.validate_resident_files().is_ok();
+                if !missing_alias {
+                    engine.security.taint();
+                }
+                return Err(error);
+            }
         }
         if let Err(error) = engine.validate_files_at(path) {
             engine.security.taint();
             return Err(error);
         }
         engine.security.mark_validated();
+        if engine.config.durability != config.durability {
+            return Err(StoreError::InvalidInput(
+                "conflicting resident WAL durability".into(),
+            ));
+        }
         if engine.schema_tag != spec.schema_tag {
             return Err(StoreError::CorruptData(spec.schema_mismatch_message.into()));
         }
@@ -998,6 +1053,79 @@ fn attach_existing(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+
+    #[test]
+    fn normal_is_explicit_wal_only_and_cannot_weaken_an_attach() {
+        let dir = private_tempdir();
+        let path = dir.path().join("normal.sqlite");
+        let normal = EngineConfig {
+            durability: crate::Durability::Normal,
+            ..EngineConfig::default()
+        };
+        assert!(
+            configure_writer_connection(&Connection::open_in_memory().unwrap(), &normal).is_err()
+        );
+        let engine = SqliteEngine::open(&path, test_spec(), normal).unwrap();
+        let (sync, journal): (i64, String) = engine
+            .write::<_, StoreError, _>(|db| {
+                Ok((
+                    db.pragma_query_value(None, "synchronous", |r| r.get(0))?,
+                    db.pragma_query_value(None, "journal_mode", |r| r.get(0))?,
+                ))
+            })
+            .unwrap();
+        assert_eq!((sync, journal), (1, "wal".into()));
+        assert!(SqliteEngine::open(&path, test_spec(), EngineConfig::default()).is_err());
+        drop(engine);
+        let mut spec = test_spec();
+        spec.configure_connection = |db| Ok(db.pragma_update(None, "synchronous", "OFF")?);
+        assert!(SqliteEngine::open(&path, spec, normal).is_err());
+        let mut spec = test_spec();
+        spec.migrate_and_validate = |db, _| {
+            db.pragma_update(None, "synchronous", "OFF")?;
+            Ok(false)
+        };
+        assert!(SqliteEngine::open(&path, spec, normal).is_err());
+    }
+
+    #[test]
+    fn write_path_idle_checkpoint_waits_for_a_pinned_reader() {
+        let dir = private_tempdir();
+        let path = dir.path().join("idle.sqlite");
+        let engine = SqliteEngine::open(&path, test_spec(), EngineConfig::default()).unwrap();
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN; SELECT * FROM kv;").unwrap();
+        engine
+            .write::<_, StoreError, _>(|db| {
+                db.execute("INSERT INTO kv VALUES('k', zeroblob(1048576))", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let wal = crate::sqlite_sidecar(&path, "-wal");
+        std::thread::sleep(std::time::Duration::from_millis(650));
+        assert!(wal.metadata().unwrap().len() > 0);
+        assert_eq!(
+            reader
+                .query_row("SELECT count(*) FROM kv", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        reader.execute_batch("COMMIT").unwrap();
+        for _ in 0..60 {
+            if wal.metadata().unwrap().len() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(wal.metadata().unwrap().len(), 0);
+        assert_eq!(
+            reader
+                .query_row("SELECT count(*) FROM kv", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
+
     use std::sync::{Arc, Barrier};
 
     use super::*;
@@ -1329,6 +1457,36 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn resident_alias_only_creates_missing_parents_for_open() {
+        let dir = private_tempdir();
+        let direct = dir.path().join("shared.sqlite3");
+        let nested = dir.path().join("nested");
+        let alias = nested.join("..").join("shared.sqlite3");
+        let resident = SqliteEngine::open(&direct, test_spec(), EngineConfig::default()).unwrap();
+
+        assert!(matches!(
+            SqliteEngine::open_existing(&alias, test_spec(), EngineConfig::default()),
+            Err(StoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound
+        ));
+        assert!(!nested.try_exists().unwrap());
+        assert!(!resident.security.tainted.load(Ordering::Acquire));
+
+        let attached = SqliteEngine::open(&alias, test_spec(), EngineConfig::default()).unwrap();
+        assert!(nested.is_dir());
+        assert!(Arc::ptr_eq(&resident, &attached));
+
+        let link = dir.path().join("dangling");
+        std::os::unix::fs::symlink("missing", &link).unwrap();
+        let linked = link.join("..").join("shared.sqlite3");
+        assert!(matches!(
+            SqliteEngine::open_existing(&linked, test_spec(), EngineConfig::default()),
+            Err(StoreError::InvalidInput(_))
+        ));
+        assert!(resident.security.tainted.load(Ordering::Acquire));
+    }
+
     #[test]
     fn weak_registry_shares_engine_for_aliases_and_reclaims_on_drop() {
         let dir = private_tempdir();
@@ -1604,8 +1762,7 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[test]
-    fn reopen_and_write_in_non_private_parent_keeps_sidecars_private() {
+    fn non_private_tempdir() -> tempfile::TempDir {
         use std::process::Command;
         use vyane_core::securefile::{PrivateProblem, SecureTarget, private_problem};
 
@@ -1621,7 +1778,106 @@ mod tests {
             private_problem(SecureTarget::Path(dir.path()), None, false).unwrap(),
             Some(PrivateProblem::Mode)
         );
+        dir
+    }
 
+    #[cfg(windows)]
+    fn cold_readonly_round_trip(
+        check: SchemaCheckFn,
+        read: fn(&Connection) -> Result<i64>,
+    ) -> Result<i64> {
+        use vyane_core::securefile::{SecureTarget, private_problem};
+
+        let dir = non_private_tempdir();
+        let path = dir.path().join("cold.sqlite");
+        let spec = test_spec();
+        SqliteEngine::open(&path, spec, EngineConfig::default())
+            .unwrap()
+            .write::<_, StoreError, _>(|db| {
+                db.execute("INSERT INTO kv VALUES ('init', '1')", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let sidecars = ["-wal", "-shm"].map(|suffix| crate::path::sqlite_sidecar(&path, suffix));
+        assert!(sidecars.iter().all(|file| !file.exists()));
+
+        let cold_read = |check, read: fn(&Connection) -> Result<i64>| {
+            SqliteEngine::read_readonly_without_create(
+                &path,
+                spec.schema_tag,
+                spec.schema_mismatch_message,
+                |_| Ok(()),
+                check,
+                read,
+            )
+        };
+        let first = cold_read(check, read);
+        for file in &sidecars {
+            assert_eq!(
+                private_problem(SecureTarget::Path(file), None, false).unwrap(),
+                None,
+                "cold read left a non-private sidecar: {file:?}"
+            );
+        }
+        assert_eq!(
+            cold_read(spec.require_current_schema, |db| {
+                Ok(db.query_row("SELECT count(*) FROM kv", [], |row| row.get(0))?)
+            })
+            .unwrap(),
+            Some(1)
+        );
+        SqliteEngine::open(&path, spec, EngineConfig::default()).unwrap();
+        first.map(Option::unwrap)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cold_readonly_keeps_sidecars_private() {
+        let value = cold_readonly_round_trip(test_spec().require_current_schema, |db| {
+            Ok(db.query_row("SELECT count(*) FROM kv", [], |row| row.get(0))?)
+        })
+        .unwrap();
+        assert_eq!(value, 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cold_readonly_keeps_sidecars_private_on_schema_error() {
+        let error = cold_readonly_round_trip(
+            |db| {
+                Err(StoreError::UnsupportedSchema {
+                    found: crate::pragma::user_version(db)?,
+                    supported: 0,
+                })
+            },
+            |_| panic!("must reject before reading"),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            StoreError::UnsupportedSchema {
+                found: 1,
+                supported: 0
+            }
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cold_readonly_keeps_sidecars_private_on_callback_error() {
+        let error = cold_readonly_round_trip(test_spec().require_current_schema, |_| {
+            Err(StoreError::CorruptData("read failed".into()))
+        })
+        .unwrap_err();
+        assert!(matches!(error, StoreError::CorruptData(msg) if msg == "read failed"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reopen_and_write_in_non_private_parent_keeps_sidecars_private() {
+        use vyane_core::securefile::{SecureTarget, private_problem};
+
+        let dir = non_private_tempdir();
         let path = dir.path().join("reopen-sidecar.sqlite3");
         {
             let initial = SqliteEngine::open(&path, test_spec(), EngineConfig::default()).unwrap();

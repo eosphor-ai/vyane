@@ -296,6 +296,34 @@ fn validate_schema_v3_fast(connection: &Connection) -> Result<()> {
 }
 
 impl SqliteTaskStore {
+    /// Read an existing task without creating storage, migrating the schema,
+    /// or changing the journal mode. An absent file or row returns None.
+    pub fn get_readonly(path: &Path, owner: &str, id: &str) -> Result<Option<TaskRecord>> {
+        validate_text("owner", owner, 256)?;
+        validate_text("task id", id, 256)?;
+        let spec = task_schema_spec();
+        let row = SqliteEngine::read_readonly_without_create(
+            path,
+            spec.schema_tag,
+            spec.schema_mismatch_message,
+            |header| {
+                if header.user_version > SCHEMA_VERSION {
+                    return Err(StoreError::UnsupportedSchema {
+                        found: header.user_version,
+                        supported: SCHEMA_VERSION,
+                    });
+                }
+                Ok(())
+            },
+            spec.require_current_schema,
+            |db| {
+                validate_schema_v3_fast(db)?;
+                get_in_transaction(db, owner, id)
+            },
+        )?;
+        Ok(row.flatten())
+    }
+
     /// Open or create a task database and apply supported migrations.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
@@ -3488,6 +3516,15 @@ mod windows_securefile_tests {
             store.get("local", "any"),
             Err(TaskStoreError::InvalidInput(_))
         ));
+        drop(store);
+        assert!(matches!(
+            SqliteTaskStore::get_readonly(&db_path, "local", "any"),
+            Err(TaskStoreError::InvalidInput(_))
+        ));
+        assert_eq!(
+            private_problem(SecureTarget::Path(&db_path), None, false).unwrap(),
+            Some(PrivateProblem::Mode)
+        );
 
         let wal_db = root.path().join("wal-check.sqlite");
         let wal_store = SqliteTaskStore::open(&wal_db).unwrap();

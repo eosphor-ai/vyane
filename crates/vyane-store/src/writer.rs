@@ -2,10 +2,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use rusqlite::{Connection, TransactionBehavior};
 
-use crate::{Result, StoreError};
+use crate::{EngineConfig, Result, StoreError};
 
 /// Schema verification callback run inside `BEGIN IMMEDIATE` before any write
 /// batch touches the database.
@@ -34,11 +35,10 @@ type WriteJob = Box<dyn FnOnce(JobMode<'_>) -> Option<JobOutcome> + Send>;
 
 /// Dedicated SQLite writer thread with automatic `SAVEPOINT` group commit.
 ///
-/// The writer connection keeps `PRAGMA synchronous = FULL` at all times.
+/// The writer keeps the configured WAL sync mode.
 /// Single writers pay zero artificial batch delay; concurrent writers arriving
 /// while a commit is in flight coalesce into one `BEGIN IMMEDIATE ... COMMIT`
-/// transaction so one `synchronous=FULL` fsync durably commits the whole batch
-/// while preserving per-operation atomicity via savepoints.
+/// transaction while preserving per-operation atomicity via savepoints.
 pub(crate) struct WriterThread {
     sender: Option<Sender<WriteJob>>,
     handle: Option<JoinHandle<()>>,
@@ -49,10 +49,9 @@ impl WriterThread {
         connection: Connection,
         path: PathBuf,
         schema_check: SchemaCheckFn,
-        max_batch: usize,
+        config: EngineConfig,
         tighten_sidecars: bool,
     ) -> Result<Self> {
-        let max_batch = max_batch.max(1);
         let (sender, receiver) = mpsc::channel::<WriteJob>();
         let handle = std::thread::Builder::new()
             .name("vyane-store-writer".into())
@@ -61,7 +60,7 @@ impl WriterThread {
                     connection,
                     path,
                     schema_check,
-                    max_batch,
+                    config,
                     tighten_sidecars,
                     receiver,
                 );
@@ -150,13 +149,36 @@ fn writer_loop(
     mut connection: Connection,
     path: PathBuf,
     schema_check: SchemaCheckFn,
-    max_batch: usize,
+    config: EngineConfig,
     tighten_sidecars: bool,
     receiver: Receiver<WriteJob>,
 ) {
+    let max_batch = config.max_write_batch.max(1);
     let mut batch = Vec::with_capacity(max_batch);
-
-    while let Ok(first) = receiver.recv() {
+    let mut commits = 0;
+    let mut idle = None;
+    loop {
+        let first = match idle {
+            None => match receiver.recv() {
+                Ok(job) => job,
+                Err(_) => break,
+            },
+            Some(delay) => match receiver.recv_timeout(delay) {
+                Ok(job) => job,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // SQLite arbitrates readers in every process. Never wait
+                    // behind a snapshot or truncate a WAL by hand.
+                    if idle_checkpoint(&connection, config.busy_timeout) {
+                        idle = None;
+                        commits = 0;
+                    } else {
+                        idle = Some((delay * 2).min(Duration::from_secs(5)));
+                    }
+                    continue;
+                }
+            },
+        };
         batch.clear();
         batch.push(first);
         while batch.len() < max_batch {
@@ -166,13 +188,22 @@ fn writer_loop(
             }
         }
 
-        run_batch(
+        if run_batch(
             &mut connection,
             &path,
             schema_check,
             tighten_sidecars,
             &mut batch,
-        );
+        ) {
+            idle = Some(Duration::from_millis(500));
+            commits += 1;
+            if commits == 256 {
+                // The frame-based SQLite auto-checkpoint also handles a
+                // single oversized batch. Maintenance cannot undo a commit.
+                let _ = checkpoint(&connection, "PRAGMA wal_checkpoint(PASSIVE)");
+                commits = 0;
+            }
+        }
     }
 
     // Explicitly close the connection before the thread exits so every handle
@@ -180,13 +211,31 @@ fn writer_loop(
     drop(connection);
 }
 
+fn checkpoint(db: &Connection, pragma: &str) -> rusqlite::Result<bool> {
+    db.query_row(pragma, [], |row| {
+        let (busy, frames, copied): (i64, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
+        Ok(busy == 0 && frames >= 0 && frames == copied)
+    })
+}
+
+fn idle_checkpoint(db: &Connection, timeout: Duration) -> bool {
+    if !checkpoint(db, "PRAGMA wal_checkpoint(PASSIVE)").unwrap_or(false)
+        || db.busy_timeout(Duration::ZERO).is_err()
+    {
+        return false;
+    }
+    let done = checkpoint(db, "PRAGMA wal_checkpoint(TRUNCATE)").unwrap_or(false);
+    db.busy_timeout(timeout).is_ok() && done
+}
+
+// True only for a committed batch. Never schedule maintenance on a rollback.
 fn run_batch(
     connection: &mut Connection,
     path: &Path,
     schema_check: SchemaCheckFn,
     tighten_sidecars: bool,
     batch: &mut Vec<WriteJob>,
-) {
+) -> bool {
     let mut transaction = match connection.transaction_with_behavior(TransactionBehavior::Immediate)
     {
         Ok(tx) => tx,
@@ -202,7 +251,7 @@ fn run_batch(
                     ),
                 )));
             }
-            return;
+            return false;
         }
     };
 
@@ -210,43 +259,44 @@ fn run_batch(
     // upgrading user_version before BEGIN IMMEDIATE is always rejected.
     if let Err(error) = schema_check(&transaction) {
         fail_all(batch, error);
-        return;
+        return false;
     }
 
     if batch.len() == 1 {
         let Some(job) = batch.pop() else {
-            return;
+            return false;
         };
         let reply = match job(JobMode::Run(&transaction)) {
             Some(JobOutcome::Committed(reply)) => reply,
             Some(JobOutcome::Aborted(reply)) => {
                 let _ = transaction.rollback();
                 (reply.deliver)(Ok(()));
-                return;
+                return false;
             }
             None => {
                 let _ = transaction.rollback();
-                return;
+                return false;
             }
         };
         if tighten_sidecars && let Err(error) = crate::path::validate_database_files(path) {
             let _ = transaction.rollback();
             (reply.deliver)(Err(error));
-            return;
+            return false;
         }
         let outcome = match transaction.commit() {
-            Ok(()) if tighten_sidecars => crate::path::validate_database_files(path),
+            Ok(()) if tighten_sidecars => crate::path::validate_after_commit(path),
             Ok(()) => Ok(()),
             Err(error) => Err(StoreError::from(error)),
         };
+        let committed = outcome.is_ok();
         (reply.deliver)(outcome);
-        return;
+        return committed;
     }
 
     // Group commit path: isolate each write operation in its own SAVEPOINT so a
     // logical error (CAS conflict, invalid state, constraint trigger) rolls back
     // only that operation while every valid operation commits together under one
-    // `synchronous=FULL` fsync. Aborted siblings that ran after an earlier
+    // commit. Aborted siblings that ran after an earlier
     // sibling committed a savepoint wait for the outer `COMMIT` (and post-commit
     // sidecar tightening) before receiving their error so follow-up WAL reads
     // always observe the winning sibling's committed row.
@@ -296,27 +346,29 @@ fn run_batch(
 
     if !has_committed {
         let _ = transaction.rollback();
-        return;
+        return false;
     }
 
     if tighten_sidecars && let Err(error) = crate::path::validate_database_files(path) {
         let _ = transaction.rollback();
         fail_pending(pending, error);
-        return;
+        return false;
     }
 
     match transaction.commit() {
         Ok(()) => {
-            if tighten_sidecars && let Err(error) = crate::path::validate_database_files(path) {
+            if tighten_sidecars && let Err(error) = crate::path::validate_after_commit(path) {
                 fail_pending(pending, error);
-                return;
+                return false;
             }
             for reply in pending {
                 (reply.deliver)(Ok(()));
             }
+            true
         }
         Err(error) => {
             fail_pending(pending, StoreError::from(error));
+            false
         }
     }
 }
@@ -424,7 +476,14 @@ mod windows_tests {
         let conn = open_database_unchecked(&path).unwrap();
         configure_writer_connection(&conn, &EngineConfig::default()).unwrap();
 
-        let writer = WriterThread::spawn(conn, path.clone(), |_| Ok(()), 8, true).unwrap();
+        let writer = WriterThread::spawn(
+            conn,
+            path.clone(),
+            |_| Ok(()),
+            EngineConfig::default(),
+            true,
+        )
+        .unwrap();
         writer
             .execute::<_, StoreError, _>(|conn| {
                 conn.execute("INSERT INTO kv (k, v) VALUES ('k1', 'v1')", [])?;

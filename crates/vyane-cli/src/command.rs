@@ -1322,6 +1322,14 @@ async fn run_worker(config_path: Option<PathBuf>, args: WorkerArgs) -> Result<Ex
         None
     };
 
+    if durable && std::path::Path::new(&args.id).file_name() == Some(std::ffi::OsStr::new(&args.id))
+    {
+        // The parent already redirected stderr. If the additional handle
+        // cannot open, keep that diagnostic path and still settle the task.
+        if let Err(error) = crate::app::install_log(&paths.log()) {
+            eprintln!("unable to open rotating task log: {error}");
+        }
+    }
     match worker_body(
         config_path,
         &args,

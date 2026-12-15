@@ -1202,6 +1202,31 @@ impl LocalKernelAdapter {
 }
 
 #[cfg(test)]
+pub(crate) fn seed_unrelated_sqlite(path: &Path, version: u32) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE unrelated(value TEXT); INSERT INTO unrelated VALUES ('keep');",
+    )
+    .unwrap();
+    conn.pragma_update(None, "user_version", version).unwrap();
+    drop(conn);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Let schema checks run regardless of the umask used by SQLite.
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = vyane_store::sqlite_sidecar(path, suffix);
+            if sidecar.try_exists().unwrap() {
+                fs::set_permissions(sidecar, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use chrono::TimeZone as _;
@@ -4060,15 +4085,6 @@ mod tests {
         }
     }
 
-    fn seed_unrelated_sqlite(path: &Path, version: u32) {
-        let conn = rusqlite::Connection::open(path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE unrelated(value TEXT); INSERT INTO unrelated VALUES ('keep');",
-        )
-        .unwrap();
-        conn.pragma_update(None, "user_version", version).unwrap();
-    }
-
     #[test]
     fn root_resolution_unrelated_sqlite_is_not_initialized() {
         for version in [0_u32, KernelStore::schema_version()] {
@@ -4120,11 +4136,59 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn cold_readonly_resolves_pending_approval_in_non_private_parent() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("icacls")
+                .arg(root.path())
+                .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let receipt_id = "rcpt-cold";
+        drop(seed_pending_ask(root.path(), receipt_id, "run-cold", 1));
+        assert!(!root.path().join("kernel.sqlite-wal").exists());
+        assert!(!root.path().join("kernel.sqlite-shm").exists());
+
+        // Resolution probes the file before looking up the pending approval.
+        let adapter = LocalKernelAdapter::new(principal());
+        adapter.register_durable_root(root.path());
+        let event = adapter.handle(
+            read_cmd("rd-cold", KernelCommandKind::Status, receipt_id, None),
+            now(),
+        );
+        assert_eq!(event.error, None);
+        assert!(matches!(
+            event.projection,
+            Some(KernelProjection::Receipt { .. })
+        ));
+        let path = root.path().join("kernel.sqlite");
+        assert_approval_stays_pending(&KernelStore::probe_existing(&path).unwrap(), receipt_id);
+        let reopened = KernelStore::open_existing(path).unwrap();
+        assert!(
+            reopened
+                .apply_effect_once(
+                    &principal().owner,
+                    "effect-cold",
+                    &digest_hex("ef"),
+                    None,
+                    None,
+                    now()
+                )
+                .unwrap()
+        );
+        assert_approval_stays_pending(&reopened, receipt_id);
+    }
+
     #[test]
     fn root_resolution_replaced_cached_sqlite_is_revalidated() {
         let root = tempfile::tempdir().unwrap();
         let receipt_id = "rcpt-replaced-store";
-        let (_store, _) = seed_pending_ask(root.path(), receipt_id, "run-replaced", 1);
+        let (store, _) = seed_pending_ask(root.path(), receipt_id, "run-replaced", 1);
         let adapter = LocalKernelAdapter::new(principal());
         adapter.register_durable_root(root.path());
         let first = adapter.handle(
@@ -4133,6 +4197,9 @@ mod tests {
         );
         assert_eq!(first.error, None);
         let path = root.path().join("kernel.sqlite");
+        // Release the fixture writer before replacing the file. The adapter
+        // must revalidate the remembered path after this store has closed.
+        drop(store);
         fs::remove_file(&path).unwrap();
         seed_unrelated_sqlite(&path, KernelStore::schema_version());
         let before = fs::read(&path).unwrap();

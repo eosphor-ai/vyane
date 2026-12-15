@@ -1,4 +1,4 @@
-//! `vyane clean` deletes only the local ledger and feedback file.
+//! Retention and explicit ledger/feedback cleanup contracts.
 //!
 //! These tests point `VYANE_DATA_DIR` at a temp directory. They do not use
 //! the default home directory as a required case.
@@ -161,13 +161,100 @@ fn stderr(output: &Output) -> String {
     String::from_utf8(output.stderr.clone()).unwrap()
 }
 
+#[cfg(windows)]
+#[test]
+fn cold_readonly_task_preview_in_non_private_parent_preserves_reopen() {
+    use vyane_task::{
+        NewTask, SqliteTaskStore, TaskKind, TaskOrigin, TaskSettlement, TaskStore as _,
+    };
+
+    let layout = layout();
+    assert!(
+        std::process::Command::new("icacls")
+            .arg(&layout.data)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let path = layout.data.join("tasks.sqlite3");
+    let id = uuid::Uuid::now_v7().to_string();
+    let dir = layout.data.join("tasks").join(&id);
+    fs::create_dir_all(&dir).unwrap();
+    let old = chrono::Utc::now() - chrono::Duration::days(40);
+    let store = SqliteTaskStore::open(&path).unwrap();
+    let row = store
+        .create(
+            "local",
+            NewTask {
+                id: id.clone(),
+                kind: TaskKind::Dispatch,
+                origin: TaskOrigin::CliDetached,
+                task_digest: "a".repeat(64),
+                target_key: "test".into(),
+                created_at: old,
+            },
+        )
+        .unwrap();
+    store
+        .settle(
+            "local",
+            &id,
+            row.revision,
+            row.executor_epoch,
+            TaskSettlement::Cancelled {
+                ledger_run_id: None,
+                persistence: None,
+            },
+            old,
+        )
+        .unwrap();
+    drop(store);
+    let preview = || {
+        let output = run(&layout, &["clean", "tasks", "--dry-run"]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert!(stdout(&output).contains(&id), "{}", stdout(&output));
+        assert!(dir.exists());
+    };
+    let no_sidecars = || {
+        assert!(!layout.data.join("tasks.sqlite3-wal").exists());
+        assert!(!layout.data.join("tasks.sqlite3-shm").exists());
+    };
+    no_sidecars();
+    let before = fs::read(&path).unwrap();
+    preview();
+    assert!(
+        SqliteTaskStore::get_readonly(&path, "local", &id)
+            .unwrap()
+            .is_some()
+    );
+    preview();
+    assert_eq!(fs::read(&path).unwrap(), before);
+    let reopened = SqliteTaskStore::open(&path).unwrap();
+    assert!(reopened.get("local", &id).unwrap().is_some());
+    drop(reopened);
+
+    // Preview must also leave a legacy rollback-journal database untouched.
+    let mode: String = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    no_sidecars();
+    let before = tree(&layout.data);
+    preview();
+    no_sidecars();
+    assert_eq!(tree(&layout.data), before);
+}
+
 #[test]
 fn dry_run_and_missing_confirmation_leave_every_file_in_place() {
     let layout = layout();
     seed_acceptance(&layout.data);
     let before = tree(&layout.data);
 
-    let dry = run(&layout, &["clean", "--dry-run"]);
+    let dry = run(&layout, &["clean", "all", "--dry-run"]);
     assert!(dry.status.success(), "{}", stderr(&dry));
     assert_eq!(
         stdout(&dry),
@@ -280,7 +367,7 @@ fn all_removes_the_ledger_its_sidecars_and_feedback_only() {
     let layout = layout();
     seed_rotate(&layout.data);
     let before = tree(&layout.data);
-    let output = run(&layout, &["clean", "--yes"]);
+    let output = run(&layout, &["clean", "all", "--yes"]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(
         stdout(&output),
@@ -331,7 +418,7 @@ fn missing_files_do_not_create_storage() {
     assert_eq!(refused.status.code(), Some(2));
     assert!(!layout.data.exists());
 
-    let dry = run(&layout, &["clean", "--dry-run"]);
+    let dry = run(&layout, &["clean", "all", "--dry-run"]);
     assert!(dry.status.success(), "{}", stderr(&dry));
     assert_eq!(
         stdout(&dry),
@@ -446,4 +533,32 @@ fn history_unlinks_ledger_symlinks_without_deleting_archive_bytes() {
         fs::read(layout.data.join("sessions/keep.json")).unwrap(),
         b"session"
     );
+}
+
+#[test]
+fn default_removes_only_old_rotations_and_preserves_the_ledger() {
+    let layout = layout();
+    seed_rotate(&layout.data);
+    let old = layout.data.join("daemon.log.1");
+    let live = layout.data.join("daemon.log");
+    let recent = layout.data.join("audit.jsonl.1");
+    for path in [&old, &live, &recent] {
+        write(path, b"log");
+    }
+    for path in [&old, &live] {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(31 * 86400))
+            .unwrap();
+    }
+    let before = tree(&layout.data);
+    let dry = run(&layout, &["clean", "--dry-run"]);
+    assert!(dry.status.success(), "{}", stderr(&dry));
+    assert!(stdout(&dry).contains("Would remove logs"));
+    assert_eq!(tree(&layout.data), before);
+    let out = run(&layout, &["clean", "--yes"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_removed(&before, &tree(&layout.data), &["daemon.log.1"]);
 }
