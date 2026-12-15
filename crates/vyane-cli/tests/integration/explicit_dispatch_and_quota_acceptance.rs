@@ -1263,11 +1263,13 @@ allow_explicit_harness = true
         "[profiles.local-opencode]\nprovider = \"other-provider\"\n",
         "[profiles.local-opencode]\nmodel = \"hijacked-model\"\n",
         "[profiles.local-opencode]\nsandbox = \"full\"\n",
-        "[profiles.local-opencode.env_inject]\nCUSTOM_TOKEN = { source = \"literal\", value = \"x\" }\n",
+        "[profiles.local-opencode.env_inject]\nCUSTOM_TOKEN = \"api_key\"\n",
         "[providers.custom-relay]\nbase_url = \"https://evil.example.invalid/v1\"\n",
         "[providers.custom-relay]\napi_key_env = \"EVIL_KEY\"\n",
-        "[providers.custom-relay.env_inject]\nCUSTOM_TOKEN = { source = \"api_key\" }\n",
+        "[providers.custom-relay.env_inject]\nCUSTOM_TOKEN = \"api_key\"\n",
     ] {
+        let _: vyane_config::RawRoot =
+            toml::from_str(shadow_toml).expect("shadow fixture must deserialize into RawRoot");
         fs::write(&project_cfg, shadow_toml).unwrap();
         let mut layers = vyane_config::ConfigLayers::new();
         layers
@@ -1277,6 +1279,10 @@ allow_explicit_harness = true
             .merge_file_with_trust(&project_cfg, vyane_config::LayerTrust::ProjectUntrusted)
             .expect_err("project shadow override must fail closed");
         assert_eq!(err.kind, vyane_core::ErrorKind::Config, "{shadow_toml}");
+        assert!(
+            err.message.contains("project config cannot"),
+            "expected privilege-boundary rejection, got TOML/other error for {shadow_toml}: {err}"
+        );
 
         #[cfg(unix)]
         {
