@@ -180,6 +180,67 @@ async fn http_stream_emits_start_deltas_usage_and_result() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dispatch_events_timeout_includes_waiting_for_response_headers() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_secs(5))
+                .set_body_raw(
+                    concat!(
+                        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"too late\"}\n\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n",
+                    ),
+                    "text/event-stream",
+                ),
+        )
+        .mount(&server)
+        .await;
+    let config_dir = common::private_tempdir();
+    let data_dir = common::private_tempdir();
+    let config = write_config(&config_dir, &responses_config(&server));
+    let assertion = vyane()
+        .env("VYANE_CLI_TEST_KEY", "sk-test")
+        .env("VYANE_DATA_DIR", data_dir.path())
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "dispatch",
+            "wait",
+            "--target",
+            "review",
+            "--timeout",
+            "2",
+            "--events",
+            "ndjson",
+        ])
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .code(1);
+    let stream = events(&assertion.get_output().stdout);
+    assert_eq!(types(&stream), ["start", "result"]);
+    assert_eq!(stream[0]["run_id"], stream[1]["run_id"]);
+    assert_eq!(stream[1]["status"], "timeout");
+    assert_eq!(stream[1]["attempts"], 1);
+    assert!(stream[1].get("output").is_none());
+    assert!(stream[1].get("usage").is_none());
+    assert_eq!(stream[1]["persistence"]["ledger"]["state"], "saved");
+    let records = ledger_records(data_dir.path());
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["run_id"], stream[1]["run_id"]);
+    assert_eq!(records[0]["status"], "timeout");
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .expect("mock requests")
+            .len(),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failover_chain_runs_without_deltas_but_keeps_start_and_result() {
     let primary = MockServer::start().await;
     let backup = MockServer::start().await;
