@@ -39,8 +39,8 @@
 //!   `..` are literal directory names, so they are opened as themselves.
 //!   `GetFullPathNameW` has already removed them from an ordinary path.
 //!
-//! Crate-internal Windows primitives for pinning a working directory (not yet
-//! called by any consumer): `file_id_info` (`FileIdInfo`), `final_path_by_handle`
+//! Crate-internal Windows primitives for pinning a working directory:
+//! `file_id_info` (`FileIdInfo`), `final_path_by_handle`
 //! (`GetFinalPathNameByHandleW`), `volume_fs_name`
 //! (`GetVolumeInformationByHandleW`), `is_remote` (`FileRemoteProtocolInfo`),
 //! `ordinary_path_from_verbatim`, and [`PinnedDirectory`]'s `verify_leaf`
@@ -690,7 +690,8 @@ pub enum WindowsBoundaryViolation {
 
 /// A verified Windows workspace directory held pinned so no component from the
 /// volume root to the leaf can be renamed, deleted, or swapped while a child
-/// process starts.
+/// process starts. Clones share the entire chain of open handles; only the
+/// last drop releases the pin.
 ///
 /// Unlike [`PinnedDirectory`], construction enforces strict workspace boundary
 /// checks on every component (wide name-surrogate reparse tag rejection,
@@ -698,10 +699,11 @@ pub enum WindowsBoundaryViolation {
 /// and verified ordinary path conversion from the handle's final path).
 /// On POSIX the value cannot be constructed: [`pin_workspace_directory`]
 /// returns [`SecureFileError::PinDirectoryUnsupported`].
-#[must_use = "the workspace stays pinned only while this value is held"]
+#[derive(Clone)]
+#[must_use = "the workspace stays pinned until the last copy is dropped"]
 pub struct PinnedWorkspace {
     #[cfg(windows)]
-    pinned: PinnedDirectory,
+    pinned: std::sync::Arc<PinnedDirectory>,
     #[cfg(windows)]
     ordinary_path: PathBuf,
     #[cfg(windows)]
@@ -1531,7 +1533,6 @@ impl WindowsFileId {
     /// can use the high half. A non-zero high half cannot be represented in a
     /// 64-bit pair without collisions, so it is an
     /// [`io::ErrorKind::Unsupported`] error rather than a truncated value.
-    #[cfg_attr(not(test), expect(dead_code, reason = "primitive not wired yet"))]
     pub(crate) fn identity_pair(&self) -> Result<(u64, u64), SecureFileError> {
         let (low, high) = self.file_id.split_at(8);
         if high.iter().any(|byte| *byte != 0) {
@@ -2743,7 +2744,7 @@ mod win {
         let ordinary_path = super::ordinary_path_from_verbatim(&final_verbatim)?;
         verify_pinned_leaf_with_policy(&pinned, &frozen_id, true)?;
         Ok(PinnedWorkspace {
-            pinned,
+            pinned: pinned.into(),
             ordinary_path,
             frozen_id,
         })
@@ -4498,6 +4499,16 @@ mod tests {
                 attributes: FILE_ATTRIBUTE_HIDDEN
             })
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_workdir_identity_rechecks_the_held_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let mut pin = pin_workspace_directory(root.path()).unwrap();
+        pin.frozen_id.volume_serial ^= 1;
+        let err = crate::WorkdirIdentity::try_from(&pin).unwrap_err();
+        assert_kind(&err, std::io::ErrorKind::InvalidData);
     }
 
     #[cfg(windows)]
