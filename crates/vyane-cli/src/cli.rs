@@ -2115,7 +2115,7 @@ pub struct HistoryArgs {
     /// Maximum number of records to show; zero returns no records.
     #[arg(long, default_value_t = 20)]
     pub limit: usize,
-    /// Filter by run status: success, error, timeout, or cancelled.
+    /// Filter by run status: success, error, timeout, cancelled, or interrupted.
     #[arg(long, value_name = "STATUS")]
     pub status: Option<String>,
     /// Filter by provider id.
