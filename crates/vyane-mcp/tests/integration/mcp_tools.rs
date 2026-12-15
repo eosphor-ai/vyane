@@ -2239,3 +2239,105 @@ allow_explicit_harness = true
     server_handle.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn must_1_mcp_broadcast_enforces_profile_sandbox_ceiling_zero_spawn() -> anyhow::Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let canary_hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&canary_hits);
+    let accept_task = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            drop(socket);
+        }
+    });
+
+    let dir = tempfile::tempdir()?;
+    let config_path = dir.path().join("mcp-broadcast-ceiling.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            r#"
+[providers.canary-http]
+base_url = "http://{addr}/v1"
+api_key_env = "MCP_BROADCAST_CANARY_KEY"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "canary-model"
+
+[profiles.http-canary]
+provider = "canary-http"
+protocol = "openai_chat"
+harness = "none"
+model = "canary-model"
+
+[profiles.ro-codex]
+harness = "codex-cli"
+model = "codex-m"
+sandbox = "read-only"
+
+[profiles.max-write-claude]
+harness = "claude-code"
+model = "claude-m"
+sandbox = "read-only"
+max_sandbox = "write"
+"#
+        ),
+    )?;
+
+    let mut loaded = vyane_service::load_config(Some(&config_path))?;
+    loaded
+        .secrets
+        .insert("MCP_BROADCAST_CANARY_KEY".into(), "sk-mcp-canary".into());
+    let service = vyane_service::VyaneService::from_loaded_with_paths(
+        loaded,
+        vyane_service::StoragePaths::from_data_dir(dir.path().join("data")),
+    )?;
+
+    let (server_transport, client_transport) = tokio::io::duplex(128 * 1024);
+    let server_handle = tokio::spawn(async move {
+        VyaneMcpServer::new(service)
+            .serve(server_transport)
+            .await?
+            .waiting()
+            .await?;
+        anyhow::Ok(())
+    });
+    let client = <() as rmcp::ServiceExt<rmcp::RoleClient>>::serve((), client_transport).await?;
+
+    for (targets, escalated) in [
+        ("http-canary,ro-codex", "write"),
+        ("http-canary,ro-codex", "full"),
+        ("http-canary,max-write-claude", "full"),
+    ] {
+        let resp = call_json(
+            &client,
+            "vyane_broadcast",
+            serde_json::json!({
+                "task": "ping",
+                "targets": targets,
+                "sandbox": escalated
+            }),
+        )
+        .await?;
+        assert_eq!(resp["status"], "error", "{targets} @ {escalated}: {resp}");
+        assert_eq!(
+            resp["error"]["code"], "config_invalid",
+            "{targets} @ {escalated}: {resp}"
+        );
+        assert_eq!(
+            canary_hits.load(Ordering::SeqCst),
+            0,
+            "MCP broadcast ceiling rejection must execute zero targets ({targets} @ {escalated})"
+        );
+    }
+
+    client.cancel().await?;
+    server_handle.await??;
+    accept_task.abort();
+    Ok(())
+}

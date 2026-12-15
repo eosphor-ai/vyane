@@ -1774,3 +1774,104 @@ async fn must_2_m5_must_3_p1_p1b_and_suggestion_6_service_guards() {
         "{unapproved_model_err:#}"
     );
 }
+
+#[tokio::test]
+async fn must_1_broadcast_enforces_profile_sandbox_ceiling_and_aborts_fanout_before_spawn() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let canary_hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&canary_hits);
+    let accept_task = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            drop(socket);
+        }
+    });
+
+    let root = tempfile::tempdir().unwrap();
+    let cfg_path = root.path().join("broadcast-ceiling.toml");
+    // No `[harness_permissions]` ceiling so per-profile `sandbox` / `max_sandbox`
+    // ceilings are tested directly on `broadcast`!
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[providers.canary-http]
+base_url = "http://{addr}/v1"
+api_key_env = "CANARY_BROADCAST_KEY"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "canary-model"
+
+[profiles.http-canary]
+provider = "canary-http"
+protocol = "openai_chat"
+harness = "none"
+model = "canary-model"
+
+[profiles.ro-codex]
+harness = "codex-cli"
+model = "codex-m"
+sandbox = "read-only"
+
+[profiles.max-write-claude]
+harness = "claude-code"
+model = "claude-m"
+sandbox = "read-only"
+max_sandbox = "write"
+"#
+        ),
+    )
+    .unwrap();
+
+    let mut loaded = vyane_service::load_config(Some(&cfg_path)).unwrap();
+    loaded
+        .secrets
+        .insert("CANARY_BROADCAST_KEY".into(), "sk-canary-test".into());
+    let service = VyaneService::from_loaded_with_paths(
+        loaded,
+        StoragePaths::from_data_dir(root.path().join("data")),
+    )
+    .unwrap();
+
+    for (targets, bad_sandbox) in [
+        ("http-canary,ro-codex", Sandbox::Write),
+        ("http-canary,ro-codex", Sandbox::Full),
+        ("http-canary,profile:ro-codex", Sandbox::Full),
+        ("http-canary,max-write-claude", Sandbox::Full),
+    ] {
+        let err = service
+            .broadcast(
+                vyane_service::BroadcastParams {
+                    task: "fanout probe".into(),
+                    targets: targets.into(),
+                    workdir: Some(root.path().to_path_buf()),
+                    sandbox: bad_sandbox,
+                    system: None,
+                    timeout_secs: Some(5),
+                    labels: Vec::new(),
+                    effort: None,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("broadcast exceeding any target profile sandbox ceiling must fail closed");
+        assert_eq!(
+            err.downcast_ref::<VyaneError>().map(|e| e.kind),
+            Some(ErrorKind::Config),
+            "{targets} @ {bad_sandbox}: {err:#}"
+        );
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("exceeds profile max_sandbox"),
+            "{targets} @ {bad_sandbox}: {msg}"
+        );
+        assert_eq!(
+            canary_hits.load(Ordering::SeqCst),
+            0,
+            "all broadcast legs must abort before executing any target ({targets} @ {bad_sandbox})"
+        );
+    }
+
+    accept_task.abort();
+}

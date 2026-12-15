@@ -2123,3 +2123,124 @@ allow_explicit_harness = true
         assert!(!opencode_marker.exists());
     }
 }
+
+#[test]
+fn must_1_cli_broadcast_enforces_profile_sandbox_ceiling_exit_2_zero_spawn() {
+    let dir = common::private_tempdir();
+    let bin = dir.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let claude_marker = dir.path().join("claude-broadcast-spawned");
+    let codex_marker = dir.path().join("codex-broadcast-spawned");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (name, marker) in [("claude", &claude_marker), ("codex", &codex_marker)] {
+            let p = bin.join(name);
+            fs::write(
+                &p,
+                format!("#!/bin/sh\nprintf spawned > \"{}\"\n", marker.display()),
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+        }
+    }
+    #[cfg(windows)]
+    {
+        for (name, marker) in [("claude.cmd", &claude_marker), ("codex.cmd", &codex_marker)] {
+            fs::write(
+                bin.join(name),
+                format!("@echo off\r\necho spawned>\"{}\"\r\n", marker.display()),
+            )
+            .unwrap();
+        }
+    }
+
+    let cfg = dir.path().join("cli-broadcast-ceiling.toml");
+    // No `[harness_permissions]` so per-profile `sandbox` / `max_sandbox` ceilings
+    // are exercised directly on `vyane broadcast`!
+    fs::write(
+        &cfg,
+        r#"
+[profiles.full-codex]
+harness = "codex-cli"
+model = "codex-full-m"
+sandbox = "full"
+
+[profiles.ro-codex]
+harness = "codex-cli"
+model = "codex-ro-m"
+sandbox = "read-only"
+
+[profiles.max-write-claude]
+harness = "claude-code"
+model = "claude-mw-m"
+sandbox = "read-only"
+max_sandbox = "write"
+
+[profiles.trusted-opencode]
+harness = "opencode"
+model = "oc-m"
+sandbox = "read-only"
+allow_explicit_harness = true
+"#,
+    )
+    .unwrap();
+
+    let workdir = dir.path().join("work");
+    fs::create_dir_all(&workdir).unwrap();
+
+    for (targets, escalated) in [
+        ("full-codex,ro-codex", "write"),
+        ("full-codex,ro-codex", "full"),
+        ("full-codex,max-write-claude", "full"),
+    ] {
+        let mut cmd = vyane(dir.path());
+        prepend_path(&mut cmd, &bin);
+        let out = cmd
+            .arg("--config")
+            .arg(&cfg)
+            .arg("broadcast")
+            .arg("--targets")
+            .arg(targets)
+            .arg("--workdir")
+            .arg(&workdir)
+            .arg("--sandbox")
+            .arg(escalated)
+            .arg("hello")
+            .output()
+            .unwrap();
+        assert_exit_2(&out, "exceeds profile max_sandbox");
+        assert!(
+            !codex_marker.exists() && !claude_marker.exists(),
+            "vyane broadcast must spawn zero child processes when any target ceiling is exceeded ({targets} @ {escalated})"
+        );
+    }
+
+    // Even when `allow_explicit_harness = true` is configured on a profile,
+    // `broadcast` still refuses explicit-only harnesses on the default assembler!
+    let mut explicit_bc = vyane(dir.path());
+    prepend_path(&mut explicit_bc, &bin);
+    let explicit_out = explicit_bc
+        .arg("--config")
+        .arg(&cfg)
+        .args([
+            "broadcast",
+            "--targets",
+            "trusted-opencode",
+            "--json",
+            "hello",
+        ])
+        .output()
+        .unwrap();
+    let (stdout, stderr) = output_text(&explicit_out);
+    assert!(
+        !explicit_out.status.success(),
+        "broadcast must continue rejecting explicit-only harnesses; stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("CLI harness is not supported by this assembler"),
+        "stdout={stdout} stderr={stderr}"
+    );
+}

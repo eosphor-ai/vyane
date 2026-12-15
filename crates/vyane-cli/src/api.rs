@@ -6907,6 +6907,111 @@ allow_explicit_harness = true
         }
         assert!(supervisor.list_rest_tasks().await.unwrap().is_empty());
     }
+
+    #[tokio::test]
+    async fn must_1_rest_broadcast_enforces_profile_sandbox_ceiling_with_400_and_zero_spawn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let canary_hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&canary_hits);
+        let accept_task = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                drop(socket);
+            }
+        });
+
+        let (_sup_dir, supervisor) = temp_supervisor().await;
+        let root = crate::test_support::private_tempdir();
+        let config_path = root.path().join("rest-broadcast-ceiling.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[providers.canary-http]
+base_url = "http://{addr}/v1"
+api_key_env = "REST_BROADCAST_CANARY_KEY"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "canary-model"
+
+[profiles.http-canary]
+provider = "canary-http"
+protocol = "openai_chat"
+harness = "none"
+model = "canary-model"
+
+[profiles.ro-codex]
+harness = "codex-cli"
+model = "codex-m"
+sandbox = "read-only"
+
+[profiles.max-write-claude]
+harness = "claude-code"
+model = "claude-m"
+sandbox = "read-only"
+max_sandbox = "write"
+"#
+            ),
+        )
+        .unwrap();
+
+        let mut loaded = crate::app::load_config(Some(&config_path)).unwrap();
+        loaded
+            .secrets
+            .insert("REST_BROADCAST_CANARY_KEY".into(), "sk-rest-canary".into());
+        let service = VyaneService::from_loaded_with_paths(
+            loaded,
+            vyane_service::StoragePaths::from_data_dir(root.path().join("data")),
+        )
+        .unwrap();
+        let app = router_from_parts(service, supervisor.clone(), API_TOKEN).unwrap();
+
+        for bad_body in [
+            serde_json::json!({
+                "task": "ping",
+                "targets": "http-canary,ro-codex",
+                "sandbox": "write"
+            }),
+            serde_json::json!({
+                "task": "ping",
+                "targets": "http-canary,ro-codex",
+                "sandbox": "full"
+            }),
+            serde_json::json!({
+                "task": "ping",
+                "targets": "http-canary,max-write-claude",
+                "sandbox": "full"
+            }),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::post("/v1/broadcast")
+                        .header("host", "127.0.0.1:9721")
+                        .header("authorization", format!("Bearer {API_TOKEN}"))
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(bad_body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "/v1/broadcast must reject {bad_body} with 400"
+            );
+            assert_eq!(
+                canary_hits.load(Ordering::SeqCst),
+                0,
+                "/v1/broadcast must not execute any target when any profile ceiling is exceeded ({bad_body})"
+            );
+        }
+
+        accept_task.abort();
+    }
 }
 
 #[cfg(test)]

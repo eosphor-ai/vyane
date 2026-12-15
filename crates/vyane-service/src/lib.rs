@@ -303,7 +303,7 @@ pub use service::{
     OwnerScopedService, PreparedHarnessDispatch, RUN_VIEW_SCHEMA, RunAttemptOutcomeView,
     RunAttemptView, RunView, SESSION_VIEW_SCHEMA, ServiceDirectoryLockConfig,
     ServiceDispatchOptions, SessionNativeState, SessionView, VyaneService,
-    adjudicate_dispatch_plan,
+    adjudicate_dispatch_plan, resolve_and_adjudicate_broadcast_target,
 };
 pub use task::{
     MAX_LABEL_KEY_BYTES, MAX_LABEL_VALUE_BYTES, MAX_LABELS, MAX_LABELS_TOTAL_BYTES,

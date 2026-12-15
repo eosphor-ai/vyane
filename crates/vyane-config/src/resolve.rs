@@ -102,14 +102,22 @@ impl ResolvedConfig {
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Result<(ResolvedProfileTarget, Vec<BoundTarget>)> {
         let patch = self.profile(name)?;
-        let primary = self.resolve_profile_patch_target(patch, name, env_lookup)?;
+        let mut primary = self.resolve_profile_patch_target(patch, name, env_lookup)?;
         let mut chain = vec![primary.bound.clone()];
 
         if let Some(elements) = &patch.failover {
             for element in elements {
                 let bound = match element {
                     RawFailoverElement::ProfileName(profile_name) => {
-                        self.resolve_profile_with(profile_name, env_lookup)?
+                        let leg = self.resolve_profile_target_with(profile_name, env_lookup)?;
+                        if let Some(leg_ceiling) = leg.max_sandbox {
+                            primary.max_sandbox = Some(
+                                primary
+                                    .max_sandbox
+                                    .map_or(leg_ceiling, |cur| cur.restrict_with(leg_ceiling)),
+                            );
+                        }
+                        leg.bound
                     }
                     RawFailoverElement::ProviderModel { provider, model } => self
                         .resolve_provider_model(

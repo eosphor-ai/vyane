@@ -162,6 +162,53 @@ pub fn adjudicate_dispatch_plan(
     })
 }
 
+/// Resolve one broadcast target selector and enforce monotonic sandbox ceilings
+/// (`Managed Ceiling ∩ [harness_permissions].max_sandbox ∩ profile_effective_ceiling
+/// ∩ HarnessCapabilities`) against `task.sandbox` via [`adjudicate_dispatch_plan`].
+///
+/// Broadcast never admits `explicit-only` harnesses (`profile_admits_explicit_harness`
+/// is forced to `false`). Returns `Ok(Ok(chain))` when resolution and ceiling
+/// adjudication succeed, `Ok(Err(resolve_err))` when target lookup/resolution
+/// itself failed, or `Err(ceiling_err)` when `task.sandbox` exceeds any configured
+/// sandbox ceiling or capability constraint (aborting the entire broadcast
+/// fail-closed before any target runs).
+pub fn resolve_and_adjudicate_broadcast_target(
+    loaded: &LoadedConfig,
+    raw_target: &str,
+    task: &TaskSpec,
+    effort: Option<Effort>,
+) -> Result<std::result::Result<Vec<BoundTarget>, anyhow::Error>> {
+    let mut resolved = match crate::selector::resolve_dispatch_chain_with_origin(
+        loaded,
+        raw_target,
+        &RequestTargetOverrides::default(),
+        crate::selector::DispatchCallerOrigin::RemoteBoundary,
+    ) {
+        Ok(resolved) => resolved,
+        Err(resolve_err) => return Ok(Err(resolve_err)),
+    };
+    if let Some(effort) = effort {
+        crate::routing::override_chain_effort(&mut resolved.chain, effort);
+    }
+    let target_plan = DispatchPlan {
+        selector: resolved.selector,
+        chain: resolved.chain,
+        route: None,
+        profile_default_sandbox: resolved.profile_default_sandbox,
+        profile_max_sandbox: resolved.profile_max_sandbox,
+        profile_admits_explicit_harness: false,
+    };
+    let mut scratch_task = task.clone();
+    adjudicate_dispatch_plan(
+        loaded,
+        &target_plan,
+        Some(task.sandbox),
+        false,
+        &mut scratch_task,
+    )?;
+    Ok(Ok(target_plan.chain))
+}
+
 /// Parameters for a single-target dispatch. Maps 1:1 to the CLI's `DispatchArgs`
 /// (minus CLI-specific flags like `--detach`/`--stream`/`--json`).
 #[derive(Debug, Clone, Default)]
@@ -1507,16 +1554,14 @@ impl VyaneService {
         validate_user_routing_labels(&task.labels)?;
         self.apply_rules(&mut task)?;
 
-        // Resolve each target independently: a resolution failure on one
-        // target is a per-target error, not a broadcast-wide abort.
+        // Resolve each target independently: a lookup/resolution failure on one
+        // target is a per-target error, while any sandbox ceiling violation on a
+        // resolved target aborts the entire broadcast fail-closed before spawn.
         let mut chains: Vec<Option<Vec<BoundTarget>>> = Vec::with_capacity(targets.len());
         let mut resolve_errors: Vec<Option<anyhow::Error>> = Vec::with_capacity(targets.len());
         for target in &targets {
-            match resolve_target_chain(&self.loaded, target) {
-                Ok(mut chain) => {
-                    if let Some(effort) = effort {
-                        crate::routing::override_chain_effort(&mut chain, effort);
-                    }
+            match resolve_and_adjudicate_broadcast_target(&self.loaded, target, &task, effort)? {
+                Ok(chain) => {
                     chains.push(Some(chain));
                     resolve_errors.push(None);
                 }

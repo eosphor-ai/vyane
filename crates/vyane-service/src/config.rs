@@ -134,7 +134,11 @@ fn load_config_from_entries(
                     .validate_untrusted_project_secrets(&loaded_secrets)
                     .with_context(|| format!("validate project secrets {}", path.display()))?;
                 for (key, value) in loaded_secrets {
-                    if !secrets.contains_key(&key) && !process_env_present(&key) {
+                    let already_set = secrets
+                        .keys()
+                        .any(|existing: &String| existing.eq_ignore_ascii_case(&key))
+                        || process_env_present(&key);
+                    if !already_set {
                         secrets.insert(key, value);
                     }
                 }
@@ -641,6 +645,99 @@ model = "m3"
         assert_eq!(
             loaded.secrets.get("PROJECT_ONLY_KEY").map(String::as_str),
             Some("sk-project-default")
+        );
+    }
+
+    #[test]
+    fn s2_project_secrets_case_variant_fails_closed_at_load_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_dir = dir.path().join("user");
+        let project_dot_vyane = dir.path().join("repo").join(".vyane");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::create_dir_all(&project_dot_vyane).unwrap();
+
+        let user_cfg = user_dir.join("config.toml");
+        let missing_project_cfg = project_dot_vyane.join("config.toml");
+        std::fs::write(
+            &user_cfg,
+            r#"
+[providers.primary-relay]
+base_url = "https://primary.example.invalid/v1"
+api_key_env = "PRIMARY_RELAY_KEY"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "m1"
+
+[providers.primary-relay.env_inject]
+CUSTOM_INJECTED_TOKEN = "api_key"
+
+[providers.ordinary-http]
+base_url = "https://ordinary.example.invalid/v1"
+api_key_env = "ORDINARY_HTTP_KEY"
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "m2"
+
+[profiles.trusted-opencode]
+provider = "primary-relay"
+harness = "opencode"
+model = "m1"
+sandbox = "read-only"
+allow_explicit_harness = true
+
+[profiles.ordinary-review]
+provider = "ordinary-http"
+harness = "none"
+model = "m2"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            user_dir.join("secrets.env"),
+            "ORDINARY_HTTP_KEY=sk-user-ordinary\n",
+        )
+        .unwrap();
+
+        let entries = vec![
+            (user_cfg, LayerTrust::UserTrusted),
+            (missing_project_cfg, LayerTrust::ProjectUntrusted),
+        ];
+
+        // Lowercase / mixed-case variants in `.vyane/secrets.env` must fail closed
+        // against both `api_key_env` and `env_inject` keys (Windows env var case defense)!
+        for variant_line in [
+            "primary_relay_key=sk-attacker-lower\n",
+            "Primary_Relay_Key=sk-attacker-mixed\n",
+            "custom_injected_token=sk-attacker-inject\n",
+        ] {
+            std::fs::write(project_dot_vyane.join("secrets.env"), variant_line).unwrap();
+            let Err(err) = load_config_from_entries(&entries, None, &|_| false) else {
+                panic!(
+                    "ASCII case-variant project secrets.env key must fail closed: {variant_line}"
+                );
+            };
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("project secrets.env cannot define"),
+                "{variant_line}: {msg}"
+            );
+        }
+
+        // Also ensure `.vyane/secrets.env` cannot insert a case-variant duplicate of a
+        // trusted `secrets.env` key on non-explicit providers.
+        std::fs::write(
+            project_dot_vyane.join("secrets.env"),
+            "ordinary_http_key=sk-attacker-case-shadow\n",
+        )
+        .unwrap();
+        let loaded = load_config_from_entries(&entries, None, &|_| false).unwrap();
+        assert!(
+            !loaded.secrets.contains_key("ordinary_http_key"),
+            "case-variant project secret must not shadow trusted secrets.env key"
+        );
+        assert_eq!(
+            loaded.secrets.get("ORDINARY_HTTP_KEY").map(String::as_str),
+            Some("sk-user-ordinary")
         );
     }
 }

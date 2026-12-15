@@ -3425,25 +3425,32 @@ async fn run_broadcast(config_path: Option<PathBuf>, mut args: BroadcastArgs) ->
             return Ok(ExitCode::from(2));
         }
     };
-    // Same config-phase exit-code contract as `run_dispatch`.
+    let json = args.json;
+    let compare = args.compare;
+    let effort = args.effort;
+    let raw_targets = args.targets.clone();
+    // Same config-phase exit-code contract as `run_dispatch`: validate every
+    // target and its monotonic sandbox ceiling before constructing a runtime
+    // or spawning any child process.
     let phase = precheck_rules_manifest(rules_request.as_ref())
         .and_then(|()| load_config(config_path.as_deref()))
         .and_then(|loaded| {
-            let targets = split_targets(&args.targets)?;
-            if args.compare && targets.len() > vyane_service::MAX_BROADCAST_COMPARE_TARGETS {
+            let targets = split_targets(&raw_targets)?;
+            if compare && targets.len() > vyane_service::MAX_BROADCAST_COMPARE_TARGETS {
                 return Err(anyhow::Error::from(vyane_service::BroadcastCompareLimit));
             }
+            let task = task_from_broadcast(task_text, args)?;
+            vyane_service::validate_user_routing_labels(&task.labels)?;
             let mut chains = Vec::with_capacity(targets.len());
             for target in &targets {
-                let mut chain = resolve_target_chain(&loaded, target)?;
-                if let Some(effort) = args.effort {
-                    vyane_service::override_chain_effort(&mut chain, effort);
-                }
+                let chain = vyane_service::resolve_and_adjudicate_broadcast_target(
+                    &loaded, target, &task, effort,
+                )??;
                 chains.push(chain);
             }
-            Ok((loaded, targets, chains))
+            Ok((loaded, targets, chains, task))
         });
-    let (loaded, targets, chains) = match phase {
+    let (loaded, targets, chains, mut task) = match phase {
         Ok(value) => value,
         Err(error) => {
             eprintln!(
@@ -3453,10 +3460,6 @@ async fn run_broadcast(config_path: Option<PathBuf>, mut args: BroadcastArgs) ->
             return Ok(ExitCode::from(2));
         }
     };
-    let json = args.json;
-    let compare = args.compare;
-    let mut task = task_from_broadcast(task_text, args)?;
-    vyane_service::validate_user_routing_labels(&task.labels)?;
     let runtime = if let Some((manifest_path, explicit_target)) = rules_request {
         let rules_target = explicit_target.as_deref().unwrap_or(DEFAULT_RULES_TARGET);
         let rules_config = vyane_service::ServiceRulesConfig::new(&manifest_path, rules_target);

@@ -1009,4 +1009,47 @@ mod tests {
         let leg_text = format!("{leg:#}");
         assert!(leg_text.contains("empty base_url"), "{leg_text}");
     }
+
+    #[test]
+    fn s1_remote_boundary_rejects_harness_override_on_provider_model_selector() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+            [providers.custom-relay]
+            base_url = "https://relay.example.invalid/v1"
+            auth_style = "bearer"
+            protocol = "openai_chat"
+            default_model = "safe-model"
+            "#,
+        )
+        .unwrap();
+        let loaded = crate::config::load_config(Some(&cfg_path)).unwrap();
+        for selector in ["custom-relay/safe-model", "target:custom-relay/safe-model"] {
+            for harness_override in ["codex-cli", "claude-code", "none"] {
+                let err = resolve_dispatch_chain(
+                    &loaded,
+                    selector,
+                    &RequestTargetOverrides {
+                        harness: Some(harness_override.into()),
+                        model: None,
+                    },
+                )
+                .expect_err("RemoteBoundary must reject harness override on provider/model");
+                assert_eq!(
+                    err.downcast_ref::<VyaneError>().map(|e| e.kind),
+                    Some(ErrorKind::Unsupported),
+                    "{selector} + {harness_override}: {err:#}"
+                );
+                let msg = format!("{err:#}");
+                assert!(
+                    msg.contains(
+                        "overriding harness on a provider/model selector is not permitted"
+                    ),
+                    "{selector} + {harness_override}: {msg}"
+                );
+            }
+        }
+    }
 }

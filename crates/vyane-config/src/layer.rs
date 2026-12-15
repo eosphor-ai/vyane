@@ -259,7 +259,9 @@ impl ConfigLayers {
                         .as_deref()
                         .map(str::trim)
                         .filter(|value| !value.is_empty())
-                        && project_secrets.contains_key(api_key_env)
+                        && project_secrets
+                            .keys()
+                            .any(|key| key.eq_ignore_ascii_case(api_key_env))
                     {
                         return Err(VyaneError::new(
                             ErrorKind::Config,
@@ -270,7 +272,10 @@ impl ConfigLayers {
                         ));
                     }
                     for injected_var in provider.env_inject.keys() {
-                        if project_secrets.contains_key(injected_var) {
+                        if project_secrets
+                            .keys()
+                            .any(|key| key.eq_ignore_ascii_case(injected_var))
+                        {
                             return Err(VyaneError::new(
                                 ErrorKind::Config,
                                 format!(
