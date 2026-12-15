@@ -691,9 +691,15 @@ pub(crate) mod probes {
         assert!(!sid.registered()?);
         Ok(())
     }
-    pub(crate) fn poisoned(path: &Path, sid: &Sid, extra: &str) -> io::Result<()> {
+    /// The read-only directory ACL with one defect: an extra principal, or
+    /// (`"inherit"`) an unprotected DACL that merges the parent's ACEs.
+    pub(crate) fn poisoned(sid: &Sid, extra: &str) -> io::Result<Acl> {
         let sddl = Acl::filesystem(sid, false, true)?.canonical()?;
-        Acl::parse(&sddl.replace("S:", &format!("(A;OICI;FA;;;{extra})S:")))?.mkdir(path)
+        assert!(sddl.starts_with("D:P("));
+        Acl::parse(&match extra {
+            "inherit" => sddl.replacen("D:P(", "D:(", 1),
+            _ => sddl.replace("S:", &format!("(A;OICI;FA;;;{extra})S:")),
+        })
     }
     pub(crate) fn descriptor(path: &Path) -> io::Result<String> {
         let mut ptr = null_mut();

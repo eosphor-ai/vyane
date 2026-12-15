@@ -63,21 +63,79 @@ impl Drop for Fixture {
     }
 }
 
+const ACL_REJECTED: &str = "unexpected sandbox owner, protected DACL or integrity label";
+
+fn refused(result: io::Result<Child>) -> io::Error {
+    match result {
+        Ok(_) => panic!("launch must be refused"),
+        Err(e) => e,
+    }
+}
+
 #[test]
 fn registration_and_login_checks_are_read_only() -> io::Result<()> {
     let f = Fixture::new()?;
     let status = inspect(&f.path, &f.name)?;
     assert!(!status.available() && !status.registered);
-    for mode in [Sandbox::ReadOnly, Sandbox::Write, Sandbox::Full] {
-        assert!(f.launch(mode).is_err());
+    // Only read-only reaches the (absent) root. Write and Full are refused
+    // before any lookup, not merely because the root does not exist yet.
+    assert_eq!(
+        refused(f.launch(Sandbox::ReadOnly)).kind(),
+        io::ErrorKind::NotFound
+    );
+    for mode in [Sandbox::Write, Sandbox::Full] {
+        assert_eq!(refused(f.launch(mode)).kind(), io::ErrorKind::Unsupported);
     }
     assert!(!f.path.exists() && !Sid::derive(&f.name)?.registered()?);
     f.init()?;
     assert!(inspect(&f.path, &f.name)?.backup_exclusions);
-    assert!(f.launch(Sandbox::ReadOnly).is_err());
+    assert_eq!(
+        refused(f.launch(Sandbox::ReadOnly)).to_string(),
+        "sandbox requires login or maintenance"
+    );
     assert_eq!(fs::read_dir(f.path.join("slots"))?.count(), 0);
     fs::remove_file(f.path.join(".kopiaignore"))?;
     assert!(!inspect(&f.path, &f.name)?.backup_exclusions);
+    Ok(())
+}
+
+#[test]
+fn ready_root_still_refuses_write_and_full() -> io::Result<()> {
+    let f = Fixture::new()?;
+    f.init()?;
+    File::create(f.path.join("home/authstore.enc"))?;
+    let status = inspect(&f.path, &f.name)?;
+    assert!(status.available() && status.backup_exclusions);
+    for mode in [Sandbox::Write, Sandbox::Full] {
+        assert_eq!(refused(f.launch(mode)).kind(), io::ErrorKind::Unsupported);
+    }
+    // Refused before a slot, run directory or staged image is touched.
+    assert_eq!(fs::read_dir(f.path.join("slots"))?.count(), 0);
+    assert_eq!(fs::read_dir(f.path.join("work"))?.count(), 0);
+    assert_eq!(fs::read_dir(f.path.join("bin"))?.count(), 0);
+    Ok(())
+}
+
+/// A complete initialized layout under `path`, every ACL valid except where
+/// `poison` names a directory ("" for the root) and the ACL to use for it.
+fn layout(path: &Path, sid: &Sid, poison: Option<(&str, &Acl)>) -> io::Result<()> {
+    let ro_dir = Acl::filesystem(sid, false, true)?;
+    let ro_file = Acl::filesystem(sid, false, false)?;
+    let home = Acl::filesystem(sid, true, true)?;
+    fn acl<'a>(poison: Option<(&str, &'a Acl)>, dir: &str, valid: &'a Acl) -> &'a Acl {
+        match poison {
+            Some((target, bad)) if target == dir => bad,
+            _ => valid,
+        }
+    }
+    let acl = |dir, valid| acl(poison, dir, valid);
+    acl("", &ro_dir).mkdir(path)?;
+    policy::write_ignore(ro_file.create(&path.join(".kopiaignore"))?)?;
+    for dir in ["bin", "work", "slots"] {
+        acl(dir, &ro_dir).mkdir(&path.join(dir))?;
+    }
+    acl("home", &home).mkdir(&path.join("home"))?;
+    ro_file.create(&path.join(MARKER))?.write_all(b"vyane\n")?;
     Ok(())
 }
 
@@ -87,17 +145,40 @@ fn refuses_unmarked_and_extra_principals_without_repair() -> io::Result<()> {
     f.init()?;
     fs::remove_file(f.path.join(MARKER))?;
     let before = descriptor(&f.path)?;
-    assert!(Root::open(&f.path, &f.name, true).is_err());
+    assert_eq!(
+        Root::open(&f.path, &f.name, true)
+            .err()
+            .expect("unmarked")
+            .kind(),
+        io::ErrorKind::NotFound
+    );
     assert_eq!(before, descriptor(&f.path)?);
     assert!(!f.path.join(MARKER).exists());
-    for extra in ["WD", "S-1-15-2-1"] {
-        let path = f.temp.path().join(extra);
-        let sid = Sid::derive(&f.name)?;
-        poisoned(&path, &sid, extra)?;
-        let before = descriptor(&path)?;
-        File::create(path.join(MARKER))?;
-        assert!(Root::open(&path, &f.name, true).is_err());
-        assert_eq!(before, descriptor(&path)?);
+
+    let sid = Sid::derive(&f.name)?;
+    // Control: the layout helper alone produces a root that opens, so each
+    // refusal below comes from the single poisoned ACL and nothing missing.
+    let control = f.temp.path().join("control");
+    layout(&control, &sid, None)?;
+    assert!(Root::open(&control, &f.name, true)?.is_some());
+
+    for (dir, extra) in [
+        ("", "WD"),
+        ("", "S-1-15-2-1"),
+        ("", "inherit"),
+        ("bin", "WD"),
+        ("work", "S-1-15-2-1"),
+    ] {
+        let path = f.temp.path().join(format!("{dir}-{extra}"));
+        layout(&path, &sid, Some((dir, &poisoned(&sid, extra)?)))?;
+        let target = path.join(dir);
+        let before = descriptor(&target)?;
+        let err = Root::open(&path, &f.name, true)
+            .err()
+            .unwrap_or_else(|| panic!("{dir:?} with {extra} must be refused"));
+        assert_eq!(err.kind(), io::ErrorKind::Other, "{dir:?} {extra}: {err}");
+        assert_eq!(err.to_string(), ACL_REJECTED, "{dir:?} {extra}");
+        assert_eq!(before, descriptor(&target)?);
     }
     Ok(())
 }
