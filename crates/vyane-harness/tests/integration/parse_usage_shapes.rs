@@ -101,7 +101,10 @@ async fn token_count_prefers_total_usage_over_last_usage() {
             r#"{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":12,"output_tokens":40,"reasoning_output_tokens":7,"total_tokens":140},"last_token_usage":{"input_tokens":8,"cached_input_tokens":4,"output_tokens":9,"reasoning_output_tokens":3,"total_tokens":17}}}}"#,
         ],
         "th-total",
-        usage(100, 40, 12),
+        Usage {
+            reasoning_tokens: Some(7),
+            ..usage(100, 40, 12)
+        },
     )
     .await;
 }
@@ -112,10 +115,13 @@ async fn token_count_reads_last_token_usage_when_total_is_absent() {
         "fake-codex-last-usage",
         &[
             r#"{"type":"thread.started","thread_id":"th-last"}"#,
-            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":8,"output_tokens":9,"cached_input_tokens":4}}}}"#,
+            r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":8,"output_tokens":9,"cached_input_tokens":4,"reasoning_output_tokens":0}}}}"#,
         ],
         "th-last",
-        usage(8, 9, 4),
+        Usage {
+            reasoning_tokens: Some(0),
+            ..usage(8, 9, 4)
+        },
     )
     .await;
 }

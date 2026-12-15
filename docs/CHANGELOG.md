@@ -369,6 +369,9 @@ This is a curated history, not a complete reconstruction of all development.
   without control characters (newline, tab and NUL included). A dispatch
   carries at most 128 labels. A label error names the label's position,
   not its text. MCP `session` and `labels` now have schema length limits.
+- `CodexCliHarness` now records `reasoning_output_tokens` from the selected
+  usage snapshot as `reasoning_tokens`. An explicit zero stays zero, a
+  missing count stays unknown, and `output_tokens` is unchanged.
 
 ### Missed in the 0.1.0 notes
 
