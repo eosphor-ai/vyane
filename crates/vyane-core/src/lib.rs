@@ -106,9 +106,12 @@ pub use run::{
 };
 pub use securefile::{
     IS_WINDOWS, LinkStat, OpenFlags, PRIVATE_DIR_MODE, PRIVATE_FILE_MODE, PinnedDirectory,
-    PrivateProblem, SecureFileError, SecureTarget, StatSnapshot, current_user_id, fsync_directory,
-    is_link_stat, make_private, make_private_fd, open_nofollow, owned_by_current_user,
-    pin_directory, private_problem, replace,
+    PinnedWorkspace, PrivateProblem, SecureFileError, SecureTarget, StatSnapshot,
+    TrustedWorkspaceGrant, WindowsBoundaryViolation, WindowsHandleBoundaryInfo,
+    classify_windows_directory_boundary, classify_windows_file_boundary, current_user_id,
+    fsync_directory, is_link_stat, make_private, make_private_fd, open_nofollow,
+    owned_by_current_user, pin_directory, pin_workspace_directory, private_problem, replace,
+    verify_regular_file_boundary,
 };
 pub use session::{
     NativeSessionBinding, NativeSessionDomain, NativeSessionState, NativeSessionTransition,

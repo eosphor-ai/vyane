@@ -1611,10 +1611,19 @@ fn select_cursor_version_name(names: &[String]) -> Option<&str> {
     }
 }
 
+const WINDOWS_FILE_ATTRIBUTE_HIDDEN: u32 = 0x0002;
+const WINDOWS_FILE_ATTRIBUTE_SYSTEM: u32 = 0x0004;
+const WINDOWS_FILE_ATTRIBUTE_DEVICE: u32 = 0x0040;
 const WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+const WINDOWS_SENSITIVE_DIR_BITS: u32 =
+    WINDOWS_FILE_ATTRIBUTE_HIDDEN | WINDOWS_FILE_ATTRIBUTE_SYSTEM | WINDOWS_FILE_ATTRIBUTE_DEVICE;
 
 const fn has_windows_reparse_bits(file_attributes: u32) -> bool {
     file_attributes & WINDOWS_FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+const fn has_windows_sensitive_dir_bits(file_attributes: u32) -> bool {
+    file_attributes & WINDOWS_SENSITIVE_DIR_BITS != 0
 }
 
 #[cfg(windows)]
@@ -1626,6 +1635,18 @@ fn has_windows_reparse_point(meta: &std::fs::Metadata) -> bool {
 #[cfg(not(windows))]
 fn has_windows_reparse_point(_meta: &std::fs::Metadata) -> bool {
     let _ = has_windows_reparse_bits(0);
+    false
+}
+
+#[cfg(windows)]
+fn has_windows_sensitive_dir_attributes(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    has_windows_sensitive_dir_bits(meta.file_attributes())
+}
+
+#[cfg(not(windows))]
+fn has_windows_sensitive_dir_attributes(_meta: &std::fs::Metadata) -> bool {
+    let _ = has_windows_sensitive_dir_bits(0);
     false
 }
 
@@ -1660,7 +1681,11 @@ fn is_regular_non_reparse_file(path: &Path) -> bool {
     if ft.is_symlink() || !ft.is_file() || ft.is_dir() || has_windows_reparse_point(&meta) {
         return false;
     }
-    crate::securefile::open_nofollow(path, crate::securefile::OpenFlags::RDONLY, 0).is_ok()
+    let Ok(file) = crate::securefile::open_nofollow(path, crate::securefile::OpenFlags::RDONLY, 0)
+    else {
+        return false;
+    };
+    crate::securefile::verify_regular_file_boundary(&file, Some(path)).is_ok()
 }
 
 fn is_real_non_reparse_dir(path: &Path) -> bool {
@@ -1668,7 +1693,10 @@ fn is_real_non_reparse_dir(path: &Path) -> bool {
         return false;
     };
     let ft = meta.file_type();
-    !ft.is_symlink() && ft.is_dir() && !has_windows_reparse_point(&meta)
+    !ft.is_symlink()
+        && ft.is_dir()
+        && !has_windows_reparse_point(&meta)
+        && !has_windows_sensitive_dir_attributes(&meta)
 }
 
 fn read_cursor_launcher_bytes(path: &Path) -> Option<Vec<u8>> {
@@ -1681,6 +1709,7 @@ fn read_cursor_launcher_bytes(path: &Path) -> Option<Vec<u8>> {
     }
     let file =
         crate::securefile::open_nofollow(path, crate::securefile::OpenFlags::RDONLY, 0).ok()?;
+    crate::securefile::verify_regular_file_boundary(&file, Some(path)).ok()?;
     let mut data = Vec::new();
     file.take((CURSOR_LAUNCHER_MAX_BYTES + 1) as u64)
         .read_to_end(&mut data)
@@ -3760,5 +3789,54 @@ mod tests {
         ]);
         let _ = fs::remove_dir(&junc_versions);
         assert!(res3.is_err(), "junction versions directory must be refused");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cursor_vendor_launcher_refuses_hardlinks_and_hidden_attributes() {
+        let tricky = r#"a" & echo PWNED | %PATH% ^"#;
+
+        // 1. Hardlinked `index.js` (nNumberOfLinks > 1) must be refused.
+        let dir1 = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_js = outside.path().join("outside-index.js");
+        fs::write(&outside_js, b"// hardlinked outside index").unwrap();
+        fs::write(dir1.path().join("cursor-agent.cmd"), SAMPLE_CURSOR_TOP_CMD).unwrap();
+        let (_node1, index1) = install_cursor_version(dir1.path(), "2026.12.04-3564be9");
+        fs::remove_file(&index1).unwrap();
+        fs::hard_link(&outside_js, &index1).unwrap();
+        let res1 = resolve_launch(&[
+            dir1.path()
+                .join("cursor-agent.cmd")
+                .to_string_lossy()
+                .into_owned(),
+            tricky.to_owned(),
+        ]);
+        assert!(
+            res1.is_err(),
+            "hardlinked index.js (nNumberOfLinks > 1) must be refused: {res1:?}"
+        );
+
+        // 2. Hidden `index.js` (FILE_ATTRIBUTE_HIDDEN) must be refused.
+        let dir2 = tempfile::tempdir().unwrap();
+        fs::write(dir2.path().join("cursor-agent.cmd"), SAMPLE_CURSOR_TOP_CMD).unwrap();
+        let (_node2, index2) = install_cursor_version(dir2.path(), "2026.12.04-3564be9");
+        let status = std::process::Command::new("attrib")
+            .arg("+H")
+            .arg(&index2)
+            .status()
+            .unwrap();
+        assert!(status.success(), "attrib +H failed");
+        let res2 = resolve_launch(&[
+            dir2.path()
+                .join("cursor-agent.cmd")
+                .to_string_lossy()
+                .into_owned(),
+            tricky.to_owned(),
+        ]);
+        assert!(
+            res2.is_err(),
+            "hidden index.js (FILE_ATTRIBUTE_HIDDEN) must be refused: {res2:?}"
+        );
     }
 }

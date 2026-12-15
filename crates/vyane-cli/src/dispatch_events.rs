@@ -134,7 +134,8 @@ struct ResultBody<'a> {
     /// Convenience copy of `target.provider`, so a reader of the final line
     /// does not need to descend into `target`.
     provider: &'a str,
-    /// Convenience copy of `target.model`.
+    /// Convenience copy of the effective model reported by the harness when
+    /// present and non-empty, otherwise `target.model`.
     model: &'a str,
     target: &'a Target,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -153,30 +154,43 @@ struct ResultBody<'a> {
     native_session_id: Option<&'a str>,
 }
 
+/// Resolve the top-level `model` convenience field of a terminal `result`
+/// event: prefer the harness-reported `effective_model` when present and
+/// non-empty, otherwise fall back to `target.model`.
+fn result_model(record: &vyane_core::RunRecord) -> &str {
+    record
+        .effective_model
+        .as_deref()
+        .filter(|model| !model.is_empty())
+        .unwrap_or(record.target.model.as_str())
+}
+
+fn result_body(outcome: &DispatchOutcome) -> ResultBody<'_> {
+    let record = &outcome.record;
+    ResultBody {
+        run_id: &record.run_id,
+        status: record.status,
+        provider: record.target.provider.as_str(),
+        model: result_model(record),
+        target: &record.target,
+        output: outcome.output.as_deref(),
+        usage: record.usage.as_ref(),
+        cost_usd: record.cost_usd,
+        error: record.error.as_deref(),
+        attempts: record.attempts.len(),
+        duration_ms: (record.finished_at - record.started_at).num_milliseconds(),
+        persistence: outcome.persistence,
+        native_session_id: outcome.native_session_id.as_deref(),
+    }
+}
+
 /// Emit the optional `usage` event followed by the terminal `result` event.
 pub(crate) fn emit_outcome(outcome: &DispatchOutcome) {
     let record = &outcome.record;
     if let Some(usage) = record.usage.as_ref() {
         emit("usage", usage);
     }
-    emit(
-        "result",
-        ResultBody {
-            run_id: &record.run_id,
-            status: record.status,
-            provider: record.target.provider.as_str(),
-            model: record.target.model.as_str(),
-            target: &record.target,
-            output: outcome.output.as_deref(),
-            usage: record.usage.as_ref(),
-            cost_usd: record.cost_usd,
-            error: record.error.as_deref(),
-            attempts: record.attempts.len(),
-            duration_ms: (record.finished_at - record.started_at).num_milliseconds(),
-            persistence: outcome.persistence,
-            native_session_id: outcome.native_session_id.as_deref(),
-        },
-    );
+    emit("result", result_body(outcome));
 }
 
 #[derive(Serialize)]
@@ -237,5 +251,94 @@ mod tests {
         assert_eq!(value["exit_code"], 2);
         assert_eq!(value["message"], "bad target");
         assert_eq!(value["error"], "bad target");
+    }
+
+    fn sample_outcome(target_model: &str, effective_model: Option<&str>) -> DispatchOutcome {
+        let now = chrono::Utc::now();
+        DispatchOutcome {
+            output: Some("ok".into()),
+            native_session_id: None,
+            persistence: DispatchPersistence {
+                ledger: vyane_kernel::PersistenceStep::Saved,
+                session: vyane_kernel::PersistenceStep::NotRequested,
+            },
+            record: vyane_core::RunRecord {
+                run_id: "0198c0de-0000-7000-8000-00000000b001".into(),
+                owner: "local".into(),
+                started_at: now,
+                finished_at: now,
+                task_digest: "0123456789abcdef".into(),
+                task_preview: None,
+                workdir: None,
+                sandbox: Sandbox::ReadOnly,
+                target: Target {
+                    provider: vyane_core::ProviderId::new("claude-code"),
+                    protocol: vyane_core::Protocol::AnthropicMessages,
+                    harness: Some(vyane_core::HarnessKind::ClaudeCode),
+                    model: vyane_core::ModelId::new(target_model),
+                },
+                transport: AdapterTransport::CliWrap,
+                attempts: Vec::new(),
+                status: vyane_core::RunStatus::Success,
+                usage: None,
+                cost_usd: None,
+                session_id: None,
+                output_chars: Some(2),
+                error: None,
+                effective_model: effective_model.map(str::to_owned),
+                labels: std::collections::BTreeMap::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn result_event_prefers_effective_model_and_falls_back_to_target_model() {
+        let harness_default = sample_outcome("", Some("resolved-model-v1"));
+        let envelope = Envelope {
+            schema: DISPATCH_EVENTS_SCHEMA,
+            kind: "result",
+            body: result_body(&harness_default),
+        };
+        let value: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&envelope).expect("serialize"))
+                .expect("json");
+        assert_eq!(value["schema"], DISPATCH_EVENTS_SCHEMA);
+        assert_eq!(value["type"], "result");
+        assert_eq!(value["model"], "resolved-model-v1");
+        assert_eq!(value["target"]["model"], "");
+
+        let explicit_with_effective = sample_outcome("requested-alias", Some("resolved-model-v2"));
+        let envelope = Envelope {
+            schema: DISPATCH_EVENTS_SCHEMA,
+            kind: "result",
+            body: result_body(&explicit_with_effective),
+        };
+        let value: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&envelope).expect("serialize"))
+                .expect("json");
+        assert_eq!(value["model"], "resolved-model-v2");
+        assert_eq!(value["target"]["model"], "requested-alias");
+
+        let explicit_without_effective = sample_outcome("requested-model", None);
+        let envelope = Envelope {
+            schema: DISPATCH_EVENTS_SCHEMA,
+            kind: "result",
+            body: result_body(&explicit_without_effective),
+        };
+        let value: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&envelope).expect("serialize"))
+                .expect("json");
+        assert_eq!(value["model"], "requested-model");
+
+        let empty_effective_falls_back = sample_outcome("requested-model", Some(""));
+        let envelope = Envelope {
+            schema: DISPATCH_EVENTS_SCHEMA,
+            kind: "result",
+            body: result_body(&empty_effective_falls_back),
+        };
+        let value: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&envelope).expect("serialize"))
+                .expect("json");
+        assert_eq!(value["model"], "requested-model");
     }
 }

@@ -707,6 +707,47 @@ impl TaskStore for SqliteTaskStore {
         )
     }
 
+    fn attach_interrupted_ledger_run_id(
+        &self,
+        owner: &str,
+        id: &str,
+        expected_revision: u64,
+        expected_executor_epoch: u64,
+        ledger_run_id: &str,
+    ) -> Result<TaskRecord> {
+        validate_text("owner", owner, 256)?;
+        validate_stored_text("ledger run id", ledger_run_id, 256)?;
+        let owner = owner.to_string();
+        let id = id.to_string();
+        let ledger_run_id = ledger_run_id.to_string();
+        self.engine.write(move |connection| {
+            let before = get_in_transaction(connection, &owner, &id)?
+                .ok_or_else(|| TaskStoreError::NotFound { id: id.clone() })?;
+            if before.state != TaskState::Interrupted {
+                return Err(TaskStoreError::InvalidState {
+                    id: before.id,
+                    operation: "attach interrupted ledger run id to",
+                    state: before.state,
+                });
+            }
+            ensure_cas(&before, expected_revision, expected_executor_epoch)?;
+            if before.ledger_run_id.as_deref() == Some(ledger_run_id.as_str()) {
+                return Ok(before);
+            }
+            if before.ledger_run_id.is_some() {
+                return Err(TaskStoreError::InvalidState {
+                    id: before.id,
+                    operation: "overwrite ledger run id on",
+                    state: before.state,
+                });
+            }
+            let mut after = before.clone();
+            after.ledger_run_id = Some(ledger_run_id);
+            update_snapshot(connection, &before, &after)?;
+            Ok(after)
+        })
+    }
+
     fn claim_expired(
         &self,
         owner: &str,
@@ -2006,10 +2047,10 @@ fn validate_stored_task(record: &TaskRecord) -> std::result::Result<(), String> 
 
     if matches!(
         record.state,
-        TaskState::Queued | TaskState::Running | TaskState::Cancelling | TaskState::Interrupted
+        TaskState::Queued | TaskState::Running | TaskState::Cancelling
     ) && record.ledger_run_id.is_some()
     {
-        return Err("non-settled task must not carry a ledger run id".into());
+        return Err("non-terminal task must not carry a ledger run id".into());
     }
     if record.lease.is_some() && !matches!(record.state, TaskState::Running | TaskState::Cancelling)
     {
@@ -2827,6 +2868,91 @@ mod tests {
         assert!(record.finished_at.is_some());
         assert_eq!(record.ledger_run_id.as_deref(), Some("run-gap"));
         assert!(record.failure_code.is_none());
+    }
+
+    #[test]
+    fn attach_interrupted_ledger_run_id_links_once_idempotently_and_rejects_other_states() {
+        let directory = crate::test_support::private_tempdir();
+        let path = directory.path().join("tasks.sqlite3");
+        let store = SqliteTaskStore::open(&path).expect("open task store");
+        let running = running_task(&store, "lost-link");
+
+        // Active (running) tasks refuse ledger_run_id attachment.
+        let err = store
+            .attach_interrupted_ledger_run_id(
+                "local",
+                &running.id,
+                running.revision,
+                running.executor_epoch,
+                "run-lost-1",
+            )
+            .expect_err("running task must reject interrupted ledger link");
+        assert!(matches!(
+            err,
+            TaskStoreError::InvalidState {
+                state: TaskState::Running,
+                ..
+            }
+        ));
+
+        let interrupted = store
+            .interrupt(
+                "local",
+                &running.id,
+                running.revision,
+                running.executor_epoch,
+                FailureCode::WorkerLost,
+                Utc::now(),
+            )
+            .expect("interrupt running task");
+        assert!(interrupted.ledger_run_id.is_none());
+
+        let linked = store
+            .attach_interrupted_ledger_run_id(
+                "local",
+                &interrupted.id,
+                interrupted.revision,
+                interrupted.executor_epoch,
+                "run-lost-1",
+            )
+            .expect("attach ledger run id to interrupted task");
+        assert_eq!(linked.ledger_run_id.as_deref(), Some("run-lost-1"));
+        assert_eq!(linked.revision, interrupted.revision);
+        assert_eq!(linked.finished_at, interrupted.finished_at);
+        assert_eq!(linked.updated_at, interrupted.updated_at);
+
+        // Repeat with the exact same ledger_run_id is idempotent.
+        let again = store
+            .attach_interrupted_ledger_run_id(
+                "local",
+                &linked.id,
+                linked.revision,
+                linked.executor_epoch,
+                "run-lost-1",
+            )
+            .expect("idempotent attach must succeed");
+        assert_eq!(again, linked);
+
+        // Overwriting with a different ledger_run_id is refused.
+        let overwrite = store
+            .attach_interrupted_ledger_run_id(
+                "local",
+                &linked.id,
+                linked.revision,
+                linked.executor_epoch,
+                "run-lost-other",
+            )
+            .expect_err("overwriting ledger run id must fail");
+        assert!(matches!(overwrite, TaskStoreError::InvalidState { .. }));
+
+        // Persisted row passes full validation on reopen.
+        drop(store);
+        let reopened = SqliteTaskStore::open(&path).expect("reopen task store");
+        let fetched = reopened
+            .get("local", "lost-link")
+            .expect("query task after reopen")
+            .expect("persisted task row");
+        assert_eq!(fetched, linked);
     }
 
     #[test]
