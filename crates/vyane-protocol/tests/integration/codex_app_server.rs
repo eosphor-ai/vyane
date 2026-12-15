@@ -4,6 +4,7 @@
 //! frames are fed back as bytes.
 
 use serde_json::{Value, json};
+use vyane_core::Usage;
 use vyane_protocol::codex_app_server::{
     ApprovalDecision, ApprovalKind, ApprovalRequest, CodexAppServerError, CodexAppServerSession,
     DecodedFrame, InitializeParams, ItemPhase, MAX_LINE_BYTES, MAX_PAYLOAD_BYTES,
@@ -1148,6 +1149,111 @@ fn unknown_notifications_decode_without_poisoning_the_session() {
             assert_eq!(thread_id, "thr-2");
         }
         other => panic!("expected thread started, got {other:?}"),
+    }
+}
+
+#[test]
+fn token_usage_notification_decodes_only_the_cumulative_counters() {
+    let mut session = ready_session();
+    let frame = one(
+        &mut session,
+        json!({
+            "method": "thread/tokenUsage/updated",
+            "params": {
+                "threadId": "thread-1",
+                "turnId": "turn-1",
+                "unrelated": CANARY,
+                "tokenUsage": {
+                    "total": {
+                        "inputTokens": 40,
+                        "outputTokens": 10,
+                        "reasoningOutputTokens": 0,
+                        "cachedInputTokens": 7,
+                        "totalTokens": 50,
+                        "cacheWriteInputTokens": 4
+                    },
+                    "last": {
+                        "inputTokens": 3,
+                        "outputTokens": 4,
+                        "cachedInputTokens": 0,
+                        "reasoningOutputTokens": 1,
+                        "totalTokens": 7
+                    },
+                    "modelContextWindow": 4096
+                }
+            }
+        }),
+    );
+    assert_no_canary(&format!("{frame:?}"));
+    assert_eq!(
+        frame,
+        DecodedFrame::Notice(ServerNotice::TokenUsage {
+            thread_id: "thread-1".into(),
+            turn_id: "turn-1".into(),
+            total: Usage {
+                input_tokens: 40,
+                output_tokens: 10,
+                reasoning_tokens: Some(0),
+                cached_input_tokens: Some(7),
+            }
+        })
+    );
+}
+
+#[test]
+fn token_usage_notification_keeps_unusable_counts_unknown() {
+    let mut session = ready_session();
+    let frame = one(
+        &mut session,
+        json!({
+            "method": "thread/tokenUsage/updated",
+            "params": {
+                "threadId": "thread-1", "turnId": "turn-1",
+                "tokenUsage": { "total": {
+                    "inputTokens": 3,
+                    "outputTokens": 0,
+                    "cachedInputTokens": 4,
+                    "reasoningOutputTokens": -1
+                }}
+            }
+        }),
+    );
+    assert_eq!(
+        frame,
+        DecodedFrame::Notice(ServerNotice::TokenUsage {
+            thread_id: "thread-1".into(),
+            turn_id: "turn-1".into(),
+            total: Usage {
+                input_tokens: 3,
+                output_tokens: 0,
+                reasoning_tokens: None,
+                cached_input_tokens: None,
+            }
+        })
+    );
+    for bad in [
+        json!({"inputTokens": -1, "outputTokens": 1}),
+        json!({"inputTokens": 1, "outputTokens": "1"}),
+        json!({"inputTokens": 1}),
+    ] {
+        assert_eq!(
+            one(
+                &mut session,
+                json!({
+                    "method": "thread/tokenUsage/updated",
+                    "params": {
+                        "threadId": "thread-1", "turnId": "turn-1",
+                        "tokenUsage": {
+                            "last": {"inputTokens": 1, "outputTokens": 1},
+                            "total": bad
+                        }
+                    }
+                }),
+            ),
+            DecodedFrame::Notice(ServerNotice::Unknown {
+                method: "thread/tokenUsage/updated".into(),
+            })
+        );
     }
 }
 

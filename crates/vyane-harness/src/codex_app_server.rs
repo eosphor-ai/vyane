@@ -54,6 +54,10 @@
 //! [`MAX_ANSWER_BYTES`]. The child's stderr is drained and discarded so it can
 //! never block the child or leak into an error message.
 //!
+//! Usage: the first successful turn on a new thread counts positive deltas
+//! between matching cumulative snapshots before completion. Resumed threads
+//! report unknown usage because their totals may already contain prior turns.
+//!
 //! This adapter is constructed explicitly. It does not join the default
 //! auto, failover, or broadcast pools, and it does not change
 //! [`crate::CodexCliHarness`]. Pinned workdirs, spawn authorities, and
@@ -71,6 +75,7 @@ use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use vyane_core::Usage;
 use vyane_core::error::{ErrorKind, Result, VyaneError};
 use vyane_core::target::HarnessKind;
 use vyane_core::traits::{
@@ -80,8 +85,8 @@ use vyane_core::traits::{
 use vyane_protocol::codex_app_server::{
     ApprovalDecision, ApprovalRequest, CodexAppServerError, CodexAppServerSession, DecodedFrame,
     InitializeParams, ItemPhase, PlanStepStatus, PlanUpdate, RpcId, ServerNotice,
-    ThreadResumeParams, ThreadStartParams, ToolCall, TurnInterruptParams, TurnStartParams,
-    TurnStatus,
+    ThreadResumeParams, ThreadStartParams, ToolCall, TurnFinished, TurnInterruptParams,
+    TurnStartParams, TurnStatus,
 };
 
 use crate::codex_cli::{
@@ -266,8 +271,8 @@ impl CodexAppServerHarness {
                 result = prepare => result.map_err(Stop::Failed),
             }
         };
-        let thread_id = match prepared {
-            Ok(thread_id) => thread_id,
+        let thread = match prepared {
+            Ok(thread) => thread,
             Err(stop) => {
                 // A half-finished handshake or thread request leaves the
                 // stream in an unknown state; never reuse it.
@@ -284,16 +289,17 @@ impl CodexAppServerHarness {
         };
         let turn = TurnDriver {
             conn,
-            thread_id: &thread_id,
+            thread_id: &thread.id,
+            fresh_thread: thread.fresh,
             approval: self.approval.as_ref(),
             interrupt_grace: self.interrupt_grace,
             on_event,
         };
         match turn.run(&job.prompt, &cancel, deadline).await {
-            Ok(text) => Ok(HarnessOutcome {
+            Ok((text, usage)) => Ok(HarnessOutcome {
                 text,
-                native_session_id: Some(thread_id),
-                usage: None,
+                native_session_id: Some(thread.id),
+                usage,
                 model: None,
                 exit_code: 0,
                 duration: started.elapsed(),
@@ -313,7 +319,7 @@ impl CodexAppServerHarness {
         launch: &LaunchSpec,
         job: &HarnessJob,
         cancel: &CancellationToken,
-    ) -> Result<String> {
+    ) -> Result<OpenedThread> {
         let reusable = slot
             .as_mut()
             .is_some_and(|conn| conn.launch_key == launch.key && conn.is_alive());
@@ -661,12 +667,15 @@ impl Connection {
         self.send(line).await
     }
 
-    async fn open_thread(&mut self, job: &HarnessJob) -> Result<String> {
+    async fn open_thread(&mut self, job: &HarnessJob) -> Result<OpenedThread> {
         let resume = job.resume.as_deref().filter(|id| !id.is_empty());
         if let Some(thread_id) = resume
             && self.threads.contains(thread_id)
         {
-            return Ok(thread_id.to_string());
+            return Ok(OpenedThread {
+                id: thread_id.to_string(),
+                fresh: false,
+            });
         }
         let model = Some(job.model.as_str()).filter(|model| !model.is_empty());
         let cwd = job
@@ -692,8 +701,11 @@ impl Connection {
         loop {
             match self.next_frame().await? {
                 DecodedFrame::ThreadReady(ready) if ready.id == id => {
-                    self.threads.insert(ready.thread_id.clone());
-                    return Ok(ready.thread_id);
+                    let first_seen = self.threads.insert(ready.thread_id.clone());
+                    return Ok(OpenedThread {
+                        id: ready.thread_id,
+                        fresh: first_seen && !ready.resumed,
+                    });
                 }
                 DecodedFrame::RpcError(failure) if failure.id == id => {
                     let method = if resume.is_some() {
@@ -719,6 +731,11 @@ impl Connection {
             .map_err(codec_error)?;
         self.send(line).await
     }
+}
+
+struct OpenedThread {
+    id: String,
+    fresh: bool,
 }
 
 /// Id of an outbound request line built by the codec.
@@ -754,6 +771,7 @@ impl InterruptReason {
 struct TurnDriver<'a> {
     conn: &'a mut Connection,
     thread_id: &'a str,
+    fresh_thread: bool,
     approval: Option<&'a CodexApprovalHandler>,
     interrupt_grace: Duration,
     on_event: &'a mut (dyn FnMut(HarnessStreamEvent) + Send + Sync),
@@ -765,7 +783,7 @@ impl TurnDriver<'_> {
         prompt: &str,
         cancel: &CancellationToken,
         deadline: Option<tokio::time::Instant>,
-    ) -> std::result::Result<String, TurnError> {
+    ) -> std::result::Result<(String, Option<Usage>), TurnError> {
         let line = self
             .conn
             .session
@@ -779,6 +797,8 @@ impl TurnDriver<'_> {
 
         let mut answer = Answer::default();
         let mut turn_id: Option<String> = None;
+        let mut accepted_turn_id: Option<String> = None;
+        let mut usage: Option<(String, TurnUsage)> = None;
         let mut interrupt: Option<InterruptReason> = None;
         let mut interrupt_sent = false;
         let mut interrupt_deadline: Option<tokio::time::Instant> = None;
@@ -818,6 +838,7 @@ impl TurnDriver<'_> {
             };
             match frame {
                 DecodedFrame::TurnAccepted(accepted) if accepted.id == start_id => {
+                    accepted_turn_id = Some(accepted.turn_id.clone());
                     turn_id.get_or_insert(accepted.turn_id);
                 }
                 DecodedFrame::RpcError(failure) if failure.id == start_id => {
@@ -835,11 +856,41 @@ impl TurnDriver<'_> {
                         .map_err(|error| TurnError::Fatal(codec_error(error)))?;
                     self.conn.send(line).await.map_err(TurnError::Fatal)?;
                 }
+                DecodedFrame::Notice(ServerNotice::TokenUsage {
+                    thread_id,
+                    turn_id: reported_turn_id,
+                    total,
+                }) => {
+                    // A turn/started notification can arrive before the RPC
+                    // reply. Accumulate provisionally and confirm the turn
+                    // against both the reply and completion below.
+                    if self.fresh_thread
+                        && thread_id == self.thread_id
+                        && accepted_turn_id.as_ref().or(turn_id.as_ref()) == Some(&reported_turn_id)
+                    {
+                        match &mut usage {
+                            Some((turn, usage)) if *turn == reported_turn_id => usage.add(total),
+                            _ => usage = Some((reported_turn_id, TurnUsage::new(total))),
+                        }
+                    }
+                }
                 DecodedFrame::Notice(notice) => {
                     if let Some(finished) =
                         self.notice(notice, &mut turn_id, &mut answer, &mut error_notice)
                     {
-                        return finish(finished, interrupt, answer, error_notice);
+                        let usage = usage
+                            .filter(|(reported, _)| {
+                                *reported == finished.turn_id
+                                    && accepted_turn_id.as_ref() == Some(reported)
+                            })
+                            .map(|(_, usage)| usage.into_usage());
+                        return finish(
+                            (finished.status, finished.message),
+                            interrupt,
+                            answer,
+                            error_notice,
+                        )
+                        .map(|text| (text, usage));
                     }
                 }
                 // Interrupt acknowledgements, interrupt errors, and replies to
@@ -865,7 +916,7 @@ impl TurnDriver<'_> {
         turn_id: &mut Option<String>,
         answer: &mut Answer,
         error_notice: &mut Option<String>,
-    ) -> Option<(TurnStatus, Option<String>)> {
+    ) -> Option<TurnFinished> {
         let active = self.thread_id;
         let ours = |thread: &str, turn: &str, known: &Option<String>| {
             thread == active && known.as_deref().is_none_or(|known| known == turn)
@@ -930,14 +981,80 @@ impl TurnDriver<'_> {
                         .as_deref()
                         .is_none_or(|known| known == finished.turn_id) =>
             {
-                return Some((finished.status, finished.message));
+                return Some(finished);
             }
-            // Auxiliary notifications this codec does not model (usage, rate
-            // limits, heartbeats) are ignored; they never end a healthy child.
+            // Unmodelled auxiliary notifications (rate limits, heartbeats)
+            // are ignored; they never end a healthy child.
             ServerNotice::Unknown { .. } => {}
             _ => {}
         }
         None
+    }
+}
+
+/// Counters are cumulative, not per notification. As in Codex's JSONL exec
+/// output, compaction can reset the counters: keep work already counted,
+/// then count any positive deltas from the new baseline.
+struct TurnUsage {
+    last: Usage,
+    total: Usage,
+}
+
+impl TurnUsage {
+    fn new(snapshot: Usage) -> Self {
+        Self {
+            last: snapshot,
+            total: snapshot,
+        }
+    }
+
+    fn add(&mut self, next: Usage) {
+        fn add_delta(total: u64, last: u64, next: u64) -> u64 {
+            total.saturating_add(next.saturating_sub(last))
+        }
+
+        fn add_optional(total: Option<u64>, last: Option<u64>, next: Option<u64>) -> Option<u64> {
+            // A missing detail is not zero. Do not guess a complete total
+            // across a gap where this counter could have reset.
+            Some(add_delta(total?, last?, next?))
+        }
+
+        self.total = Usage {
+            input_tokens: add_delta(
+                self.total.input_tokens,
+                self.last.input_tokens,
+                next.input_tokens,
+            ),
+            output_tokens: add_delta(
+                self.total.output_tokens,
+                self.last.output_tokens,
+                next.output_tokens,
+            ),
+            reasoning_tokens: add_optional(
+                self.total.reasoning_tokens,
+                self.last.reasoning_tokens,
+                next.reasoning_tokens,
+            ),
+            cached_input_tokens: add_optional(
+                self.total.cached_input_tokens,
+                self.last.cached_input_tokens,
+                next.cached_input_tokens,
+            ),
+        };
+        self.last = next;
+    }
+
+    fn into_usage(mut self) -> Usage {
+        // The raw totals already include their respective detail counts.
+        self.total.reasoning_tokens = self
+            .total
+            .reasoning_tokens
+            .filter(|&n| n <= self.total.output_tokens);
+        self.total.cached_input_tokens = self
+            .total
+            .cached_input_tokens
+            .filter(|&n| n <= self.total.input_tokens);
+        self.total
     }
 }
 

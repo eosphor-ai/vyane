@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use serde_json::{Map, Value, json};
+use vyane_core::Usage;
 use vyane_core::text::{redact_credentials, truncate_utf8};
 
 /// JSON-RPC version written on every outbound frame.
@@ -63,6 +64,7 @@ pub const METHOD_INITIALIZED: &str = "initialized";
 pub const METHOD_THREAD_START: &str = "thread/start";
 pub const METHOD_THREAD_RESUME: &str = "thread/resume";
 pub const METHOD_THREAD_STARTED: &str = "thread/started";
+pub const METHOD_THREAD_TOKEN_USAGE: &str = "thread/tokenUsage/updated";
 pub const METHOD_TURN_START: &str = "turn/start";
 pub const METHOD_TURN_STEER: &str = "turn/steer";
 pub const METHOD_TURN_INTERRUPT: &str = "turn/interrupt";
@@ -351,6 +353,13 @@ pub enum DecodedFrame {
 pub enum ServerNotice {
     ThreadStarted {
         thread_id: String,
+    },
+    /// Cumulative usage of this thread, reported during the named turn. The
+    /// per-request `last` breakdown is not the total for a turn.
+    TokenUsage {
+        thread_id: String,
+        turn_id: String,
+        total: Usage,
     },
     TurnStarted {
         thread_id: String,
@@ -736,6 +745,15 @@ impl CodexAppServerSession {
         }
         if has_id {
             return Err(CodexAppServerError::UnknownMethod);
+        }
+        // Missing or older usage fields must not turn an otherwise healthy
+        // session into a protocol failure. Keep the existing Unknown behavior
+        // for a notification that does not carry usable telemetry.
+        if method == METHOD_THREAD_TOKEN_USAGE
+            && let Some(notice) = params_of(message).ok().and_then(token_usage_notice)
+        {
+            self.ensure_ready()?;
+            return Ok(DecodedFrame::Notice(notice));
         }
         self.unknown_notification(method)
     }
@@ -1141,6 +1159,29 @@ fn turn_finished(params: &JsonMap) -> Result<TurnFinished, CodexAppServerError> 
         turn_id,
         status,
         message,
+    })
+}
+
+fn token_usage_notice(params: &JsonMap) -> Option<ServerNotice> {
+    let total = params.get("tokenUsage")?.get("total")?.as_object()?;
+    let input_tokens = total.get("inputTokens")?.as_u64()?;
+    let output_tokens = total.get("outputTokens")?.as_u64()?;
+    Some(ServerNotice::TokenUsage {
+        thread_id: required_id(params, "threadId").ok()?,
+        turn_id: required_id(params, "turnId").ok()?,
+        total: Usage {
+            input_tokens,
+            output_tokens,
+            // Both details are subsets of their respective raw counters.
+            reasoning_tokens: total
+                .get("reasoningOutputTokens")
+                .and_then(Value::as_u64)
+                .filter(|&n| n <= output_tokens),
+            cached_input_tokens: total
+                .get("cachedInputTokens")
+                .and_then(Value::as_u64)
+                .filter(|&n| n <= input_tokens),
+        },
     })
 }
 

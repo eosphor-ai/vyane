@@ -16,6 +16,10 @@
 //! * `EXIT`: exit with code 3.
 //! * `FAIL`: finish the turn with status `failed`.
 //! * `NOISY`: send unmodelled auxiliary notifications, then a full turn.
+//! * `USAGE`, `USAGE ZERO`, `USAGE ABSENT`: emit usage fixtures before completion.
+//! * `USAGE EARLY`: emit a usage snapshot between turn/started and the reply.
+//! * `USAGE UNCONFIRMED`: finish without acknowledging the turn.
+//! * `USAGE RESET`: lower cumulative counts, then continue counting.
 //! * anything else: stream a full turn and echo the prompt.
 
 #![allow(clippy::unwrap_used, clippy::print_stdout, clippy::print_stderr)]
@@ -29,6 +33,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
+use vyane_core::Usage;
 use vyane_core::env::EnvPolicy;
 use vyane_core::error::{ErrorKind, VyaneError};
 use vyane_core::proc::pid_running;
@@ -95,6 +100,18 @@ impl Fake {
         );
     }
 
+    fn usage(&mut self, thread: &str, turn: &str, total: Value) {
+        self.notify(
+            "thread/tokenUsage/updated",
+            json!({"threadId": thread, "turnId": turn, "tokenUsage": {
+                "total": total,
+                "last": {"inputTokens": 1, "outputTokens": 2, "cachedInputTokens": 1,
+                         "reasoningOutputTokens": 1, "totalTokens": 3},
+                "modelContextWindow": 4096
+            }}),
+        );
+    }
+
     fn full_turn(&mut self, thread: &str, turn: &str, prompt: &str) {
         self.notify(
             "turn/plan/updated",
@@ -148,6 +165,25 @@ impl Fake {
         if prompt == "EXIT" {
             std::process::exit(3);
         }
+        if matches!(prompt.as_str(), "USAGE EARLY" | "USAGE UNCONFIRMED") {
+            self.notify(
+                "turn/started",
+                json!({ "threadId": thread, "turn": { "id": turn, "status": "inProgress" } }),
+            );
+            self.usage(
+                &thread,
+                &turn,
+                json!({
+                    "inputTokens": 5, "outputTokens": 2, "reasoningOutputTokens": 1
+                }),
+            );
+            let reply = json!({ "turn": { "id": turn, "status": "inProgress" } });
+            if prompt == "USAGE EARLY" {
+                self.reply(id, reply);
+            }
+            self.full_turn(&thread, &turn, &prompt);
+            return;
+        }
         self.reply(
             id,
             json!({ "turn": { "id": turn, "status": "inProgress" } }),
@@ -171,6 +207,67 @@ impl Fake {
             self.awaiting_approval = Some((thread, turn));
         } else if prompt == "FAIL" {
             self.complete(&thread, &turn, "failed");
+        } else if prompt.starts_with("USAGE") {
+            let latest = match prompt.as_str() {
+                "USAGE ZERO" => json!({
+                    "inputTokens": 0, "outputTokens": 0, "cachedInputTokens": 0,
+                    "reasoningOutputTokens": 0, "totalTokens": 0
+                }),
+                "USAGE ABSENT" => json!({"inputTokens": 100, "outputTokens": 40}),
+                _ => json!({
+                    "inputTokens": 100, "outputTokens": 40, "cachedInputTokens": 12,
+                    "reasoningOutputTokens": 7, "totalTokens": 140
+                }),
+            };
+            if prompt != "USAGE ZERO" {
+                self.usage(
+                    &thread,
+                    &turn,
+                    json!({
+                        "inputTokens": 10, "outputTokens": 4, "cachedInputTokens": 2,
+                        "reasoningOutputTokens": 1
+                    }),
+                );
+                self.usage(&thread, &turn, latest.clone());
+            }
+            self.usage(&thread, &turn, latest);
+            if prompt == "USAGE RESET" {
+                for (input, output, cache, reasoning) in
+                    [(3, 2, 1, 0), (23, 10, 5, 2), (23, 10, 5, 2)]
+                {
+                    self.usage(
+                        &thread,
+                        &turn,
+                        json!({
+                            "inputTokens":input, "outputTokens":output,
+                            "cachedInputTokens":cache, "reasoningOutputTokens":reasoning
+                        }),
+                    );
+                }
+            }
+            self.usage(
+                "different-thread",
+                &turn,
+                json!({"inputTokens":300,"outputTokens":400}),
+            );
+            self.usage(
+                &thread,
+                "previous-turn",
+                json!({"inputTokens":500,"outputTokens":600}),
+            );
+            self.usage(
+                &thread,
+                &turn,
+                json!({"inputTokens":1000,"outputTokens":"2000"}),
+            );
+            self.full_turn(&thread, &turn, &prompt);
+            // This arrives after settlement. A later fresh job must not
+            // inherit it even though the resident child is reused.
+            self.usage(
+                &thread,
+                &turn,
+                json!({"inputTokens":9000,"outputTokens":9000}),
+            );
         } else if prompt == "NOISY" {
             self.notify(
                 "thread/tokenUsage/updated",
@@ -433,6 +530,115 @@ async fn multi_turn_reuses_one_child_and_threads() {
     assert_eq!(pid_in(&fourth.text), pid);
     harness.shutdown().await.unwrap();
     assert!(harness.server_pid().await.is_none());
+}
+
+async fn usage_reported_only_for_this_fresh_thread_and_turn() {
+    let harness = fake_harness(&[]);
+    let first = harness
+        .run(job("USAGE"), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(first.native_session_id.as_deref(), Some("thr-1"));
+    assert_eq!(
+        first.usage,
+        Some(Usage {
+            input_tokens: 100,
+            output_tokens: 40,
+            reasoning_tokens: Some(7),
+            cached_input_tokens: Some(12),
+        })
+    );
+    let continued = harness
+        .run(resumed("USAGE", "thr-1"), CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(continued.usage.is_none());
+    assert_eq!(continued.native_session_id.as_deref(), Some("thr-1"));
+    let attached = harness
+        .run(resumed("USAGE", "other-thread"), CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(attached.usage.is_none());
+    assert_eq!(attached.native_session_id.as_deref(), Some("other-thread"));
+    let unrelated = harness
+        .run(job("fresh without telemetry"), CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(unrelated.usage.is_none());
+    assert_eq!(pid_in(&unrelated.text), pid_in(&first.text));
+    harness.shutdown().await.unwrap();
+}
+
+async fn usage_distinguishes_explicit_zero_from_missing_details() {
+    let harness = fake_harness(&[]);
+    let zero = harness
+        .run(job("USAGE ZERO"), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        zero.usage,
+        Some(Usage {
+            input_tokens: 0,
+            output_tokens: 0,
+            reasoning_tokens: Some(0),
+            cached_input_tokens: Some(0),
+        })
+    );
+    let absent = harness
+        .run(job("USAGE ABSENT"), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        absent.usage,
+        Some(Usage {
+            input_tokens: 100,
+            output_tokens: 40,
+            reasoning_tokens: None,
+            cached_input_tokens: None,
+        })
+    );
+    harness.shutdown().await.unwrap();
+}
+
+async fn usage_can_precede_the_matching_turn_start_response() {
+    let harness = fake_harness(&[]);
+    let outcome = harness
+        .run(job("USAGE EARLY"), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.usage,
+        Some(Usage {
+            input_tokens: 5,
+            output_tokens: 2,
+            reasoning_tokens: Some(1),
+            cached_input_tokens: None,
+        })
+    );
+    let unconfirmed = harness
+        .run(job("USAGE UNCONFIRMED"), CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(unconfirmed.usage.is_none());
+    harness.shutdown().await.unwrap();
+}
+
+async fn usage_accumulates_positive_deltas_after_a_counter_reset() {
+    let harness = fake_harness(&[]);
+    let outcome = harness
+        .run(job("USAGE RESET"), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.usage,
+        Some(Usage {
+            input_tokens: 120,
+            output_tokens: 48,
+            reasoning_tokens: Some(9),
+            cached_input_tokens: Some(16),
+        })
+    );
+    harness.shutdown().await.unwrap();
 }
 
 async fn stream_projects_all_five_event_kinds_and_masks_secrets() {
@@ -933,6 +1139,10 @@ fn main() {
     }
     let mut cases: Vec<Case> = vec![
         case!(multi_turn_reuses_one_child_and_threads),
+        case!(usage_reported_only_for_this_fresh_thread_and_turn),
+        case!(usage_distinguishes_explicit_zero_from_missing_details),
+        case!(usage_can_precede_the_matching_turn_start_response),
+        case!(usage_accumulates_positive_deltas_after_a_counter_reset),
         case!(stream_projects_all_five_event_kinds_and_masks_secrets),
         case!(approval_is_declined_by_default),
         case!(approval_handler_can_accept),
