@@ -343,3 +343,114 @@ fn real_process_files_handles_desktop_and_job() -> io::Result<()> {
     assert_eq!(fs::read_dir(f.path.join("work"))?.count(), 0);
     Ok(())
 }
+
+#[test]
+fn uninstall_and_diagnose_enforce_marker_locks_allowlist_and_idempotency() -> io::Result<()> {
+    let f = Fixture::new()?;
+
+    // Uninitialized diagnose and idempotent uninstall create nothing.
+    let uninit = diagnose_with_profile(&f.path, &f.name)?;
+    assert!(!uninit.status.initialized && !uninit.status.registered && !uninit.sddl_valid);
+    assert_eq!(uninit.orphan_workdirs, 0);
+    assert_eq!(uninit.token_leak_hits, 0);
+    assert!(uninit.error.is_none());
+    assert!(!f.path.exists());
+
+    let absent_uninstall = uninstall_with_profile(&f.path, &f.name)?;
+    assert_eq!(
+        absent_uninstall,
+        UninstallOutcome {
+            profile_deleted: false,
+            root_removed: false,
+        }
+    );
+    assert!(!f.path.exists());
+
+    // Arbitrary profile names are rejected before any filesystem or registry touch.
+    let plain_dir = f.temp.path().join("plain-user-dir");
+    fs::create_dir(&plain_dir)?;
+    fs::write(plain_dir.join("keep.txt"), b"important")?;
+    assert_eq!(
+        uninstall_with_profile(&plain_dir, "Microsoft.NotVyane")
+            .expect_err("reject non-vyane profile")
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+
+    // Initialize the throwaway test profile, then verify unmarked directory refusal
+    // neither deletes plain_dir nor unregisters the profile.
+    f.init()?;
+    let unmarked_err =
+        uninstall_with_profile(&plain_dir, &f.name).expect_err("refuse unmarked directory");
+    assert!(
+        unmarked_err.to_string().contains(MARKER),
+        "unexpected error: {unmarked_err}"
+    );
+    assert_eq!(fs::read(plain_dir.join("keep.txt"))?, b"important");
+    assert!(Sid::derive(&f.name)?.registered()?);
+
+    // Populate credential store (must never be read for token leaks), a log with
+    // synthetic prefixes, and a stale unlocked UUID workdir.
+    File::create(f.path.join("home").join("authstore.enc"))?
+        .write_all(b"ya29.must-never-be-counted-in-store")?;
+    fs::write(
+        f.path.join("home").join("session.log"),
+        b"trace ya29.synthetic and 1//0refresh\n",
+    )?;
+    let stale_work = f.path.join("work").join(uuid::Uuid::now_v7().to_string());
+    fs::create_dir(&stale_work)?;
+
+    let diag = diagnose_with_profile(&f.path, &f.name)?;
+    assert!(diag.status.available());
+    assert!(diag.sddl_valid);
+    assert_eq!(diag.orphan_workdirs, 1);
+    assert_eq!(diag.token_leak_hits, 2);
+    // Read-only diagnose must not remove stale_work or create maintenance.lock.
+    assert!(stale_work.exists());
+    assert!(!f.path.join("slots").join("maintenance.lock").exists());
+
+    // Active slot lock blocks uninstall before deleting root or unregistering profile.
+    let held_slot = slots::slot(&f.path.join("slots"))?;
+    let busy_err = uninstall_with_profile(&f.path, &f.name).expect_err("refuse busy slot");
+    assert_eq!(busy_err.kind(), io::ErrorKind::WouldBlock);
+    assert!(f.path.exists() && Sid::derive(&f.name)?.registered()?);
+    drop(held_slot);
+
+    // Junction inside home must be unlinked without deleting target contents.
+    let external_target = f.temp.path().join("external-target");
+    fs::create_dir(&external_target)?;
+    fs::write(external_target.join("survive.txt"), b"safe")?;
+    assert!(
+        Command::new("cmd.exe")
+            .creation_flags(0x08000000)
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(f.path.join("home").join("link-out"))
+            .arg(&external_target)
+            .output()?
+            .status
+            .success()
+    );
+
+    let removed = uninstall_with_profile(&f.path, &f.name)?;
+    assert_eq!(
+        removed,
+        UninstallOutcome {
+            profile_deleted: true,
+            root_removed: true,
+        }
+    );
+    assert!(!f.path.exists());
+    assert!(!Sid::derive(&f.name)?.registered()?);
+    assert_eq!(fs::read(external_target.join("survive.txt"))?, b"safe");
+
+    // Second uninstall is idempotent.
+    let again = uninstall_with_profile(&f.path, &f.name)?;
+    assert_eq!(
+        again,
+        UninstallOutcome {
+            profile_deleted: false,
+            root_removed: false,
+        }
+    );
+    Ok(())
+}

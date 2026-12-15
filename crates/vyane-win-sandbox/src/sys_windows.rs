@@ -166,8 +166,7 @@ impl Sid {
     }
 }
 
-#[cfg(test)]
-fn delete_profile(name: &str) -> io::Result<()> {
+pub(crate) fn delete_profile(name: &str) -> io::Result<()> {
     unsafe { hr(DeleteAppContainerProfile(wide(name)?.as_ptr())) }
 }
 

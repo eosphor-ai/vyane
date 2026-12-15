@@ -2654,6 +2654,7 @@ dependencies = [
  "vyane-service",
  "vyane-store",
  "vyane-task",
+ "vyane-win-sandbox",
  "vyane-workflow",
  "wiremock",
 ]
@@ -2743,6 +2744,7 @@ dependencies = [
  "uuid",
  "vyane-core",
  "vyane-protocol",
+ "vyane-win-sandbox",
  "winapi-util",
 ]
 

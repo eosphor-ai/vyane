@@ -246,6 +246,9 @@ pub enum SandboxBackend {
     Landlock,
     /// macOS Seatbelt through `sandbox-exec` (see [`seatbelt`]).
     Seatbelt,
+    /// Windows AppContainer with a read-only workspace snapshot, 4-principal
+    /// protected DACL, off-screen desktop, and kill-on-close Job Object.
+    WindowsAppContainer,
     /// Windows Job Object: process-tree containment only. It does not limit
     /// filesystem or network access.
     WindowsJobObject,
@@ -258,6 +261,7 @@ impl SandboxBackend {
             Self::Bubblewrap => "bubblewrap",
             Self::Landlock => "landlock",
             Self::Seatbelt => "seatbelt",
+            Self::WindowsAppContainer => "windows_appcontainer",
             Self::WindowsJobObject => "windows_job_object",
         }
     }
@@ -351,6 +355,26 @@ impl SandboxProbe {
 /// The backends this host offers, from [`SandboxProbe::from_host`].
 pub fn detect_sandbox_capabilities() -> Vec<SandboxCapability> {
     detect_sandbox_capabilities_with(&SandboxProbe::from_host())
+}
+
+/// Probe whether the read-only Windows AppContainer profile rooted at `root` is
+/// registered, initialized, and ready for [`crate::AgyHarness`] execution.
+///
+/// This probe is strictly read-only: it never creates directories or registers
+/// an AppContainer profile. On non-Windows hosts it fails closed with
+/// [`std::io::ErrorKind::Unsupported`].
+pub fn probe_windows_appcontainer(root: &Path) -> std::io::Result<Option<SandboxCapability>> {
+    if !vyane_win_sandbox::check_available(root)? {
+        return Ok(None);
+    }
+    Ok(Some(SandboxCapability {
+        backend: SandboxBackend::WindowsAppContainer,
+        filesystem: true,
+        // Outbound internetClient is permitted while host loopback remains blocked.
+        network: false,
+        process_tree: true,
+        detail: "Windows AppContainer read-only snapshot profile ready".to_string(),
+    }))
 }
 
 /// The backends described by `probe`. Absent evidence means absent backend.
@@ -508,6 +532,30 @@ mod tests {
         assert!(!caps[0].network);
         assert!(caps[0].process_tree);
         assert!(!SandboxBackend::WindowsJobObject.confines_filesystem());
+        assert_eq!(
+            SandboxBackend::WindowsAppContainer.as_str(),
+            "windows_appcontainer"
+        );
+        assert!(SandboxBackend::WindowsAppContainer.confines_filesystem());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_appcontainer_probe_is_read_only_when_uninitialized() {
+        let tmp = tempfile::tempdir().unwrap();
+        let absent = tmp.path().join("ac-uninitialized");
+        assert_eq!(probe_windows_appcontainer(&absent).unwrap(), None);
+        assert!(!absent.exists());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_appcontainer_probe_returns_unsupported_without_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let absent = tmp.path().join("ac-unsupported");
+        let err = probe_windows_appcontainer(&absent).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        assert!(!absent.exists());
     }
 
     #[test]

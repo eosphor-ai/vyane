@@ -133,19 +133,23 @@
 //! [`readonly_view`] builds a bubblewrap argv prefix that bind-mounts the host
 //! read-only, with explicit writable directories and hidden-path mounts.
 //! [`AgyHarness`] wraps one read-only `agy` `stream-json` turn inside that
-//! Linux view (failing closed on missing `bwrap` or non-Linux hosts) and
-//! refuses `Write`/`Full`, custom endpoints, and unknown `params.extra` keys
-//! before spawn. Callers construct [`AgyHarness`] directly; the service
-//! assembler and auto/failover/broadcast pools do not select it. Grok Build
-//! still refuses a read-only sandbox before spawn, and Claude Code and Codex
-//! are unchanged.
+//! Linux view or inside a Windows AppContainer read-only workspace snapshot
+//! (failing closed on missing `bwrap`, uninitialized AppContainer profiles, or
+//! unsupported hosts) and refuses `Write`/`Full`, custom endpoints, and unknown
+//! `params.extra` keys before spawn. Callers construct [`AgyHarness`] directly;
+//! the service assembler and auto/failover/broadcast pools do not select it.
+//! Grok Build still refuses a read-only sandbox before spawn, and Claude Code
+//! and Codex are unchanged.
 //!
 //! [`sandbox`] holds opt-in OS sandbox policies: a macOS Seatbelt profile and
 //! `sandbox-exec` argv builder ([`sandbox::seatbelt`]), a Linux Landlock
 //! ruleset description and validator that makes no system call
-//! ([`sandbox::landlock`]), and [`sandbox::detect_sandbox_capabilities`], which
+//! ([`sandbox::landlock`]), [`sandbox::probe_windows_appcontainer`] for the
+//! read-only Windows AppContainer `agy` profile, and
+//! [`sandbox::detect_sandbox_capabilities`], which
 //! reports the backends this host really offers. Windows reports Job Object
-//! process containment, not a filesystem or network sandbox.
+//! process containment for generic subprocess spawns, not a generic filesystem
+//! or network wrapper.
 //! [`sandbox::prepare_sandboxed_command`] is the opt-in wrapping point:
 //! disabled by default, `sandbox-exec` on macOS, and a typed fail-closed error
 //! everywhere it cannot enforce the policy. [`CommandSpec`],
@@ -173,6 +177,8 @@
 //! Same-machine session presence is a separate JSON table in [`presence`].
 //! [`native::NativePresence`] updates that table in this process. It does not
 //! spawn a helper, and it does not change the Claude Code or Codex adapters.
+
+#![forbid(unsafe_code)]
 
 mod agent_stream;
 pub mod agents_md;
@@ -214,7 +220,9 @@ pub use probe::{
     BinaryProbe, BinaryProbeReason, PROBED_HARNESS_BINARIES, probe_binary, probe_binary_with,
     probe_harness,
 };
-pub use sandbox::{SandboxBackend, SandboxCapability, detect_sandbox_capabilities};
+pub use sandbox::{
+    SandboxBackend, SandboxCapability, detect_sandbox_capabilities, probe_windows_appcontainer,
+};
 pub use spawn::{BoundedCommandOutput, CommandOutput, CommandSpec, OutputCap, ResidentChild};
 pub use vyane_protocol::codex_app_server::{
     ApprovalDecision as CodexApprovalDecision, ApprovalKind as CodexApprovalKind,

@@ -115,6 +115,7 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
         Command::Waiting(args) => crate::waiting::run(args),
         Command::WakeDlq(args) => crate::wake_dlq::run(args),
         Command::Liveness { json, command } => crate::liveness::run(json, command),
+        Command::Sandbox(command) => crate::sandbox_cmd::run(command).await,
         Command::Mcp(args) => run_mcp(cli.config, args).await,
         Command::McpSmoke(args) => crate::mcp_smoke::run(args).await,
         Command::Worker(args) => run_worker(cli.config, args).await,

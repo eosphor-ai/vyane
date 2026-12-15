@@ -135,6 +135,12 @@ pub enum Command {
         #[command(subcommand)]
         command: LivenessCommand,
     },
+    /// Inspect and manage OS sandbox profiles.
+    #[command(
+        subcommand,
+        long_about = "Inspect and manage OS sandbox profiles. agy inspects and maintains the Windows AppContainer read-only sandbox for the Antigravity CLI without reading or printing credential contents."
+    )]
+    Sandbox(SandboxCommand),
     /// Run the MCP server over stdio (default) or an opt-in loopback HTTP listener.
     Mcp(McpArgs),
     /// Verify local MCP stdio startup with a real MCP client.
@@ -250,6 +256,83 @@ pub struct WaitingArgs {
 pub enum LivenessCommand {
     /// Read-only Codex sandbox orphans reparented to systemd --user, PID 1, or a subreaper.
     SandboxOrphans(SandboxOrphansArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SandboxCommand {
+    /// Inspect and manage the Windows AppContainer sandbox for `agy`.
+    #[command(
+        subcommand,
+        long_about = "Inspect and manage the Windows AppContainer read-only sandbox for `agy`. status and doctor are strictly read-only: they never register an AppContainer profile, create directories, or read credential file contents. login initializes the private sandbox root and launches `agy` interactively inside the AppContainer so OAuth sign-in persists under the sandbox home. reap removes stale unlocked run directories left behind by crashed runs. uninstall removes the validated `.vyane-agy-appcontainer` root directory and unregisters the `vyane.agy` AppContainer profile when no sandbox run is active."
+    )]
+    Agy(SandboxAgyCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SandboxAgyCommand {
+    /// Inspect read-only readiness of the Windows AppContainer `agy` sandbox.
+    Status(SandboxAgyStatusArgs),
+    /// Run read-only health diagnostics on the Windows AppContainer `agy` sandbox.
+    Doctor(SandboxAgyDoctorArgs),
+    /// Initialize the sandbox root and launch `agy` interactively for sign-in.
+    Login(SandboxAgyLoginArgs),
+    /// Remove stale unlocked run directories left behind by crashed runs.
+    Reap(SandboxAgyReapArgs),
+    /// Remove the validated sandbox root directory and unregister the `vyane.agy` profile.
+    Uninstall(SandboxAgyUninstallArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SandboxAgyStatusArgs {
+    /// Sandbox root directory override (defaults to `VYANE_AGY_AC_ROOT` or `%LOCALAPPDATA%\vyane\agy-appcontainer`).
+    #[arg(long, value_name = "PATH")]
+    pub root: Option<PathBuf>,
+    /// Emit machine-readable JSON (`vyane-sandbox-agy.v1`).
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SandboxAgyDoctorArgs {
+    /// Sandbox root directory override (defaults to `VYANE_AGY_AC_ROOT` or `%LOCALAPPDATA%\vyane\agy-appcontainer`).
+    #[arg(long, value_name = "PATH")]
+    pub root: Option<PathBuf>,
+    /// Emit machine-readable JSON (`vyane-sandbox-agy.v1`).
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SandboxAgyLoginArgs {
+    /// Sandbox root directory override (defaults to `VYANE_AGY_AC_ROOT` or `%LOCALAPPDATA%\vyane\agy-appcontainer`).
+    #[arg(long, value_name = "PATH")]
+    pub root: Option<PathBuf>,
+    /// Explicit `agy` executable path or binary name override (defaults to `agy` on `PATH`).
+    #[arg(long, value_name = "PATH")]
+    pub bin: Option<String>,
+    /// Emit machine-readable JSON (`vyane-sandbox-agy.v1`).
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SandboxAgyReapArgs {
+    /// Sandbox root directory override (defaults to `VYANE_AGY_AC_ROOT` or `%LOCALAPPDATA%\vyane\agy-appcontainer`).
+    #[arg(long, value_name = "PATH")]
+    pub root: Option<PathBuf>,
+    /// Emit machine-readable JSON (`vyane-sandbox-agy.v1`).
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SandboxAgyUninstallArgs {
+    /// Sandbox root directory override (defaults to `VYANE_AGY_AC_ROOT` or `%LOCALAPPDATA%\vyane\agy-appcontainer`).
+    #[arg(long, value_name = "PATH")]
+    pub root: Option<PathBuf>,
+    /// Emit machine-readable JSON (`vyane-sandbox-agy.v1`).
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
