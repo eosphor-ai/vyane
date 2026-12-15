@@ -1202,6 +1202,31 @@ impl LocalKernelAdapter {
 }
 
 #[cfg(test)]
+pub(crate) fn seed_unrelated_sqlite(path: &Path, version: u32) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE unrelated(value TEXT); INSERT INTO unrelated VALUES ('keep');",
+    )
+    .unwrap();
+    conn.pragma_update(None, "user_version", version).unwrap();
+    drop(conn);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Let schema checks run regardless of the umask used by SQLite.
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = vyane_store::sqlite_sidecar(path, suffix);
+            if sidecar.try_exists().unwrap() {
+                fs::set_permissions(sidecar, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use chrono::TimeZone as _;
@@ -4058,15 +4083,6 @@ mod tests {
             }
             _ => panic!("both reads must project the same receipt"),
         }
-    }
-
-    fn seed_unrelated_sqlite(path: &Path, version: u32) {
-        let conn = rusqlite::Connection::open(path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE unrelated(value TEXT); INSERT INTO unrelated VALUES ('keep');",
-        )
-        .unwrap();
-        conn.pragma_update(None, "user_version", version).unwrap();
     }
 
     #[test]
