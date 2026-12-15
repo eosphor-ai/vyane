@@ -642,9 +642,8 @@ fn run_uninstall(args: SandboxAgyUninstallArgs) -> ExitCode {
             }
             Err(err) => {
                 if args.json {
-                    let registered = vyane_win_sandbox::status_with_profile(&root, &profile)
-                        .map(|s| s.registered)
-                        .unwrap_or(false);
+                    let registered =
+                        vyane_win_sandbox::is_profile_registered(&profile).unwrap_or(false);
                     let report = UninstallReport {
                         schema: SANDBOX_AGY_SCHEMA,
                         command: "uninstall",
@@ -653,7 +652,7 @@ fn run_uninstall(args: SandboxAgyUninstallArgs) -> ExitCode {
                         profile_deleted: false,
                         root_removed: false,
                         registered,
-                        root_exists: root.exists(),
+                        root_exists: std::fs::symlink_metadata(&root).is_ok(),
                         root: root.display().to_string(),
                         error: Some(err.to_string()),
                     };

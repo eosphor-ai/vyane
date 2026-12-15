@@ -221,7 +221,9 @@ pub use probe::{
     probe_harness,
 };
 pub use sandbox::{
-    SandboxBackend, SandboxCapability, detect_sandbox_capabilities, probe_windows_appcontainer,
+    EnforcementDimensions, SandboxBackend, SandboxCapability, detect_sandbox_capabilities,
+    probe_windows_appcontainer, probe_windows_appcontainer_with_profile,
+    windows_appcontainer_dimensions,
 };
 pub use spawn::{BoundedCommandOutput, CommandOutput, CommandSpec, OutputCap, ResidentChild};
 pub use vyane_protocol::codex_app_server::{

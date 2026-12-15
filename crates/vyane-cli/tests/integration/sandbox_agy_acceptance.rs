@@ -277,7 +277,9 @@ fn main() {
         assert_eq!(reap_doc["reaped_workdirs"], 1);
         assert!(!stale_dir.exists());
 
-        // 6. Uninstall refuses unmarked plain directories without deleting user files or profile.
+        // 6. Uninstall refuses unmarked plain directories, forged-marker directories lacking
+        //    the 4-principal protected DACL, and missing/mistyped `--root` when the profile is
+        //    still registered, without deleting user files or unregistering the active profile.
         let plain_dir = fx.temp.path().join("plain-folder");
         fs::create_dir_all(&plain_dir).unwrap();
         fs::write(plain_dir.join("notes.txt"), b"do-not-delete").unwrap();
@@ -294,6 +296,45 @@ fn main() {
             fs::read(plain_dir.join("notes.txt")).unwrap(),
             b"do-not-delete"
         );
+
+        let forged_dir = fx.temp.path().join("forged-folder");
+        fs::create_dir_all(&forged_dir).unwrap();
+        fs::write(forged_dir.join(".vyane-agy-appcontainer"), b"vyane\n").unwrap();
+        fs::write(forged_dir.join("notes.txt"), b"do-not-delete").unwrap();
+        let forged_doc = parse_json(
+            &fx.run(&[
+                "sandbox",
+                "agy",
+                "uninstall",
+                "--root",
+                forged_dir.to_str().unwrap(),
+                "--json",
+            ]),
+            1,
+        );
+        assert_eq!(forged_doc["status"], "error");
+        assert_eq!(forged_doc["registered"], true);
+        assert_eq!(
+            fs::read(forged_dir.join("notes.txt")).unwrap(),
+            b"do-not-delete"
+        );
+
+        let typo_root = fx.temp.path().join("typo-missing-root");
+        let typo_doc = parse_json(
+            &fx.run(&[
+                "sandbox",
+                "agy",
+                "uninstall",
+                "--root",
+                typo_root.to_str().unwrap(),
+                "--json",
+            ]),
+            1,
+        );
+        assert_eq!(typo_doc["status"], "error");
+        assert_eq!(typo_doc["registered"], true);
+        assert_eq!(typo_doc["root_exists"], false);
+        assert_eq!(typo_doc["profile_deleted"], false);
         assert!(
             vyane_win_sandbox::status_with_profile(&fx.ac_root, &fx.profile)
                 .unwrap()

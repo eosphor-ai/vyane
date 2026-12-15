@@ -499,6 +499,17 @@ fn main() {
         let harness = fx.harness();
 
         assert!(harness.available().await);
+        let cap = vyane_harness::sandbox::probe_windows_appcontainer_with_profile(
+            &fx.ac_root,
+            &fx.profile,
+        )
+        .unwrap()
+        .expect("ready WindowsAppContainer capability");
+        assert_eq!(
+            cap.backend,
+            vyane_harness::SandboxBackend::WindowsAppContainer
+        );
+        assert!(cap.filesystem && !cap.network && cap.process_tree);
 
         // Even when logged in and ready, Write and Full sandboxes remain refused before spawn.
         for mode in [Sandbox::Write, Sandbox::Full] {

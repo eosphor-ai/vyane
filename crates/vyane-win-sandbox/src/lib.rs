@@ -237,13 +237,19 @@ pub fn uninstall(root: &Path) -> io::Result<UninstallOutcome> {
 
 #[cfg(windows)]
 pub use windows::{
-    diagnose_with_profile, login_with_profile, reap_stale_sandboxes_with_profile,
-    run_in_appcontainer_with_profile, status_with_profile, uninstall_with_profile,
+    diagnose_with_profile, is_profile_registered, login_with_profile,
+    reap_stale_sandboxes_with_profile, run_in_appcontainer_with_profile, status_with_profile,
+    uninstall_with_profile,
 };
 
 #[cfg(not(windows))]
 mod unsupported {
     use super::*;
+
+    pub fn is_profile_registered(profile: &str) -> io::Result<bool> {
+        validate_profile_name(profile)?;
+        Err(io::ErrorKind::Unsupported.into())
+    }
 
     pub fn status_with_profile(_: &Path, profile: &str) -> io::Result<Status> {
         validate_profile_name(profile)?;

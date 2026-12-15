@@ -357,6 +357,41 @@ pub fn detect_sandbox_capabilities() -> Vec<SandboxCapability> {
     detect_sandbox_capabilities_with(&SandboxProbe::from_host())
 }
 
+/// Three-dimension enforcement contract reported for a sandbox backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnforcementDimensions {
+    /// Filesystem access can be confined.
+    pub filesystem: bool,
+    /// Network access can be confined by this crate's policy for it.
+    pub network: bool,
+    /// The whole process tree can be contained and killed together.
+    pub process_tree: bool,
+}
+
+/// Honest enforcement dimensions for [`SandboxBackend::WindowsAppContainer`].
+///
+/// Outbound `internetClient` traffic is permitted for model API calls while
+/// host loopback remains blocked, so network confinement is never claimed.
+#[must_use]
+pub const fn windows_appcontainer_dimensions() -> EnforcementDimensions {
+    EnforcementDimensions {
+        filesystem: true,
+        network: false,
+        process_tree: true,
+    }
+}
+
+fn build_windows_appcontainer_capability() -> SandboxCapability {
+    let dims = windows_appcontainer_dimensions();
+    SandboxCapability {
+        backend: SandboxBackend::WindowsAppContainer,
+        filesystem: dims.filesystem,
+        network: dims.network,
+        process_tree: dims.process_tree,
+        detail: "Windows AppContainer read-only snapshot profile ready".to_string(),
+    }
+}
+
 /// Probe whether the read-only Windows AppContainer profile rooted at `root` is
 /// registered, initialized, and ready for [`crate::AgyHarness`] execution.
 ///
@@ -364,17 +399,19 @@ pub fn detect_sandbox_capabilities() -> Vec<SandboxCapability> {
 /// an AppContainer profile. On non-Windows hosts it fails closed with
 /// [`std::io::ErrorKind::Unsupported`].
 pub fn probe_windows_appcontainer(root: &Path) -> std::io::Result<Option<SandboxCapability>> {
-    if !vyane_win_sandbox::check_available(root)? {
+    let profile = vyane_win_sandbox::resolve_active_profile()?;
+    probe_windows_appcontainer_with_profile(root, &profile)
+}
+
+/// Profile-scoped read-only probe for [`SandboxBackend::WindowsAppContainer`].
+pub fn probe_windows_appcontainer_with_profile(
+    root: &Path,
+    profile: &str,
+) -> std::io::Result<Option<SandboxCapability>> {
+    if !vyane_win_sandbox::check_available_with_profile(root, profile)? {
         return Ok(None);
     }
-    Ok(Some(SandboxCapability {
-        backend: SandboxBackend::WindowsAppContainer,
-        filesystem: true,
-        // Outbound internetClient is permitted while host loopback remains blocked.
-        network: false,
-        process_tree: true,
-        detail: "Windows AppContainer read-only snapshot profile ready".to_string(),
-    }))
+    Ok(Some(build_windows_appcontainer_capability()))
 }
 
 /// The backends described by `probe`. Absent evidence means absent backend.
@@ -537,6 +574,20 @@ mod tests {
             "windows_appcontainer"
         );
         assert!(SandboxBackend::WindowsAppContainer.confines_filesystem());
+    }
+
+    #[test]
+    fn windows_appcontainer_dimensions_honestly_report_no_network_confinement() {
+        let dims = windows_appcontainer_dimensions();
+        assert!(dims.filesystem);
+        assert!(!dims.network);
+        assert!(dims.process_tree);
+
+        let cap = build_windows_appcontainer_capability();
+        assert_eq!(cap.backend, SandboxBackend::WindowsAppContainer);
+        assert!(cap.filesystem);
+        assert!(!cap.network);
+        assert!(cap.process_tree);
     }
 
     #[cfg(windows)]

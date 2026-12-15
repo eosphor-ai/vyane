@@ -336,6 +336,11 @@ fn count_log_token_prefixes(path: &Path, depth: usize) -> io::Result<usize> {
     Ok(hits)
 }
 
+pub fn is_profile_registered(name: &str) -> io::Result<bool> {
+    let name = validate_profile_name(name)?;
+    Sid::derive(name)?.registered()
+}
+
 pub fn status_with_profile(path: &Path, name: &str) -> io::Result<Status> {
     inspect(path, name)
 }
@@ -427,9 +432,55 @@ fn pin_existing_ancestors(parent: &Path) -> io::Result<Vec<File>> {
     Ok(pins)
 }
 
-fn verify_sandbox_idle_before_uninstall(path: &Path) -> io::Result<()> {
-    let _root_pin = pin_dir(path)?;
-    let mut held_locks = Vec::new();
+fn open_or_create_lock_nofollow(path: &Path) -> io::Result<File> {
+    let mut opts = File::options();
+    opts.read(true).write(true).create(true).truncate(false);
+    sys::no_follow(&mut opts);
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || snapshot::link(&meta) {
+        return Err(io::Error::other("invalid lock file"));
+    }
+    Ok(file)
+}
+
+fn probe_root_deletable(path: &Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let probe = fs::OpenOptions::new()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let meta = probe.metadata()?;
+    if !meta.is_dir() || snapshot::link(&meta) {
+        return Err(io::Error::other("unsafe sandbox root directory"));
+    }
+    Ok(())
+}
+
+/// Exclusive lock and directory-pin ownership held across the entire uninstall
+/// deletion sequence so concurrent `launch` / `slot` / `reap` callers cannot
+/// intrude after idle verification completes.
+struct UninstallIdleGuard {
+    root_pin: Option<File>,
+    slots_pin: Option<File>,
+    maintenance_lock: Option<(PathBuf, File)>,
+    slot_locks: Vec<(PathBuf, File)>,
+    run_locks: Vec<(PathBuf, File)>,
+}
+
+fn acquire_uninstall_idle_guard(path: &Path) -> io::Result<UninstallIdleGuard> {
+    probe_root_deletable(path)?;
+    let root_pin = pin_dir(path)?;
+    let mut slots_pin = None;
+    let mut maintenance_lock = None;
+    let mut slot_locks = Vec::with_capacity(6);
+    let mut run_locks = Vec::new();
 
     let slots_dir = path.join("slots");
     match fs::symlink_metadata(&slots_dir) {
@@ -439,38 +490,27 @@ fn verify_sandbox_idle_before_uninstall(path: &Path) -> io::Result<()> {
             if !meta.is_dir() || snapshot::link(&meta) {
                 return Err(io::Error::other("unsafe sandbox slots directory"));
             }
-            let _slots_pin = pin_dir(&slots_dir)?;
-            let mut maint_opts = File::options();
-            maint_opts
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false);
-            sys::no_follow(&mut maint_opts);
-            let maint = maint_opts.open(slots_dir.join("maintenance.lock"))?;
-            let maint_meta = maint.metadata()?;
-            if !maint_meta.is_file() || snapshot::link(&maint_meta) {
-                return Err(io::Error::other("invalid maintenance lock file"));
-            }
+            slots_pin = Some(pin_dir(&slots_dir)?);
+            let maint_path = slots_dir.join("maintenance.lock");
+            let maint = open_or_create_lock_nofollow(&maint_path)?;
             if !FileExt::try_lock_exclusive(&maint)? {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "sandbox maintenance lock is busy",
                 ));
             }
-            held_locks.push(maint);
+            maintenance_lock = Some((maint_path, maint));
 
             for index in 0..6 {
                 let slot_path = slots_dir.join(format!("slot-{index}.lock"));
-                if let Some(slot_file) = open_existing_lock_nofollow(&slot_path)? {
-                    if !FileExt::try_lock_exclusive(&slot_file)? {
-                        return Err(io::Error::new(
-                            io::ErrorKind::WouldBlock,
-                            "sandbox has an active slot lock",
-                        ));
-                    }
-                    held_locks.push(slot_file);
+                let slot_file = open_or_create_lock_nofollow(&slot_path)?;
+                if !FileExt::try_lock_exclusive(&slot_file)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "sandbox has an active slot lock",
+                    ));
                 }
+                slot_locks.push((slot_path, slot_file));
             }
         }
     }
@@ -491,16 +531,17 @@ fn verify_sandbox_idle_before_uninstall(path: &Path) -> io::Result<()> {
                 if snapshot::link(&sub_meta) {
                     return Err(io::Error::other("unsafe reparse point in sandbox work"));
                 }
-                if sub_meta.is_dir()
-                    && let Some(run_lock) = open_existing_lock_nofollow(&sub.join("run.lock"))?
-                {
-                    if !FileExt::try_lock_exclusive(&run_lock)? {
-                        return Err(io::Error::new(
-                            io::ErrorKind::WouldBlock,
-                            "sandbox has an active run lock",
-                        ));
+                if sub_meta.is_dir() {
+                    let run_lock_path = sub.join("run.lock");
+                    if let Some(run_lock) = open_existing_lock_nofollow(&run_lock_path)? {
+                        if !FileExt::try_lock_exclusive(&run_lock)? {
+                            return Err(io::Error::new(
+                                io::ErrorKind::WouldBlock,
+                                "sandbox has an active run lock",
+                            ));
+                        }
+                        run_locks.push((run_lock_path, run_lock));
                     }
-                    held_locks.push(run_lock);
                 }
             }
         }
@@ -531,7 +572,13 @@ fn verify_sandbox_idle_before_uninstall(path: &Path) -> io::Result<()> {
         }
     }
 
-    Ok(())
+    Ok(UninstallIdleGuard {
+        root_pin: Some(root_pin),
+        slots_pin,
+        maintenance_lock,
+        slot_locks,
+        run_locks,
+    })
 }
 
 fn retry_io(mut op: impl FnMut() -> io::Result<()>) -> io::Result<()> {
@@ -551,38 +598,180 @@ fn retry_io(mut op: impl FnMut() -> io::Result<()>) -> io::Result<()> {
 // Windows-only module: `set_readonly(false)` clears `FILE_ATTRIBUTE_READONLY`
 // without altering NTFS DACLs before `remove_file`.
 #[allow(clippy::permissions_set_readonly_false)]
-fn remove_tree_nofollow(dir: &Path, depth: usize) -> io::Result<()> {
-    if depth > 128 {
-        return Err(io::Error::other("sandbox directory nesting limit"));
-    }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let child = entry.path();
-        let meta = match fs::symlink_metadata(&child) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        if snapshot::link(&meta) {
-            // Unlink the reparse point itself; never traverse into its target.
-            retry_io(|| fs::remove_dir(&child).or_else(|_| fs::remove_file(&child)))?;
-        } else if meta.is_dir() {
-            remove_tree_nofollow(&child, depth + 1)?;
-        } else {
+fn remove_file_nofollow(file_path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(file_path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+        Ok(meta) => {
+            if snapshot::link(&meta) {
+                // Unlink the reparse point itself; never traverse into its target.
+                return retry_io(|| {
+                    fs::remove_dir(file_path).or_else(|_| fs::remove_file(file_path))
+                });
+            }
             if meta.permissions().readonly() {
                 let mut perms = meta.permissions();
                 perms.set_readonly(false);
-                let _ = fs::set_permissions(&child, perms);
+                let _ = fs::set_permissions(file_path, perms);
             }
-            retry_io(|| fs::remove_file(&child))?;
         }
     }
-    retry_io(|| fs::remove_dir(dir))
+    retry_io(|| fs::remove_file(file_path))
 }
 
-/// Fail-closed uninstall: verifies `.vyane-agy-appcontainer` marker and zero
-/// active locks/processes before removing the sandbox root and unregistering
-/// the validated AppContainer profile. Idempotent when already absent.
+fn remove_entry_nofollow(target: &Path, depth: usize) -> io::Result<()> {
+    if depth > 128 {
+        return Err(io::Error::other("sandbox directory nesting limit"));
+    }
+    let meta = match fs::symlink_metadata(target) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if snapshot::link(&meta) {
+        // Unlink the reparse point itself; never traverse into its target.
+        retry_io(|| fs::remove_dir(target).or_else(|_| fs::remove_file(target)))
+    } else if meta.is_dir() {
+        for entry in fs::read_dir(target)? {
+            let entry = entry?;
+            remove_entry_nofollow(&entry.path(), depth + 1)?;
+        }
+        retry_io(|| fs::remove_dir(target))
+    } else {
+        remove_file_nofollow(target)
+    }
+}
+
+/// Remove the sandbox root in a fixed fail-closed, retry-safe order while
+/// keeping `maintenance.lock` and all 6 `slot-*.lock` handles exclusively held:
+/// `work/` -> `bin/` -> `home/` -> other non-protected items -> `slots/` ->
+/// `.kopiaignore` -> `.vyane-agy-appcontainer` -> empty root directory.
+fn remove_sandbox_root_ordered(path: &Path, guard: &mut UninstallIdleGuard) -> io::Result<()> {
+    // 1. `work/` (clearing each run directory before closing its held `run.lock`).
+    let work_dir = path.join("work");
+    match fs::symlink_metadata(&work_dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            guard.run_locks.clear();
+        }
+        Err(e) => return Err(e),
+        Ok(meta) if snapshot::link(&meta) || !meta.is_dir() => {
+            guard.run_locks.clear();
+            remove_entry_nofollow(&work_dir, 1)?;
+        }
+        Ok(_) => {
+            for entry in fs::read_dir(&work_dir)? {
+                let sub = entry?.path();
+                let sub_lock_path = sub.join("run.lock");
+                if let Some(pos) = guard
+                    .run_locks
+                    .iter()
+                    .position(|(locked_path, _)| *locked_path == sub_lock_path)
+                {
+                    for child in fs::read_dir(&sub)? {
+                        let child = child?;
+                        if child.file_name() == "run.lock" {
+                            continue;
+                        }
+                        remove_entry_nofollow(&child.path(), 2)?;
+                    }
+                    let (locked_path, locked_file) = guard.run_locks.swap_remove(pos);
+                    let _ = fs::remove_file(&locked_path);
+                    drop(locked_file);
+                    remove_file_nofollow(&locked_path)?;
+                    retry_io(|| fs::remove_dir(&sub))?;
+                } else {
+                    remove_entry_nofollow(&sub, 2)?;
+                }
+            }
+            guard.run_locks.clear();
+            retry_io(|| fs::remove_dir(&work_dir))?;
+        }
+    }
+
+    // 2. `bin/` (while `maintenance.lock` and all `slot-0..5.lock` remain held).
+    remove_entry_nofollow(&path.join("bin"), 1)?;
+
+    // 3. `home/` (while `.kopiaignore` still protects credentials from backup).
+    remove_entry_nofollow(&path.join("home"), 1)?;
+
+    // 4. Any other non-protected entries except `slots`, `.kopiaignore`, and `MARKER`.
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        let fname = entry.file_name();
+        if fname == "slots" || fname == ".kopiaignore" || fname == MARKER {
+            continue;
+        }
+        remove_entry_nofollow(&entry.path(), 1)?;
+    }
+
+    // 5. `slots/` (dismantle held slot and maintenance lock files last among directories).
+    let slots_dir = path.join("slots");
+    match fs::symlink_metadata(&slots_dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            guard.slot_locks.clear();
+            guard.maintenance_lock = None;
+            guard.slots_pin = None;
+        }
+        Err(e) => return Err(e),
+        Ok(meta) if snapshot::link(&meta) || !meta.is_dir() => {
+            guard.slot_locks.clear();
+            guard.maintenance_lock = None;
+            guard.slots_pin = None;
+            remove_entry_nofollow(&slots_dir, 1)?;
+        }
+        Ok(_) => {
+            for entry in fs::read_dir(&slots_dir)? {
+                let entry = entry?;
+                let fname = entry.file_name();
+                let name_str = fname.to_string_lossy();
+                let is_held_lock = name_str == "maintenance.lock"
+                    || (0..6).any(|i| name_str == format!("slot-{i}.lock"));
+                if !is_held_lock {
+                    remove_entry_nofollow(&entry.path(), 2)?;
+                }
+            }
+            for (slot_path, slot_file) in guard.slot_locks.drain(..) {
+                let _ = fs::remove_file(&slot_path);
+                drop(slot_file);
+                remove_file_nofollow(&slot_path)?;
+            }
+            if let Some((maint_path, maint_file)) = guard.maintenance_lock.take() {
+                let _ = fs::remove_file(&maint_path);
+                drop(maint_file);
+                remove_file_nofollow(&maint_path)?;
+            }
+            drop(guard.slots_pin.take());
+            retry_io(|| fs::remove_dir(&slots_dir))?;
+        }
+    }
+
+    for runtime_dir in ["work", "bin", "home", "slots"] {
+        if fs::symlink_metadata(path.join(runtime_dir)).is_ok() {
+            return Err(io::Error::other(
+                "refusing to remove sandbox protection files while runtime directories remain",
+            ));
+        }
+    }
+
+    // 6. `.kopiaignore` (removed only after `home/` is completely gone).
+    remove_entry_nofollow(&path.join(".kopiaignore"), 1)?;
+
+    // 7. `.vyane-agy-appcontainer` marker (removed last so any earlier failure stays retryable).
+    remove_entry_nofollow(&path.join(MARKER), 1)?;
+
+    // 8. Empty sandbox root directory.
+    drop(guard.root_pin.take());
+    retry_io(|| fs::remove_dir(path))?;
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(io::Error::other("sandbox root still exists after removal"));
+    }
+    Ok(())
+}
+
+/// Fail-closed uninstall: verifies `.vyane-agy-appcontainer` marker, 4-principal
+/// protected DACL/owner, and zero active locks/processes before removing the
+/// sandbox root in retry-safe order and unregistering the validated AppContainer
+/// profile. Idempotent only when both the root directory and profile are absent.
 pub fn uninstall_with_profile(path: &Path, name: &str) -> io::Result<UninstallOutcome> {
     let name = validate_profile_name(name)?;
     if !path.is_absolute()
@@ -597,9 +786,24 @@ pub fn uninstall_with_profile(path: &Path, name: &str) -> io::Result<UninstallOu
     }
     let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let _parent_pins = pin_existing_ancestors(parent)?;
+    let sid = Sid::derive(name)?;
 
-    let root_removed = match fs::symlink_metadata(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if sid.registered()? {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "sandbox root {} does not exist; refusing to unregister active AppContainer profile without verifying root and lock state",
+                        path.display()
+                    ),
+                ));
+            }
+            return Ok(UninstallOutcome {
+                profile_deleted: false,
+                root_removed: false,
+            });
+        }
         Err(e) => return Err(e),
         Ok(meta) => {
             if snapshot::link(&meta) || !meta.is_dir() {
@@ -607,25 +811,28 @@ pub fn uninstall_with_profile(path: &Path, name: &str) -> io::Result<UninstallOu
                     "refusing to uninstall non-directory or reparse-point sandbox root",
                 ));
             }
-            // Refuse unmarked directories before touching any files or profile.
-            let marker_path = path.join(MARKER);
-            let marker = open_file(&marker_path).map_err(|_| {
-                io::Error::other(
-                    "refusing to uninstall directory without .vyane-agy-appcontainer marker",
-                )
-            })?;
-            drop(marker);
-
-            verify_sandbox_idle_before_uninstall(path)?;
-            remove_tree_nofollow(path, 0)?;
-            if path.try_exists()? {
-                return Err(io::Error::other("sandbox root still exists after removal"));
-            }
-            true
         }
-    };
+    }
 
-    let sid = Sid::derive(name)?;
+    // Refuse unmarked or forged directories before touching any files, locks, or profile.
+    let marker_path = path.join(MARKER);
+    let marker = open_file(&marker_path).map_err(|_| {
+        io::Error::other("refusing to uninstall directory without .vyane-agy-appcontainer marker")
+    })?;
+    let ro = ReadOnly {
+        dir: Acl::filesystem(&sid, false, true)?,
+        file: Acl::filesystem(&sid, false, false)?,
+    };
+    {
+        let check_pin = pin_dir(path)?;
+        ro.dir.validate(&check_pin)?;
+    }
+    ro.file.validate(&marker)?;
+    drop(marker);
+
+    let mut idle_guard = acquire_uninstall_idle_guard(path)?;
+    remove_sandbox_root_ordered(path, &mut idle_guard)?;
+
     let profile_deleted = if sid.registered()? {
         sys::delete_profile(name)?;
         if sid.registered()? {
@@ -640,7 +847,7 @@ pub fn uninstall_with_profile(path: &Path, name: &str) -> io::Result<UninstallOu
 
     Ok(UninstallOutcome {
         profile_deleted,
-        root_removed,
+        root_removed: true,
     })
 }
 
