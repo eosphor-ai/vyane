@@ -118,6 +118,16 @@ finished but a ledger or session write failed (see `persistence`).
 | `message` | what went wrong |
 | `error` | the same text as `message`, always a string, under the field name a failed `result` uses |
 | `exit_code` | the process exit status that follows: `2` for invalid input or configuration, `1` for other failures |
+| `admission_reason` | optional, stable reason from the kernel's capability check; absent on other errors |
+
+A capability refusal occurs before `start` and does not write a run record.
+For example, a Windows dispatch requesting `write` with an existing
+workdir can return `workdir_pinning_unavailable`. A missing workdir can
+return `missing_workdir`. Use the reason code to distinguish an unsupported
+request from a run that started and failed, rather than matching the
+human-readable message. The reason field contains no workspace path, prompt,
+or directory identity. This additive field does not change the message, exit
+status, or supported sandbox modes.
 
 Argument errors found by the command-line parser itself (for example
 `--events` together with `--json`) are printed by the parser on stderr with exit
