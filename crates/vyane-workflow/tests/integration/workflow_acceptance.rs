@@ -1398,6 +1398,101 @@ async fn step_panic_is_never_misreported_as_completed() {
 }
 
 #[tokio::test]
+async fn resume_refuses_a_live_workflow_and_reuses_the_prefix_after_owner_exits() {
+    let dir = TempDir::new().unwrap();
+    let journal_dir = dir.path().join("journals");
+    let wf = workflow_from(
+        &dir,
+        r#"
+        [workflow]
+        name = "single-execution-owner"
+
+        [[step]]
+        id = "a"
+        target = "a"
+        prompt = "prefix"
+
+        [[step]]
+        id = "b"
+        needs = ["a"]
+        target = "b"
+        prompt = "{{steps.a.output}}"
+        "#,
+    );
+    let run_id = WorkflowRunId::generate();
+    let (owner, owner_probe) = workflow_engine(
+        MockFactory::new()
+            .on("a", Behaviour::Succeed("saved prefix".into()))
+            .on("b", Behaviour::Hang),
+        MockResolver::with_targets(&["a", "b"]),
+        &journal_dir,
+    );
+    let started_run = run_id.clone();
+    let started_plan = wf.compile_plan().unwrap();
+    owner
+        .prepare_plan_with_id(started_run.clone(), &started_plan, BTreeMap::new())
+        .unwrap();
+    let running = tokio::spawn(async move {
+        owner
+            .run_prepared_plan(started_run, &started_plan, CancellationToken::new())
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while owner_probe.call_count("b") == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("first executor reached the blocked step");
+
+    let path = journal_dir.join(format!("{run_id}.json"));
+    let before = std::fs::read(&path).unwrap();
+    let (other, other_probe) = workflow_engine(
+        MockFactory::new(),
+        MockResolver::with_targets(&["a", "b"]),
+        &journal_dir,
+    );
+    let source_error = other
+        .resume(run_id.as_str(), &wf, CancellationToken::new())
+        .await
+        .expect_err("resume must not rerun an in-flight step");
+    assert!(
+        source_error
+            .to_string()
+            .contains("workflow run is already executing")
+    );
+    let plan = wf.compile_plan().unwrap();
+    let plan_error = other
+        .resume_plan(run_id.as_str(), &plan, CancellationToken::new())
+        .await
+        .expect_err("plan resume uses the same execution exclusion");
+    assert!(
+        plan_error
+            .to_string()
+            .contains("workflow run is already executing")
+    );
+    assert_eq!(other_probe.call_count("a"), 0);
+    assert_eq!(other_probe.call_count("b"), 0);
+    assert_eq!(std::fs::read(&path).unwrap(), before, "no journal advance");
+
+    // Drop the task, leaving a crash-shaped running journal. Nothing is
+    // automatically re-executed, but an explicit resume remains available.
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(other_probe.call_count("b"), 0);
+    let resumed = other
+        .resume_plan(run_id.as_str(), &plan, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(resumed.wf_run_id, run_id);
+    assert_eq!(resumed.status, WorkflowRunStatus::Completed);
+    assert_eq!(other_probe.call_count("a"), 0);
+    assert_eq!(other_probe.call_count("b"), 1);
+    assert_eq!(other_probe.prompts(), ["saved prefix"]);
+}
+
+#[tokio::test]
 async fn resume_skips_successes_reruns_failed_and_refuses_changed_hash() {
     let dir = TempDir::new().unwrap();
     let path = write_workflow(

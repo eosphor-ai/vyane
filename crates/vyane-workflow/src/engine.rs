@@ -15,7 +15,8 @@ use vyane_kernel::{DEFAULT_BROADCAST_CONCURRENCY, DispatchOutcome, Dispatcher};
 use crate::error::{WorkflowError, WorkflowResult};
 use crate::journal::{
     JournalStep, JournalStepStatus, JournalTargetOutput, WorkflowJournal, WorkflowReplayProvenance,
-    WorkflowRunId, journal_path, read_journal, write_journal_atomic, write_journal_create_atomic,
+    WorkflowRunId, journal_path, read_journal, read_journal_for_execution, try_lock_execution,
+    write_journal_atomic, write_journal_create_atomic,
 };
 use crate::model::{OnError, Workflow, WorkflowOutcome, WorkflowRouteHints, WorkflowRunStatus};
 use crate::plan::{WorkflowPlan, WorkflowPlanStep};
@@ -301,7 +302,8 @@ impl WorkflowEngine {
         cancel: CancellationToken,
     ) -> WorkflowResult<WorkflowOutcome> {
         let plan = wf.compile_plan()?;
-        let mut journal = read_journal(&self.journal_dir, wf_run_id.as_str())?;
+        let (_lock, mut journal) =
+            read_journal_for_execution(&self.journal_dir, wf_run_id.as_str())?;
         validate_and_migrate_resume_hash(&mut journal, &plan.source_sha256, wf)?;
         migrate_or_validate_plan_binding(&mut journal, &plan)?;
         self.run_prepared_plan_from_journal(journal, &plan, cancel)
@@ -314,7 +316,7 @@ impl WorkflowEngine {
         plan: &WorkflowPlan,
         cancel: CancellationToken,
     ) -> WorkflowResult<WorkflowOutcome> {
-        let journal = read_journal(&self.journal_dir, wf_run_id.as_str())?;
+        let (_lock, journal) = read_journal_for_execution(&self.journal_dir, wf_run_id.as_str())?;
         validate_journal_plan_binding(&journal, plan)?;
         self.run_prepared_plan_from_journal(journal, plan, cancel)
             .await
@@ -358,7 +360,7 @@ impl WorkflowEngine {
         wf: &Workflow,
         cancel: CancellationToken,
     ) -> WorkflowResult<WorkflowOutcome> {
-        let mut journal = read_journal(&self.journal_dir, wf_run_id)?;
+        let (_lock, mut journal) = read_journal_for_execution(&self.journal_dir, wf_run_id)?;
         let plan = wf.compile_plan()?;
         validate_and_migrate_resume_hash(&mut journal, &plan.source_sha256, wf)?;
         // Legacy journals may predate plan digests. Once a source-identical
@@ -373,7 +375,7 @@ impl WorkflowEngine {
         plan: &WorkflowPlan,
         cancel: CancellationToken,
     ) -> WorkflowResult<WorkflowOutcome> {
-        let journal = read_journal(&self.journal_dir, wf_run_id)?;
+        let (_lock, journal) = read_journal_for_execution(&self.journal_dir, wf_run_id)?;
         validate_journal_plan_binding(&journal, plan)?;
         self.resume_plan_from_journal(journal, plan, cancel).await
     }
@@ -457,6 +459,7 @@ impl WorkflowEngine {
             reused_steps_sha256,
             reused_step_ids,
         });
+        let _lock = try_lock_execution(&self.journal_dir, &journal.wf_run_id)?;
         write_journal_create_atomic(&self.journal_dir, &mut journal)?;
         self.execute(plan, &validated, journal, cancel).await
     }

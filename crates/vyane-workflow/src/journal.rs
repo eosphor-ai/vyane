@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use vyane_core::{OpenFlags, open_nofollow, text::sha256_hex};
+use vyane_core::{OpenFlags, PRIVATE_FILE_MODE, make_private_fd, open_nofollow, text::sha256_hex};
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -427,6 +427,62 @@ pub fn project_workflow_view_output(journal: &WorkflowJournal) -> WorkflowViewOu
 
 pub fn journal_path(journal_dir: &Path, wf_run_id: &WorkflowRunId) -> PathBuf {
     journal_dir.join(format!("{wf_run_id}.json"))
+}
+
+/// The live execution claim is not stored in the journal: journal replacement
+/// must not replace the locked inode. Leave the empty sidecar in place after
+/// releasing the non-inheritable file descriptor.
+pub(crate) struct ExecutionLock(File);
+
+impl Drop for ExecutionLock {
+    fn drop(&mut self) {
+        let _ = fs4::fs_std::FileExt::unlock(&self.0);
+    }
+}
+
+pub(crate) fn try_lock_execution(
+    journal_dir: &Path,
+    wf_run_id: &WorkflowRunId,
+) -> WorkflowResult<ExecutionLock> {
+    let path = journal_dir.join(format!(".{wf_run_id}.execution.lock"));
+    let io_error = |source| WorkflowError::WriteJournal {
+        path: path.clone(),
+        source,
+    };
+    secure_journal_directory(journal_dir).map_err(io_error)?;
+    let file = open_nofollow(&path, OpenFlags::RDWR | OpenFlags::CREAT, PRIVATE_FILE_MODE)
+        .map_err(|error| io_error(std::io::Error::other(error)))?;
+    if !file.metadata().map_err(io_error)?.is_file() {
+        return Err(io_error(std::io::Error::other(
+            "workflow execution lock is not a regular file",
+        )));
+    }
+    if !fs4::fs_std::FileExt::try_lock_exclusive(&file).map_err(io_error)? {
+        return Err(io_error(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "workflow run is already executing",
+        )));
+    }
+    make_private_fd(&file, PRIVATE_FILE_MODE)
+        .map_err(|error| io_error(std::io::Error::other(error)))?;
+    Ok(ExecutionLock(file))
+}
+
+pub(crate) fn read_journal_for_execution(
+    journal_dir: &Path,
+    wf_run_id: &str,
+) -> WorkflowResult<(ExecutionLock, WorkflowJournal)> {
+    let wf_run_id = parse_run_id(wf_run_id)?;
+    let path = journal_path(journal_dir, &wf_run_id);
+    // Preserve a side-effect-free miss. Read the journal only under the lock
+    // so a concurrent caller cannot act on a stale snapshot.
+    std::fs::symlink_metadata(&path).map_err(|source| WorkflowError::ReadJournal {
+        path: path.clone(),
+        source,
+    })?;
+    let lock = try_lock_execution(journal_dir, &wf_run_id)?;
+    let journal = read_journal_at_path(&path, &wf_run_id)?;
+    Ok((lock, journal))
 }
 
 pub fn write_journal_atomic(
