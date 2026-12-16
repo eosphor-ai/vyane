@@ -1864,6 +1864,10 @@ pub struct DispatchArgs {
     /// failover legs follow the profile effort rules.
     #[arg(long, value_name = "LEVEL")]
     pub effort: Option<vyane_core::Effort>,
+    /// Pass --disable fast_mode to one foreground codex-cli target. Only
+    /// false is supported; omit this option to keep the native default.
+    #[arg(long, action = clap::ArgAction::Set, value_name = "BOOL", hide_possible_values = true)]
+    pub fast: Option<bool>,
     /// Opt in to dispatching a single explicitly named target whose harness is
     /// explicit-only (`opencode`, `cursor-cli`, `grok-build`, `kimi-code`,
     /// `codebuddy`, `agy`). Rejected for `--target auto`, failover chains, and
