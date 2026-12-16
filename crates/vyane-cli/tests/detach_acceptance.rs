@@ -2655,8 +2655,8 @@ mod windows_cancel {
     }
 }
 
-/// Windows detached CLI-harness lifecycle against real detached workers and a
-/// std-only fake `claude` compiled from `test-support/gated_cli.rs`. The
+/// Windows CLI-harness lifecycle against real Vyane commands and a std-only
+/// fake `claude` compiled from `test-support/gated_cli.rs`. In detached runs the
 /// harness leader is held suspended until its exact identity is recorded in
 /// the private controller sidecar, and the worker's kill-on-close Job Object
 /// owns the whole harness tree. Every process these tests observe or clean up
@@ -2798,6 +2798,97 @@ mod windows_harness {
                 birth.pid
             );
         }
+    }
+
+    /// No vendor binary, account, or network is needed to check the Windows
+    /// foreground admission boundary: the same fake target must stay unstarted
+    /// for write/full and complete when asked to run read-only.
+    #[test]
+    fn foreground_events_distinguish_unsupported_mutation_from_a_read_only_run() {
+        let config_dir = common::private_tempdir();
+        let data_dir = common::private_tempdir();
+        let bin_dir = common::private_tempdir();
+        let workspace = common::private_tempdir();
+        let workdir = workspace.path().join("DISPATCH-RECEIPT-WORKDIR-CANARY");
+        fs::create_dir(&workdir).expect("workspace fixture");
+        build_gated_cli(bin_dir.path(), "claude", "answer");
+        let config = write_config(&config_dir, &harness_config());
+        let path = fixture_path(bin_dir.path());
+        const TASK: &str = "DISPATCH-RECEIPT-PROMPT-CANARY";
+        let run = |sandbox: &str, exit: i32| -> Vec<Value> {
+            let assertion = vyane()
+                .current_dir(&workdir)
+                .env("PATH", &path)
+                .env("VYANE_DATA_DIR", data_dir.path())
+                .env_remove("VYANE_ENV_FILE")
+                .env_remove("VYANE_RULES_MANIFEST")
+                .arg("--config")
+                .arg(&config)
+                .args([
+                    "dispatch",
+                    TASK,
+                    "--target",
+                    "builder",
+                    "--events",
+                    "ndjson",
+                    "--sandbox",
+                    sandbox,
+                    "--workdir",
+                ])
+                .arg(&workdir)
+                .timeout(Duration::from_secs(60))
+                .assert()
+                .code(exit);
+            std::str::from_utf8(&assertion.get_output().stdout)
+                .expect("event stream is UTF-8")
+                .lines()
+                .map(|line| {
+                    assert!(!line.contains(TASK));
+                    assert!(!line.contains("DISPATCH-RECEIPT-WORKDIR-CANARY"));
+                    let event: Value = serde_json::from_str(line).expect("dispatch event");
+                    assert_eq!(event["schema"], "vyane-dispatch-events.v1");
+                    event
+                })
+                .collect()
+        };
+        for sandbox in ["write", "full"] {
+            let receipts = run(sandbox, 1);
+            assert_eq!(receipts.len(), 1, "{receipts:?}");
+            let receipt = &receipts[0];
+            assert_eq!(receipt["type"], "error");
+            assert_eq!(receipt["exit_code"], 1);
+            assert_eq!(receipt["admission_reason"], "workdir_pinning_unavailable");
+            assert_eq!(receipt["message"], receipt["error"]);
+            assert!(receipt.get("run_id").is_none());
+            assert!(!bin_dir.path().join("ran").exists(), "fake harness ran");
+            assert!(!data_dir.path().join("ledger.jsonl").exists());
+            assert_no_task_dir(data_dir.path());
+        }
+        let receipts = run("read-only", 0);
+        let start = receipts.first().expect("start event");
+        assert_eq!(start["type"], "start");
+        assert_eq!(start["sandbox"], "read-only");
+        assert_eq!(start["chain_length"], 1);
+        let result = receipts.last().expect("terminal result");
+        assert_eq!(result["type"], "result");
+        assert_eq!(result["status"], "success");
+        assert_eq!(result["output"], "gated final");
+        assert_eq!(result["attempts"], 1);
+        assert_eq!(result["persistence"]["ledger"]["state"], "saved");
+        assert!(
+            receipts
+                .iter()
+                .all(|event| event.get("admission_reason").is_none())
+        );
+        assert!(
+            bin_dir.path().join("ran").exists(),
+            "read-only fixture did not run"
+        );
+        let records = ledger_records(data_dir.path());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["status"], "success");
+        assert_eq!(records[0]["run_id"], start["run_id"]);
+        assert_eq!(records[0]["run_id"], result["run_id"]);
     }
 
     /// A detached CLI-harness run passes the start gate, completes, and records

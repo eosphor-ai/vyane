@@ -293,6 +293,7 @@ async fn input_error_emits_only_an_error_event_and_exits_two() {
     let events = events(&output.stdout);
     assert_eq!(types(&events), ["error"]);
     assert_eq!(events[0]["exit_code"], 2);
+    assert!(events[0].get("admission_reason").is_none());
     assert!(
         events[0]["message"]
             .as_str()
@@ -302,6 +303,75 @@ async fn input_error_emits_only_an_error_event_and_exits_two() {
     // `message`, so a reader of the last line can test one field name.
     assert!(events[0]["error"].is_string());
     assert_eq!(events[0]["error"], events[0]["message"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dispatch_events_report_typed_capability_refusals_without_starting_a_run() {
+    let server = MockServer::start().await;
+    let config_dir = common::private_tempdir();
+    let data_dir = common::private_tempdir();
+    let workdir = common::private_tempdir();
+    const WORKDIR_CANARY: &str = "CAPABILITY-REFUSAL-WORKDIR-CANARY";
+    let canary_path = workdir.path().join(WORKDIR_CANARY);
+    fs::create_dir(&canary_path).expect("fixture workdir");
+    let config = write_config(&config_dir, &responses_config(&server));
+    let expected_with_workdir = if cfg!(target_os = "linux") {
+        "local_editing_unavailable"
+    } else {
+        "workdir_pinning_unavailable"
+    };
+    const TASK: &str = "CAPABILITY-REFUSAL-TASK-CANARY";
+    for (sandbox, directory, reason) in [
+        ("write", None, "missing_workdir"),
+        ("write", Some(canary_path.as_path()), expected_with_workdir),
+        ("full", Some(canary_path.as_path()), expected_with_workdir),
+    ] {
+        let mut cmd = vyane();
+        cmd.env("VYANE_CLI_TEST_KEY", "sk-test")
+            .env("VYANE_DATA_DIR", data_dir.path())
+            .arg("--config")
+            .arg(&config)
+            .args([
+                "dispatch",
+                TASK,
+                "--target",
+                "review",
+                "--sandbox",
+                sandbox,
+                "--events",
+                "ndjson",
+            ]);
+        if let Some(path) = directory {
+            cmd.arg("--workdir").arg(path);
+        }
+        let result = cmd.assert().code(1);
+        let stdout = &result.get_output().stdout;
+        let terminal = events(stdout);
+        assert_eq!(types(&terminal), ["error"]);
+        let receipt = &terminal[0];
+        assert_eq!(receipt["exit_code"], 1);
+        assert_eq!(receipt["admission_reason"], reason);
+        assert_eq!(receipt["message"], receipt["error"]);
+        assert!(
+            receipt["message"]
+                .as_str()
+                .is_some_and(|m| m.contains(reason))
+        );
+        assert!(receipt.get("run_id").is_none());
+        let raw = String::from_utf8_lossy(stdout);
+        assert!(!raw.contains(TASK));
+        assert!(!raw.contains(WORKDIR_CANARY));
+        assert!(!raw.contains("canonical_workdir"));
+        assert!(!raw.contains("workdir_identity"));
+    }
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("mock requests")
+            .is_empty()
+    );
+    assert!(!data_dir.path().join("ledger.jsonl").exists());
 }
 
 #[test]

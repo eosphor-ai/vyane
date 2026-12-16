@@ -946,7 +946,7 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
     {
         // No run record exists for this failure, so the terminal event is
         // `error`. `main` still prints the error on stderr and exits 1.
-        crate::dispatch_events::emit_error(&format!("{error:#}"), 1);
+        crate::dispatch_events::emit_dispatch_error(error);
     }
     result
 }

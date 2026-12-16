@@ -20,7 +20,10 @@ use std::io::Write as _;
 
 use serde::Serialize;
 use vyane_core::{AdapterTransport, Sandbox, Target, Usage};
-use vyane_kernel::{DispatchOutcome, DispatchPersistence, StreamDispatchEvent};
+use vyane_kernel::{
+    CapabilityAdmissionDecision, CapabilityAdmissionError, CapabilityRejectionReason,
+    DispatchOutcome, DispatchPersistence, StreamDispatchEvent,
+};
 
 /// Version token carried by every event line.
 pub(crate) const DISPATCH_EVENTS_SCHEMA: &str = "vyane-dispatch-events.v1";
@@ -201,16 +204,45 @@ struct ErrorBody<'a> {
     error: &'a str,
     /// Process exit status that follows this event.
     exit_code: u8,
+    /// Only the kernel's closed reason code. The admission evidence can also
+    /// carry paths and workdir identity, which must not appear in this event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    admission_reason: Option<CapabilityRejectionReason>,
 }
 
 /// Emit the terminal `error` event for a failure that left no run record.
 pub(crate) fn emit_error(message: &str, exit_code: u8) {
+    emit_error_with_admission_reason(message, exit_code, None);
+}
+
+/// Emit a foreground dispatch failure, preserving a typed pre-run refusal
+/// without parsing human-facing text or changing the exit status.
+pub(crate) fn emit_dispatch_error(error: &anyhow::Error) {
+    let admission_reason = error.chain().find_map(|cause| {
+        match cause
+            .downcast_ref::<CapabilityAdmissionError>()?
+            .evidence
+            .decision
+        {
+            CapabilityAdmissionDecision::Rejected(reason) => Some(reason),
+            CapabilityAdmissionDecision::Admitted => None,
+        }
+    });
+    emit_error_with_admission_reason(&format!("{error:#}"), 1, admission_reason);
+}
+
+fn emit_error_with_admission_reason(
+    message: &str,
+    exit_code: u8,
+    admission_reason: Option<CapabilityRejectionReason>,
+) {
     emit(
         "error",
         ErrorBody {
             message,
             error: message,
             exit_code,
+            admission_reason,
         },
     );
 }
@@ -242,6 +274,7 @@ mod tests {
                 message: "bad target",
                 error: "bad target",
                 exit_code: 2,
+                admission_reason: None,
             },
         };
         let value: serde_json::Value =
@@ -251,6 +284,7 @@ mod tests {
         assert_eq!(value["exit_code"], 2);
         assert_eq!(value["message"], "bad target");
         assert_eq!(value["error"], "bad target");
+        assert!(value.get("admission_reason").is_none());
     }
 
     fn sample_outcome(target_model: &str, effective_model: Option<&str>) -> DispatchOutcome {
