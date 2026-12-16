@@ -68,11 +68,23 @@ pub const CHAT_TRANSPORT_EXTRA_KEY: &str = "chat_transport";
 #[derive(Clone)]
 pub struct AssemblerFactory {
     config: ResolvedConfig,
+    disable_codex_fast_mode: bool,
 }
 
 impl AssemblerFactory {
     pub fn new(config: ResolvedConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            disable_codex_fast_mode: false,
+        }
+    }
+
+    /// Scope the Codex CLI fast-mode opt-out to this factory. It is never
+    /// inferred from untyped profile extras, task labels, or a process global.
+    #[must_use]
+    pub fn with_codex_fast_mode_disabled(mut self) -> Self {
+        self.disable_codex_fast_mode = true;
+        self
     }
 
     /// Credential-free identity of `bound`, safe for logs and status objects.
@@ -626,7 +638,12 @@ impl ExecutorFactory for AssemblerFactory {
                         ),
                     )
                 })?;
-                let harness = concrete_harness(harness_kind)?;
+                let harness: Arc<dyn Harness> =
+                    if self.disable_codex_fast_mode && harness_kind == HarnessKind::CodexCli {
+                        Arc::new(CodexCliHarness::new().with_fast_mode_disabled())
+                    } else {
+                        concrete_harness(harness_kind)?
+                    };
                 Ok(Executor::Agent(Arc::new(EnvPolicyHarness::new(
                     harness, env,
                 ))))

@@ -593,24 +593,17 @@ impl vyane_kernel::ExecutorFactory for ExplicitAssemblerFactory {
     }
 }
 
-fn explicit_harness_flag_rejection(
-    args: &DispatchArgs,
-    selection: &TargetSelection,
-) -> Option<ExitCode> {
-    if args.resume.is_some() && selection.is_auto() {
+fn dispatch_flag_rejection(args: &DispatchArgs, selection: &TargetSelection) -> Option<ExitCode> {
+    let message = if args.resume.is_some() && selection.is_auto() {
         // A native handle belongs to one harness; routing could pick another.
-        report_input_error(
-            args.events.is_some(),
-            "--resume cannot be combined with --target auto",
-        );
-        return Some(ExitCode::from(2));
-    }
-    if !args.allow_explicit_harness {
-        return None;
-    }
-    let message = if selection.is_auto() {
+        "--resume cannot be combined with --target auto"
+    } else if args.fast == Some(true) {
+        "--fast true is not supported; use --fast false or omit --fast"
+    } else if args.fast.is_some() && (args.detach || selection.is_auto()) {
+        "--fast false cannot be combined with --detach or --target auto"
+    } else if args.allow_explicit_harness && selection.is_auto() {
         "--allow-explicit-harness cannot be combined with --target auto"
-    } else if args.detach {
+    } else if args.allow_explicit_harness && args.detach {
         "--allow-explicit-harness cannot be combined with --detach"
     } else {
         return None;
@@ -646,6 +639,17 @@ fn explicit_harness_dispatcher(
     config: ResolvedConfig,
     runtime: &Runtime,
 ) -> vyane_kernel::Dispatcher {
+    scoped_harness_dispatcher(config, runtime, true, false)
+}
+
+/// Scope per-dispatch adapter choices without changing admission, the
+/// permission ceiling, persistence, or rates on the shared runtime.
+fn scoped_harness_dispatcher(
+    config: ResolvedConfig,
+    runtime: &Runtime,
+    admit_explicit: bool,
+    disable_codex_fast_mode: bool,
+) -> vyane_kernel::Dispatcher {
     let harness_sandbox_ceiling = config
         .harness_permission_ceilings
         .iter()
@@ -653,10 +657,17 @@ fn explicit_harness_dispatcher(
             current.restrict_with(ceiling.max_sandbox)
         });
     let model_rates = config.model_rates.clone();
+    let mut factory = vyane_service::AssemblerFactory::new(config);
+    if disable_codex_fast_mode {
+        factory = factory.with_codex_fast_mode_disabled();
+    }
+    let factory: Arc<dyn vyane_kernel::ExecutorFactory> = if admit_explicit {
+        Arc::new(ExplicitAssemblerFactory(factory))
+    } else {
+        Arc::new(factory)
+    };
     vyane_kernel::Dispatcher::new(
-        Arc::new(ExplicitAssemblerFactory(
-            vyane_service::AssemblerFactory::new(config),
-        )),
+        factory,
         Arc::clone(&runtime.ledger),
         Arc::clone(&runtime.sessions),
     )
@@ -746,7 +757,7 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
             return Ok(ExitCode::from(2));
         }
     };
-    if let Some(code) = explicit_harness_flag_rejection(&args, &selection) {
+    if let Some(code) = dispatch_flag_rejection(&args, &selection) {
         return Ok(code);
     }
     let rules_request = match resolve_rules_manifest_request(
@@ -816,6 +827,13 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
                     allow_explicit_harness_flag: args.allow_explicit_harness,
                 },
             )?;
+            if args.fast.is_some()
+                && !matches!(plan.chain.as_slice(), [bound]
+                    if bound.transport == AdapterTransport::CliWrap
+                        && bound.target.harness == Some(HarnessKind::CodexCli))
+            {
+                bail!("--fast false requires a single codex-cli target without failover");
+            }
             if explicit_harness_failover_rejected(&args, &plan.chain) {
                 bail!(
                     "--allow-explicit-harness requires a single target and cannot be used with failover chains containing explicit-only harnesses"
@@ -966,8 +984,16 @@ async fn run_foreground_dispatch(
         Some(runtime) => runtime,
         None => Runtime::new(loaded.config.clone(), StoragePaths::resolve()?)?,
     };
-    let explicit = admit_explicit.then(|| explicit_harness_dispatcher(loaded.config, &runtime));
-    let dispatcher = explicit.as_ref().unwrap_or(&runtime.dispatcher);
+    let disable_codex_fast_mode = args.fast == Some(false);
+    let scoped = (admit_explicit || disable_codex_fast_mode).then(|| {
+        scoped_harness_dispatcher(
+            loaded.config,
+            &runtime,
+            admit_explicit,
+            disable_codex_fast_mode,
+        )
+    });
+    let dispatcher = scoped.as_ref().unwrap_or(&runtime.dispatcher);
     // Built once and shared by both the streaming attempt and the
     // non-streaming fallback below, so a ctrl-c during the streaming path is
     // still honored if control falls through to `Dispatcher::dispatch`.

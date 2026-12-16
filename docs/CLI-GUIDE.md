@@ -1633,6 +1633,18 @@ vyane dispatch --target review --effort high "fix the parser"
 vyane broadcast --targets review,second --effort medium "summarize"
 ```
 
+## Codex CLI fast mode
+
+For a single explicitly selected foreground `codex-cli` target, use
+`vyane dispatch --profile review --fast false "review the parser"` to pass
+`--disable fast_mode` to Codex before `exec` (also on native resume).
+Omit `--fast` to send no fast-mode option. The override applies only to this
+invocation and requires a Codex CLI that understands the feature.
+
+`--fast true`, other harnesses, direct HTTP, auto-routing, failover chains
+and `--detach` are not supported with this option and exit 2 before dispatch.
+The existing selector and sandbox rules still apply.
+
 ## Smart routing
 
 `vyane route "task text"` previews a decision. `vyane dispatch --target auto`

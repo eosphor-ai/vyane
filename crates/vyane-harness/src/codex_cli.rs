@@ -77,11 +77,12 @@ const ENV_API_KEY: &str = "OPENAI_API_KEY";
 #[derive(Debug, Clone)]
 pub struct CodexCliHarness {
     bin: String,
+    disable_fast_mode: bool,
 }
 
 impl CodexCliHarness {
     pub fn new() -> Self {
-        Self { bin: BIN.into() }
+        Self::with_binary(BIN)
     }
 
     /// Construct a harness with an explicit binary path/name.
@@ -89,7 +90,18 @@ impl CodexCliHarness {
     /// This is primarily useful for tests with fake CLI scripts; production
     /// callers normally use [`Self::new`] and resolve `codex` through `PATH`.
     pub fn with_binary(bin: impl Into<String>) -> Self {
-        Self { bin: bin.into() }
+        Self {
+            bin: bin.into(),
+            disable_fast_mode: false,
+        }
+    }
+
+    /// Explicitly disable fast mode for this harness's invocations. By default
+    /// no fast-mode option is sent to Codex.
+    #[must_use]
+    pub fn with_fast_mode_disabled(mut self) -> Self {
+        self.disable_fast_mode = true;
+        self
     }
 }
 
@@ -192,7 +204,7 @@ pub(crate) fn build_argv(
     last_message_path: &str,
     protocol: Protocol,
 ) -> Result<Vec<String>> {
-    build_argv_scoped(job, last_message_path, protocol, None)
+    build_argv_scoped(job, last_message_path, protocol, None, false)
 }
 
 /// The `-c` override that carries a structured effort into Codex.
@@ -226,6 +238,7 @@ fn build_argv_scoped(
     last_message_path: &str,
     protocol: Protocol,
     pinned_workdir: Option<&PinnedWorkdir>,
+    disable_fast_mode: bool,
 ) -> Result<Vec<String>> {
     let mut args: Vec<String> = Vec::new();
 
@@ -237,6 +250,10 @@ fn build_argv_scoped(
     // ... exec resume ...` accepts it.
     args.push("--ask-for-approval".into());
     args.push("never".into());
+
+    if disable_fast_mode {
+        args.extend(["--disable".into(), "fast_mode".into()]);
+    }
 
     if !job.model.as_str().is_empty() {
         args.push("--model".into());
@@ -677,7 +694,13 @@ impl CodexCliHarness {
         let last_message_path = tmp.path().join("last-message.txt");
         let last_message_str = last_message_path.to_string_lossy().to_string();
 
-        let argv = build_argv_scoped(&job, &last_message_str, job.protocol, pinned_workdir)?;
+        let argv = build_argv_scoped(
+            &job,
+            &last_message_str,
+            job.protocol,
+            pinned_workdir,
+            self.disable_fast_mode,
+        )?;
         let prompt = delivered_prompt(&job);
         let resuming = job.resume.as_ref().map(|s| !s.is_empty()).unwrap_or(false);
         // On resume, Codex restores the native session cwd. Do not also set the
@@ -731,7 +754,13 @@ impl CodexCliHarness {
         let last_message_path = tmp.path().join("last-message.txt");
         let last_message_str = last_message_path.to_string_lossy().to_string();
 
-        let argv = build_argv_scoped(&job, &last_message_str, job.protocol, pinned_workdir)?;
+        let argv = build_argv_scoped(
+            &job,
+            &last_message_str,
+            job.protocol,
+            pinned_workdir,
+            self.disable_fast_mode,
+        )?;
         let prompt = delivered_prompt(&job);
         let resuming = job.resume.as_ref().map(|s| !s.is_empty()).unwrap_or(false);
         let process_cwd = if resuming {
@@ -972,6 +1001,24 @@ mod tests {
         assert!(!a.iter().any(|x| x == "--"));
         assert!(!a.iter().any(|x| x == "hi"));
         assert!(!a.iter().any(|x| x == "resume"));
+    }
+
+    #[test]
+    fn fast_opt_out_only_adds_a_global_feature_override() {
+        for resume in [None, Some("thread-1")] {
+            let mut j = job("check");
+            j.resume = resume.map(str::to_string);
+            let default = build_argv(&j, "answer.txt", j.protocol).unwrap();
+            assert!(!default.iter().any(|arg| arg == "fast_mode"));
+            let mut off = build_argv_scoped(&j, "answer.txt", j.protocol, None, true).unwrap();
+            let i = off
+                .windows(2)
+                .position(|w| w == ["--disable", "fast_mode"])
+                .unwrap();
+            assert!(i < off.iter().position(|arg| arg == "exec").unwrap());
+            off.drain(i..i + 2);
+            assert_eq!(off, default);
+        }
     }
 
     #[test]

@@ -22,6 +22,7 @@ mod check_json_acceptance;
 mod clean_acceptance;
 mod cli_acceptance;
 mod cli_contract;
+mod codex_fast_acceptance;
 mod collaborate_acceptance;
 mod configured_cost_acceptance;
 mod cost_acceptance;
