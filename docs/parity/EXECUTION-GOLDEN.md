@@ -96,3 +96,28 @@ candidate order and no same-target retries. Disabled-target admission, implicit
 provider inference, live protocol/harness behavior, session recovery, candidate
 ranking, cancellation and retry timing still require separate acceptance.
 An entire attempt sequence within this scope is not whole-system parity.
+
+## Router preference fallback (Rust-only)
+
+[`route-precedence-rust.json`](../../crates/vyane-router/tests/fixtures/route-precedence-rust.json)
+pins the public router's behavior for one explicit preference table and
+synthetic available-provider lists. With Cargo dependencies cached, run:
+
+```sh
+cargo test --offline --locked -p vyane-router --test route_precedence
+```
+
+An unavailable provider no longer discards the rest of the preference table.
+The router tries the remaining matches in stage, ordered tags, tier, then
+configured-default order. It keeps the winning preference's exact selection
+key, model, and effort. Only a tag preference reports a winning tag. An
+explicit frontier rejection still stops preference lookup, and the existing
+unkeyed fallback is unchanged when lookup finds no usable preference. This
+does not change the service's eligibility filters or execute a target.
+
+The fixture's `expected_rust` fields are authored regression expectations.
+No Python reference capture is available for this input shape. These seven
+cases are not added to the parity manifest or its match totals. A subsequent
+reference comparison can reuse the synthetic inputs and explicitly map the
+selection key, provider, model, effort, tier, and winning tag; a field or
+candidate rule without a reference counterpart must remain out of scope.

@@ -49,30 +49,40 @@ impl RoutePreferenceTable {
         tags: &[String],
         tier: RouteTier,
     ) -> Option<&RouteTargetPreference> {
-        // Stage → the highest-precedence signal.
+        self.matching(stage, tags, tier)
+            .next()
+            .map(|(preference, _)| preference)
+    }
+
+    /// Match preferences in precedence order. Carry the original tag only
+    /// for a tag preference, so the selected candidate can be attributed
+    /// without repeating the lookup.
+    pub(crate) fn matching<'table, 'task>(
+        &'table self,
+        stage: &str,
+        tags: &'task [String],
+        tier: RouteTier,
+    ) -> impl Iterator<Item = (&'table RouteTargetPreference, Option<&'task str>)> {
         let stage_key = normalize_key(stage);
-        if !stage_key.is_empty()
-            && let Some(pref) = self.stage_preferences.get(&stage_key)
-        {
-            return Some(pref);
-        }
+        let stage_preference = (!stage_key.is_empty())
+            .then(|| self.stage_preferences.get(&stage_key))
+            .flatten();
+        let tier_preference = self.tier_preferences.get(tier.as_str());
 
-        // Tags → first matching tag wins (tags are already ordered: explicit
-        // tags first, then inferred).
-        for tag in tags {
-            let tag_key = normalize_key(tag);
-            if let Some(pref) = self.tag_preferences.get(&tag_key) {
-                return Some(pref);
-            }
-        }
-
-        // Tier → economy/mainline/frontier.
-        if let Some(pref) = self.tier_preferences.get(tier.as_str()) {
-            return Some(pref);
-        }
-
-        // Default fallback.
-        self.default.as_ref()
+        stage_preference
+            .into_iter()
+            .map(|preference| (preference, None))
+            .chain(tags.iter().filter_map(move |tag| {
+                self.tag_preferences
+                    .get(&normalize_key(tag))
+                    .map(|preference| (preference, Some(tag.as_str())))
+            }))
+            .chain(
+                tier_preference
+                    .into_iter()
+                    .map(|preference| (preference, None)),
+            )
+            .chain(self.default.iter().map(|preference| (preference, None)))
     }
 }
 
