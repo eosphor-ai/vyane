@@ -1726,6 +1726,20 @@ older journal after validating the exact source hash. See
 terminal source journal, creates a new UUIDv7 journal, reuses only the
 dependency-closed, journal-recorded all-success prefix, and executes the
 remaining suffix live.
+
+Only one engine execution may own a workflow run ID at a time. Another
+`workflow resume` on that ID returns "workflow run is already executing"
+without rewriting the journal or starting any steps. The local journal
+directory must support advisory file locks. The empty lock sidecar is kept in
+place; do not delete it while a runner may be live. The lock is released when
+its owning execution exits, but it neither proves a child process is gone nor
+replays work after a crash. Resume remains explicit and preserves recorded
+successful steps.
+
+The lock covers active execution by binaries that implement it; it does not
+reserve a prepared journal before execution starts. Drain older workflow
+runners before upgrading. Replay reads a terminal source snapshot without
+locking it and locks only its new run ID.
 The source remains unchanged; daemon restart still never implies replay.
 
 Inspect a workflow before execution with `vyane workflow plan workflow.toml`.

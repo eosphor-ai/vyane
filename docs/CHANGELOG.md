@@ -306,6 +306,9 @@ This is a curated history, not a complete reconstruction of all development.
   When the leftovers cannot be cleared (a locked registration for a missing
   directory, or a symlink planted at the planned path), they are reported as
   left in place and recorded in the journal rather than removed through.
+- A live workflow holds an execution lock for its run ID. A concurrent resume
+  of that journal stops before rewriting it or dispatching any steps. After
+  the owner exits, an explicit resume still reuses recorded successes.
 - The run-status filter of `vyane history`, REST `GET /v1/history` and
   `GET /v1/outcomes`, and MCP `vyane_history` and `vyane_outcomes` uses one
   parser. A rejected status gets a fixed message that does not echo it (the
