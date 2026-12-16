@@ -164,6 +164,11 @@ Incremental events need a streaming path: a single target with no
 path: `start`, an optional `usage`, and the terminal event are still printed,
 but no deltas. A target whose adapter cannot stream does the same.
 
+For direct HTTP, a streaming attempt shares one `--timeout` budget from
+waiting for response headers through reading the last event. A timeout or
+cancellation while awaiting headers still ends with a terminal `result`
+and the run record, using status `timeout` or `cancelled`.
+
 What each target reports while streaming:
 
 | target | `text_delta` | `reasoning_delta` | `tool_use` | `tool_result` | `usage` |

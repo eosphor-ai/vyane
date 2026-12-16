@@ -1567,108 +1567,93 @@ impl Dispatcher {
         let attempt_started_at = Utc::now();
         let attempt_start = Instant::now();
 
-        // Call client.stream — may itself return Unsupported before any HTTP call.
-        let mut stream = match client.stream(req).await {
-            Ok(s) => s,
-            Err(e) if e.kind == ErrorKind::Unsupported => return Ok(None),
-            Err(e) => {
-                return Ok(Some(
-                    self.assemble_stream_record(
-                        execution_scope,
-                        task,
-                        bound,
-                        attempt_started_at,
-                        attempt_start,
-                        Err(&e),
-                    )
-                    .await,
-                ));
-            }
+        // Response setup (including retries before headers) and SSE body
+        // consumption are one attempt. Use one deadline and cancel either
+        // phase before assembling and persisting its terminal record.
+        let timer = task
+            .timeout
+            .map(|timeout| (timeout, tokio::time::sleep(timeout)));
+        let deadline = timer
+            .as_ref()
+            .map(|(timeout, timer)| (*timeout, timer.deadline()));
+        let timed_out = |timeout: Duration| {
+            VyaneError::new(
+                ErrorKind::Timeout,
+                format!("attempt exceeded timeout of {}ms", timeout.as_millis()),
+            )
         };
-
-        // Consume the event stream, accumulating text and usage, calling
-        // `on_event` for each delta. The loop is raced against timeout +
-        // cancellation via the same biased select pattern `drive` uses.
-        let mut text = String::new();
-        let mut usage: Option<Usage> = None;
-        let mut stream_error: Option<VyaneError> = None;
-
-        let timeout = task.timeout;
-        let cancel_for_select = cancel.clone();
-
-        let event_loop = async {
-            while let Some(item) = stream.next().await {
-                match item {
-                    Ok(StreamEvent::Delta(delta)) => {
+        let check_stop = || {
+            if cancel.is_cancelled() {
+                return Err(VyaneError::cancelled());
+            }
+            if let Some((timeout, deadline)) = deadline
+                && tokio::time::Instant::now() >= deadline
+            {
+                return Err(timed_out(timeout));
+            }
+            Ok(())
+        };
+        let stream_attempt = async {
+            check_stop()?;
+            let opened = client.stream(req).await;
+            check_stop()?;
+            let mut stream = match opened {
+                Ok(stream) => stream,
+                // Only an adapter declining to start streaming may fall back
+                // to a one-shot request. An error from the body may not.
+                Err(error) if error.kind == ErrorKind::Unsupported => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            let mut text = String::new();
+            let mut usage: Option<Usage> = None;
+            loop {
+                // A ready buffered item need not yield to the outer select.
+                // Check both sides of next(), including before accepting Done.
+                check_stop()?;
+                let next = stream.next().await;
+                check_stop()?;
+                let Some(item) = next else {
+                    break;
+                };
+                match item? {
+                    StreamEvent::Delta(delta) => {
                         text.push_str(&delta);
                         on_event(StreamDispatchEvent::Delta(delta));
                     }
-                    Ok(StreamEvent::ReasoningDelta(delta)) => {
+                    StreamEvent::ReasoningDelta(delta) => {
                         on_event(StreamDispatchEvent::ReasoningDelta(delta));
                     }
-                    Ok(StreamEvent::Usage(u)) => {
-                        usage.get_or_insert_with(Usage::default).add(&u);
+                    StreamEvent::Usage(report) => {
+                        usage.get_or_insert_with(Usage::default).add(&report);
                     }
-                    // `Done` is the stream's last event (see `StreamEvent`),
-                    // so usage has already been seen when it arrives.
-                    Ok(StreamEvent::Done { .. }) => break,
-                    Err(e) => {
-                        stream_error = Some(e);
-                        break;
-                    }
+                    // Done is the last event, so usage has already been seen.
+                    StreamEvent::Done { .. } => break,
                 }
+                // A long ready burst must also let the task requesting
+                // cancellation run, without a forced yield after every item.
+                tokio::task::consume_budget().await;
             }
+            Ok(Some((text, usage)))
         };
 
-        tokio::pin!(event_loop);
-
-        match timeout {
-            Some(d) => {
-                tokio::select! {
-                    biased;
-                    _ = cancel_for_select.cancelled() => {
-                        let e = VyaneError::cancelled();
-                        let record = self.assemble_stream_record(
-                            execution_scope, task, bound, attempt_started_at, attempt_start, Err(&e),
-                        ).await;
-                        return Ok(Some(record));
-                    }
-                    _ = tokio::time::sleep(d) => {
-                        let e = VyaneError::new(
-                            ErrorKind::Timeout,
-                            format!("attempt exceeded timeout of {}ms", d.as_millis()),
-                        );
-                        let record = self.assemble_stream_record(
-                            execution_scope, task, bound, attempt_started_at, attempt_start, Err(&e),
-                        ).await;
-                        return Ok(Some(record));
-                    }
-                    _ = &mut event_loop => {}
-                }
-            }
-            None => {
-                tokio::select! {
-                    biased;
-                    _ = cancel_for_select.cancelled() => {
-                        let e = VyaneError::cancelled();
-                        let record = self.assemble_stream_record(
-                            execution_scope, task, bound, attempt_started_at, attempt_start, Err(&e),
-                        ).await;
-                        return Ok(Some(record));
-                    }
-                    _ = &mut event_loop => {}
-                }
-            }
-        }
-
-        // Event loop completed (or broke on error / Done).
-        let result: std::result::Result<(String, Option<Usage>), VyaneError> = match stream_error {
-            Some(e) => Err(e),
-            None => Ok((text.clone(), usage)),
+        let result = match timer {
+            Some((timeout, timer)) => tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(VyaneError::cancelled()),
+                _ = timer => Err(timed_out(timeout)),
+                result = stream_attempt => result,
+            },
+            None => tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(VyaneError::cancelled()),
+                result = stream_attempt => result,
+            },
         };
-        let result_ref: std::result::Result<&(String, Option<Usage>), &VyaneError> = match &result {
-            Ok(v) => Ok(v),
-            Err(e) => Err(e),
+
+        let result_ref = match &result {
+            Ok(None) => return Ok(None),
+            Ok(Some(data)) => Ok(data),
+            Err(error) => Err(error),
         };
         let mut outcome = self
             .assemble_stream_record(
@@ -1680,7 +1665,7 @@ impl Dispatcher {
                 result_ref,
             )
             .await;
-        if outcome.record.status == RunStatus::Success {
+        if let Ok(Some((text, _))) = result {
             outcome.output = Some(text);
         }
         Ok(Some(outcome))

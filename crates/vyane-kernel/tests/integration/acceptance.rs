@@ -3810,6 +3810,299 @@ impl ExecutorFactory for StreamingFactory {
     }
 }
 
+/// Fake HTTP stream with independently paced headers and body.
+#[derive(Clone)]
+struct DelayedHttpStream {
+    headers: Duration,
+    body: Duration,
+    started: Arc<tokio::sync::Notify>,
+    headers_returned: Arc<AtomicBool>,
+}
+
+impl DelayedHttpStream {
+    fn new(headers: Duration, body: Duration) -> Self {
+        Self {
+            headers,
+            body,
+            started: Arc::new(tokio::sync::Notify::new()),
+            headers_returned: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl ExecutorFactory for DelayedHttpStream {
+    fn make(&self, _target: &BoundTarget) -> Result<Executor> {
+        Ok(Executor::Chat(Arc::new(self.clone())))
+    }
+}
+
+#[async_trait]
+impl ChatClient for DelayedHttpStream {
+    fn protocol(&self) -> Protocol {
+        Protocol::OpenaiChat
+    }
+
+    async fn complete(&self, _req: ChatRequest) -> Result<ChatOutcome> {
+        unreachable!("streamed execution must not retry as a one-shot call")
+    }
+
+    async fn stream(
+        &self,
+        _req: ChatRequest,
+    ) -> Result<futures::stream::BoxStream<'static, Result<vyane_core::StreamEvent>>> {
+        self.started.notify_one();
+        tokio::time::sleep(self.headers).await;
+        self.headers_returned.store(true, Ordering::SeqCst);
+        let body = self.body;
+        Ok(Box::pin(async_stream::stream! {
+            yield Ok(vyane_core::StreamEvent::Delta("partial".into()));
+            tokio::time::sleep(body).await;
+            yield Ok(vyane_core::StreamEvent::Done { finish_reason: Some("stop".into()) });
+        }))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn dispatch_stream_cancels_before_response_headers() {
+    let adapter = DelayedHttpStream::new(Duration::from_secs(30), Duration::ZERO);
+    let ledger = MockLedger::new();
+    let d = dispatcher(
+        Arc::new(adapter.clone()),
+        ledger.clone(),
+        MockSessions::new(),
+    );
+    let task = TaskSpec::new("wait for headers");
+    let target = http_target("test", "model");
+    let cancel = CancellationToken::new();
+    let (outcome, ()) = tokio::join!(
+        d.dispatch_stream(&task, &target, cancel.clone(), |_| panic!(
+            "no event should arrive"
+        )),
+        async {
+            adapter.started.notified().await;
+            cancel.cancel();
+        },
+    );
+    let outcome = outcome.unwrap().expect("terminal receipt");
+    assert_eq!(outcome.record.status, RunStatus::Cancelled);
+    assert_eq!(outcome.record.attempts.len(), 1);
+    assert!(
+        !adapter.headers_returned.load(Ordering::SeqCst),
+        "the cancelled handshake was still awaited"
+    );
+    assert!(outcome.output.is_none());
+    assert_eq!(ledger.append_count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dispatch_stream_checks_expired_budget_before_opening() {
+    let adapter = DelayedHttpStream::new(Duration::ZERO, Duration::ZERO);
+    let ledger = MockLedger::new();
+    let d = dispatcher(
+        Arc::new(adapter.clone()),
+        ledger.clone(),
+        MockSessions::new(),
+    );
+    let mut task = TaskSpec::new("expired budget");
+    task.timeout = Some(Duration::ZERO);
+    let outcome = d
+        .dispatch_stream(
+            &task,
+            &http_target("test", "model"),
+            CancellationToken::new(),
+            |_| {},
+        )
+        .await
+        .unwrap()
+        .expect("terminal receipt");
+    assert_eq!(outcome.record.status, RunStatus::Timeout);
+    assert_eq!(ledger.append_count(), 1);
+    assert!(
+        tokio::time::timeout(Duration::ZERO, adapter.started.notified())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn dispatch_stream_shares_the_timeout_across_headers_and_body() {
+    let delay = Duration::from_secs(6);
+    let adapter = DelayedHttpStream::new(delay, delay);
+    let ledger = MockLedger::new();
+    let d = dispatcher(
+        Arc::new(adapter.clone()),
+        ledger.clone(),
+        MockSessions::new(),
+    );
+    let mut task = TaskSpec::new("one timeout for the whole attempt");
+    task.timeout = Some(Duration::from_secs(10));
+    let mut event_count = 0;
+    let outcome = d
+        .dispatch_stream(
+            &task,
+            &http_target("test", "model"),
+            CancellationToken::new(),
+            |_| {
+                event_count += 1;
+            },
+        )
+        .await
+        .unwrap()
+        .expect("terminal receipt");
+    assert_eq!(outcome.record.status, RunStatus::Timeout);
+    assert_eq!(outcome.record.attempts.len(), 1);
+    assert!(adapter.headers_returned.load(Ordering::SeqCst));
+    assert_eq!(
+        event_count, 1,
+        "the first delta arrived before the shared deadline"
+    );
+    assert!(outcome.output.is_none());
+    assert_eq!(ledger.append_count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dispatch_stream_cancels_after_first_body_event() {
+    let adapter = DelayedHttpStream::new(Duration::ZERO, Duration::from_secs(30));
+    let ledger = MockLedger::new();
+    let d = dispatcher(Arc::new(adapter), ledger.clone(), MockSessions::new());
+    let task = TaskSpec::new("cancel after receiving a partial message");
+    let cancel = CancellationToken::new();
+    let mut event_count = 0;
+    let outcome = d
+        .dispatch_stream(&task, &http_target("test", "model"), cancel.clone(), |_| {
+            event_count += 1;
+            cancel.cancel();
+        })
+        .await
+        .unwrap()
+        .expect("terminal receipt");
+    assert_eq!(outcome.record.status, RunStatus::Cancelled);
+    assert_eq!(outcome.record.attempts.len(), 1);
+    assert_eq!(event_count, 1);
+    assert!(outcome.output.is_none());
+    assert_eq!(ledger.append_count(), 1);
+}
+
+#[tokio::test]
+async fn dispatch_stream_buffered_done_cannot_win_after_callback_cancels() {
+    let factory = StreamingFactory {
+        events: vec![
+            vyane_core::StreamEvent::Delta("first".into()),
+            vyane_core::StreamEvent::Delta("buffered after cancel".into()),
+            vyane_core::StreamEvent::Done {
+                finish_reason: Some("stop".into()),
+            },
+        ],
+        scopes: Arc::new(Mutex::new(Vec::new())),
+    };
+    let ledger = MockLedger::new();
+    let d = dispatcher(Arc::new(factory), ledger.clone(), MockSessions::new());
+    let cancel = CancellationToken::new();
+    let mut callbacks = 0;
+    let outcome = d
+        .dispatch_stream(
+            &TaskSpec::new("test"),
+            &http_target("test", "model"),
+            cancel.clone(),
+            |_| {
+                callbacks += 1;
+                cancel.cancel();
+            },
+        )
+        .await
+        .unwrap()
+        .expect("terminal receipt");
+    assert_eq!(outcome.record.status, RunStatus::Cancelled);
+    assert_eq!(
+        callbacks, 1,
+        "no buffered deltas should follow cancellation"
+    );
+    assert!(outcome.output.is_none());
+    assert_eq!(ledger.append_count(), 1);
+}
+
+#[tokio::test]
+async fn dispatch_stream_buffered_done_cannot_win_after_callback_passes_deadline() {
+    let factory = StreamingFactory {
+        events: vec![
+            vyane_core::StreamEvent::Delta("first".into()),
+            vyane_core::StreamEvent::Delta("buffered after deadline".into()),
+            vyane_core::StreamEvent::Done {
+                finish_reason: Some("stop".into()),
+            },
+        ],
+        scopes: Arc::new(Mutex::new(Vec::new())),
+    };
+    let ledger = MockLedger::new();
+    let d = dispatcher(Arc::new(factory), ledger.clone(), MockSessions::new());
+    let mut task = TaskSpec::new("test");
+    task.timeout = Some(Duration::from_millis(200));
+    let mut callbacks = 0;
+    let outcome = d
+        .dispatch_stream(
+            &task,
+            &http_target("test", "model"),
+            CancellationToken::new(),
+            |_| {
+                callbacks += 1;
+                if callbacks == 1 {
+                    // A synchronous callback cannot be interrupted, but returning
+                    // from it must not allow the next ready event to win.
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            },
+        )
+        .await
+        .unwrap()
+        .expect("terminal receipt");
+    assert_eq!(outcome.record.status, RunStatus::Timeout);
+    assert_eq!(
+        callbacks, 1,
+        "no buffered deltas should follow the deadline"
+    );
+    assert!(outcome.output.is_none());
+    assert_eq!(ledger.append_count(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dispatch_stream_yields_during_long_buffered_bursts_to_allow_cancellation() {
+    let mut events = vec![vyane_core::StreamEvent::Delta("buffered".into()); 1024];
+    events.push(vyane_core::StreamEvent::Done {
+        finish_reason: Some("stop".into()),
+    });
+    let factory = StreamingFactory {
+        events,
+        scopes: Arc::new(Mutex::new(Vec::new())),
+    };
+    let ledger = MockLedger::new();
+    let d = dispatcher(Arc::new(factory), ledger.clone(), MockSessions::new());
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let cancel = CancellationToken::new();
+    let task = TaskSpec::new("test");
+    let target = http_target("test", "model");
+    let mut callbacks = 0;
+    let (outcome, ()) = tokio::join!(
+        d.dispatch_stream(&task, &target, cancel.clone(), |_| {
+            callbacks += 1;
+            if callbacks == 1 {
+                ready.notify_one();
+            }
+        }),
+        async {
+            ready.notified().await;
+            cancel.cancel();
+        },
+    );
+    let outcome = outcome.unwrap().expect("terminal receipt");
+    assert_eq!(outcome.record.status, RunStatus::Cancelled);
+    assert!(
+        (1..1024).contains(&callbacks),
+        "callback count: {callbacks}"
+    );
+    assert!(outcome.output.is_none());
+    assert_eq!(ledger.append_count(), 1);
+}
+
 /// Final result scripted for a streaming harness after it emits its events.
 #[derive(Clone)]
 enum StreamingHarnessTerminal {
