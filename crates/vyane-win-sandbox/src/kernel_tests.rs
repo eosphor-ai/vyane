@@ -116,6 +116,75 @@ fn ready_root_still_refuses_write_and_full() -> io::Result<()> {
     Ok(())
 }
 
+#[test]
+fn login_store_detection_recognizes_unified_store_and_ignores_auxiliary_files() -> io::Result<()> {
+    let f = Fixture::new()?;
+    f.init()?;
+
+    let cli_dir = f.path.join("home/.gemini/antigravity-cli");
+    let scope_dir = f.path.join("home/AppData/Roaming/antigravity");
+    fs::create_dir_all(&cli_dir)?;
+    fs::create_dir_all(&scope_dir)?;
+
+    // Auxiliary metadata/session files alone must not satisfy login_store_present.
+    File::create(cli_dir.join("antigravity-oauth-token-unified-session"))?;
+    fs::write(scope_dir.join("credential-user-scope"), b"user-scope")?;
+
+    let aux_status = inspect(&f.path, &f.name)?;
+    assert!(!aux_status.login_store_present);
+    assert!(!aux_status.available());
+    let aux_diag = diagnose_with_profile(&f.path, &f.name)?;
+    assert!(!aux_diag.status.login_store_present);
+    assert!(!aux_diag.status.available());
+    assert_eq!(aux_diag.token_leak_hits, 0);
+    assert_eq!(
+        refused(f.launch(Sandbox::ReadOnly)).to_string(),
+        "sandbox requires login or maintenance"
+    );
+
+    // Unified OAuth store satisfies readiness and must never be opened for log scanning.
+    let unified_store = cli_dir.join("antigravity-oauth-token-unified");
+    fs::write(
+        &unified_store,
+        b"ya29.synthetic-unified-store-must-never-be-counted 1//0synthetic",
+    )?;
+    let unified_status = inspect(&f.path, &f.name)?;
+    assert!(unified_status.login_store_present);
+    assert!(unified_status.available());
+    let unified_diag = diagnose_with_profile(&f.path, &f.name)?;
+    assert!(unified_diag.status.login_store_present);
+    assert!(unified_diag.status.available());
+    assert!(unified_diag.sddl_valid);
+    assert_eq!(unified_diag.token_leak_hits, 0);
+
+    // Case-variant unified filename is also recognized; removing it falls back to false.
+    fs::remove_file(&unified_store)?;
+    let mixed_case_store = cli_dir.join("Antigravity-OAuth-Token-Unified");
+    File::create(&mixed_case_store)?;
+    let mixed_status = inspect(&f.path, &f.name)?;
+    assert!(mixed_status.login_store_present);
+    assert!(mixed_status.available());
+    fs::remove_file(&mixed_case_store)?;
+    let cleared_status = inspect(&f.path, &f.name)?;
+    assert!(!cleared_status.login_store_present);
+    assert!(!cleared_status.available());
+
+    // Legacy store filenames remain supported (including empty files).
+    let legacy_store = cli_dir.join("antigravity-oauth-token");
+    File::create(&legacy_store)?;
+    let legacy_status = inspect(&f.path, &f.name)?;
+    assert!(legacy_status.login_store_present);
+    assert!(legacy_status.available());
+    fs::remove_file(&legacy_store)?;
+
+    let authstore = f.path.join("home/authstore.enc");
+    File::create(&authstore)?;
+    let authstore_status = inspect(&f.path, &f.name)?;
+    assert!(authstore_status.login_store_present);
+    assert!(authstore_status.available());
+    Ok(())
+}
+
 /// A complete initialized layout under `path`, every ACL valid except where
 /// `poison` names a directory ("" for the root) and the ACL to use for it.
 fn layout(path: &Path, sid: &Sid, poison: Option<(&str, &Acl)>) -> io::Result<()> {

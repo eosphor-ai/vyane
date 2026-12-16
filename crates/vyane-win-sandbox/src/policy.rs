@@ -74,6 +74,17 @@ pub(crate) fn environment(
 }
 
 const IGNORE: &[u8] = b"home/\nwork/\n";
+
+/// Returns `true` when `name` matches an exact known `agy` file-backed OAuth
+/// store filename (case-insensitive). Auxiliary session or scope files such as
+/// `antigravity-oauth-token-unified-session` and `credential-user-scope` are
+/// intentionally excluded.
+pub(crate) fn is_known_login_store_filename(name: &str) -> bool {
+    name.eq_ignore_ascii_case("antigravity-oauth-token")
+        || name.eq_ignore_ascii_case("antigravity-oauth-token-unified")
+        || name.eq_ignore_ascii_case("authstore.enc")
+}
+
 pub(crate) fn write_ignore(mut file: File) -> io::Result<()> {
     file.write_all(IGNORE)
 }
@@ -158,5 +169,41 @@ mod tests {
         std::fs::write(&path, b"home/\n")?;
         assert!(!check_ignore(File::open(path)?)?);
         Ok(())
+    }
+
+    #[test]
+    fn known_login_store_filenames_match_only_exact_store_files() {
+        for accepted in [
+            "antigravity-oauth-token",
+            "ANTIGRAVITY-OAUTH-TOKEN",
+            "antigravity-oauth-token-unified",
+            "Antigravity-OAuth-Token-Unified",
+            "ANTIGRAVITY-OAUTH-TOKEN-UNIFIED",
+            "authstore.enc",
+            "AUTHSTORE.ENC",
+        ] {
+            assert!(
+                is_known_login_store_filename(accepted),
+                "expected login store filename {accepted:?} to match"
+            );
+        }
+
+        for rejected in [
+            "antigravity-oauth-token-unified-session",
+            "ANTIGRAVITY-OAUTH-TOKEN-UNIFIED-SESSION",
+            "credential-user-scope",
+            "CREDENTIAL-USER-SCOPE",
+            "antigravity-oauth-token-unified.bak",
+            "antigravity-oauth-token-unified.tmp",
+            "antigravity-oauth-token-extra",
+            "authstore.enc.bak",
+            "",
+            "notes.txt",
+        ] {
+            assert!(
+                !is_known_login_store_filename(rejected),
+                "expected auxiliary or unrelated filename {rejected:?} to be rejected"
+            );
+        }
     }
 }
