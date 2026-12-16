@@ -188,14 +188,10 @@ fn store_present(path: &Path, depth: usize) -> io::Result<bool> {
         if meta.is_dir() {
             found |= store_present(&entry.path(), depth + 1)?;
         } else if meta.is_file()
-            && matches!(
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "antigravity-oauth-token" | "authstore.enc"
-            )
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(policy::is_known_login_store_filename)
         {
             found = true;
         }
