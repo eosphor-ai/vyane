@@ -423,7 +423,7 @@ fn agy_appcontainer_root_with_env(
 /// Convert `prepare_launch`'s `vendor_argv` into the argument slice passed to
 /// [`vyane_win_sandbox::AppContainerSpec`], omitting the leading executable
 /// token and trailing `--add-dir <workdir>` pair (because `vyane-win-sandbox`
-/// stages the binary and appends `--workspace <snapshot_dir>`).
+/// stages the binary and appends `--add-dir <snapshot_dir>`).
 #[must_use]
 pub fn appcontainer_vendor_args(vendor_argv: &[String]) -> Vec<OsString> {
     let without_bin = vendor_argv.get(1..).unwrap_or(&[]);
@@ -1442,6 +1442,62 @@ mod tests {
         assert_eq!(
             rel_root.resolved_appcontainer_root().unwrap_err().kind,
             ErrorKind::Config
+        );
+    }
+
+    #[test]
+    fn appcontainer_vendor_args_strips_host_add_dir_so_launcher_supplies_only_snapshot_dir() {
+        use vyane_core::EnvPolicy;
+        use vyane_core::target::ModelId;
+        use vyane_core::task::{Effort, GenParams};
+
+        let host_workdir = PathBuf::from("/workspace/host-project");
+        let snapshot_dir = PathBuf::from("/sandbox/work/0193c5a0-1234-7000-8000-000000000001");
+        let job = HarnessJob {
+            prompt: "hello".into(),
+            model: ModelId::new("example-model"),
+            protocol: vyane_core::Protocol::OpenaiResponses,
+            endpoint: None,
+            params: GenParams {
+                effort: Some(Effort::Medium),
+                ..GenParams::default()
+            },
+            workdir: Some(host_workdir.clone()),
+            sandbox: Sandbox::ReadOnly,
+            resume: Some("conv-7".into()),
+            env: EnvPolicy::scrubbed(),
+            timeout: None,
+            harness_lifecycle_reporter: None,
+        };
+
+        let prepared = AgyHarness::new().prepare_launch(&job).unwrap();
+        let host_str = host_workdir.to_string_lossy().into_owned();
+        assert_eq!(
+            prepared.vendor_argv.last_chunk::<2>(),
+            Some(&["--add-dir".to_owned(), host_str.clone()])
+        );
+
+        let stripped = appcontainer_vendor_args(&prepared.vendor_argv);
+        assert!(!stripped.iter().any(|arg| arg == "--add-dir"));
+        assert!(!stripped.iter().any(|arg| arg == "--workspace"));
+        assert!(!stripped.iter().any(|arg| arg == OsStr::new(&host_str)));
+
+        let mut child_argv = stripped;
+        child_argv.push(OsString::from(vyane_win_sandbox::SNAPSHOT_DIR_ARG));
+        child_argv.push(snapshot_dir.as_os_str().to_os_string());
+
+        assert_eq!(vyane_win_sandbox::SNAPSHOT_DIR_ARG, "--add-dir");
+        assert!(!child_argv.iter().any(|arg| arg == "--workspace"));
+        assert!(!child_argv.iter().any(|arg| arg == OsStr::new(&host_str)));
+        let add_dir_positions: Vec<usize> = child_argv
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, arg)| (arg == "--add-dir").then_some(idx))
+            .collect();
+        assert_eq!(add_dir_positions, vec![child_argv.len() - 2]);
+        assert_eq!(
+            child_argv[child_argv.len() - 1],
+            snapshot_dir.as_os_str().to_os_string()
         );
     }
 }

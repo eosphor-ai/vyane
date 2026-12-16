@@ -278,10 +278,25 @@ fn main() {
     }
 
     assert!(
-        !args.iter().any(|a| a == "--add-dir"),
-        "Windows AppContainer launch must omit host --add-dir: {args:?}"
+        !args.iter().any(|a| a == "--workspace"),
+        "Windows AppContainer launch must never pass --workspace: {args:?}"
     );
-    let workspace = PathBuf::from(arg_after(&args, "--workspace").expect("--workspace"));
+    let add_dir_positions: Vec<usize> = args
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, a)| (a == "--add-dir").then_some(idx))
+        .collect();
+    assert_eq!(
+        add_dir_positions.len(),
+        1,
+        "Windows AppContainer launch must pass exactly one --add-dir (snapshot only): {args:?}"
+    );
+    let workspace = PathBuf::from(arg_after(&args, "--add-dir").expect("--add-dir"));
+    assert_eq!(
+        workspace,
+        env::current_dir().expect("snapshot cwd"),
+        "Windows AppContainer --add-dir must point at snapshot cwd: {args:?}"
+    );
     let model = arg_after(&args, "--model").expect("--model");
 
     let mut stdin_line = String::new();
@@ -332,6 +347,21 @@ fn main() {
             .raw_os_error(),
         Some(5)
     );
+
+    if let Some((_, after)) = stdin_line.split_once("HOST_WORKDIR=")
+        && let Some((host_workdir, _)) = after.split_once("|END_WORKDIR")
+    {
+        let host_workdir_path = host_workdir.replace("\\\\", "\\");
+        assert!(
+            !args.iter().any(|a| a == &host_workdir_path),
+            "Windows AppContainer child argv must never contain host workdir {host_workdir_path:?}: {args:?}"
+        );
+        assert_ne!(
+            workspace,
+            Path::new(&host_workdir_path),
+            "Windows AppContainer --add-dir must point at snapshot, never host workdir"
+        );
+    }
 
     if let Some((_, after)) = stdin_line.split_once("HOST_SENTINEL=")
         && let Some((sentinel, _)) = after.split_once("|END_SENTINEL")
@@ -526,7 +556,8 @@ fn main() {
         // Normal read-only turn inside real Windows AppContainer.
         let mut job = base_job(fx.workspace.clone());
         job.prompt = format!(
-            "check isolation HOST_SENTINEL={}|END_SENTINEL",
+            "check isolation HOST_WORKDIR={}|END_WORKDIR HOST_SENTINEL={}|END_SENTINEL",
+            fx.workspace.display(),
             fx.host_sentinel.display()
         );
         job.params

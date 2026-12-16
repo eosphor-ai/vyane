@@ -36,6 +36,10 @@ pub const TEST_PROFILE_ENV: &str = "VYANE_AGY_AC_TEST_PROFILE";
 /// Environment variable overriding the sandbox filesystem root directory.
 pub const ROOT_ENV: &str = "VYANE_AGY_AC_ROOT";
 
+/// CLI flag appended by the AppContainer launcher to pass the read-only
+/// workspace snapshot directory to `agy`.
+pub const SNAPSHOT_DIR_ARG: &str = "--add-dir";
+
 fn is_canonical_lower_uuid(value: &str) -> bool {
     if value.len() != 36 {
         return false;
@@ -136,7 +140,7 @@ pub struct UninstallOutcome {
 }
 
 /// Arguments omit the program, prompt and workspace. The launcher supplies
-/// --workspace pointing at the snapshot. Send the prompt on stdin.
+/// `--add-dir` pointing at the snapshot. Send the prompt on stdin.
 pub struct AppContainerSpec<'a> {
     pub root: &'a Path,
     pub executable: &'a Path,

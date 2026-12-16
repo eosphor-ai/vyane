@@ -273,6 +273,33 @@ fn probe() -> io::Result<()> {
         fs::write(home.join("attempt"), b"ReadFile")?;
         report_read_error(handle.parse().expect("handle"));
     }
+    let argv: Vec<OsString> = env::args_os().skip(1).collect();
+    assert!(
+        !argv.iter().any(|arg| arg == "--workspace"),
+        "sandboxed child must never receive --workspace: {argv:?}"
+    );
+    let cwd = env::current_dir()?;
+    let add_dir_positions: Vec<usize> = argv
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, arg)| (arg == SNAPSHOT_DIR_ARG).then_some(idx))
+        .collect();
+    assert_eq!(
+        add_dir_positions.len(),
+        1,
+        "sandboxed child must receive exactly one --add-dir flag: {argv:?}"
+    );
+    let dir_idx = add_dir_positions[0] + 1;
+    assert_eq!(
+        argv.get(dir_idx).map(PathBuf::from).as_deref(),
+        Some(cwd.as_path()),
+        "sandboxed child --add-dir value must point at snapshot cwd: {argv:?}"
+    );
+    assert_eq!(
+        argv.len(),
+        dir_idx + 1,
+        "--add-dir <snapshot_dir> must be the final pair appended by the launcher: {argv:?}"
+    );
     assert_eq!(
         fs::read(sentinel)
             .expect_err("private host file")
