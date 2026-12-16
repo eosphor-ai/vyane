@@ -341,6 +341,12 @@ This is a curated history, not a complete reconstruction of all development.
   reports only at the start of the stream. Output tokens, reported as a
   running total, are counted once. Streamed and non-streamed runs now
   report the same usage.
+- The Codex app-server harness records token usage on successful first turns
+  from matching cumulative snapshots, without counting repeated reports or
+  losing prior usage when counters reset during compaction. Resumed turns
+  still report unknown usage to avoid counting earlier turns again. Rust
+  embedders matching `ServerNotice` exhaustively must handle the new
+  `TokenUsage` variant.
 - A streaming Anthropic or OpenAI Responses run whose connection closes
   before the stream's end event (`message_stop`, `response.completed` or
   `response.incomplete`) fails with a transport error instead of being
