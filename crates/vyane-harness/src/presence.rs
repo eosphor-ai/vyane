@@ -111,7 +111,18 @@ impl PresenceError {
             Self::Io(_) => "io",
         }
     }
+
+    /// Whether a proposed write exceeded the presence table's byte limit.
+    /// A filesystem size error on its own does not mean the table is full.
+    #[must_use]
+    pub fn is_table_full(&self) -> bool {
+        matches!(self, Self::Io(error) if error.get_ref().is_some_and(|source| source.is::<TableFull>()))
+    }
 }
+
+#[derive(Debug, Error)]
+#[error("presence table size limit exceeded")]
+struct TableFull;
 
 /// Explicit check-in. Empty strings leave an existing value in place.
 ///
@@ -975,6 +986,10 @@ fn encode(table: &Table) -> Result<Vec<u8>, PresenceError> {
 }
 
 fn publish(path: &Path, bytes: &[u8]) -> Result<(), PresenceError> {
+    // Never replace a readable table with a file over the reader's limit.
+    if bytes.len() as u64 > MAX_TABLE_BYTES {
+        return Err(std::io::Error::new(std::io::ErrorKind::FileTooLarge, TableFull).into());
+    }
     let mut tmp = tempfile::NamedTempFile::new_in(parent_dir(path))?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
@@ -1652,6 +1667,13 @@ mod tests {
         let wrong_type = store.list(&ListQuery::default(), 10.0).unwrap_err();
         assert_eq!(wrong_type.as_str(), "store_corrupt");
         assert_eq!(fs::read(&path).unwrap(), b"{\"agents\":[]}");
+    }
+
+    #[test]
+    fn filesystem_size_error_is_not_the_presence_table_limit() {
+        let disk_error = PresenceError::Io(std::io::Error::from(std::io::ErrorKind::FileTooLarge));
+        assert!(!disk_error.is_table_full());
+        assert_eq!(disk_error.as_str(), "io");
     }
 
     #[test]

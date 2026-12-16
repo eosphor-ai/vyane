@@ -846,6 +846,11 @@ online window. A corrupt or unreadable table exits non-zero and does not print
 that line. The file lock wait is fixed at 200 milliseconds and returns
 `store_busy` instead of waiting indefinitely.
 
+The presence file is limited to 1 MiB, including the final newline.
+A change that would exceed this limit exits 1 and reports `store_full`
+(`error.code` with `--json`) without replacing the existing table.
+An already oversized file is still reported as `store_corrupt`.
+
 The native harness calls the same library in-process
 (`vyane_harness::native::NativePresence`). That path does not spawn a second
 process and does not change Claude Code or Codex settings.

@@ -394,6 +394,81 @@ fn checkin_and_checkout_keep_keys_they_do_not_own() {
 }
 
 #[test]
+fn presence_size_limit_preserves_the_last_readable_table() {
+    const LIMIT: usize = 1024 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("presence.json");
+    let table = path_arg(&path);
+
+    // Start with the CLI's own valid row, then simulate existing foreign
+    // metadata large enough for the next update to reach the byte limit.
+    let _ = presence_json(
+        &table,
+        "checkin",
+        "1000",
+        &["--session", "alpha", "--status", "idle"],
+    );
+    let mut seeded: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    seeded["extension_data"] = Value::String(String::new());
+    let fixed_bytes = serde_json::to_vec_pretty(&seeded).unwrap().len() + 1;
+    seeded["extension_data"] = Value::String("x".repeat(LIMIT - fixed_bytes));
+    let mut fixture = serde_json::to_vec_pretty(&seeded).unwrap();
+    fixture.push(b'\n');
+    fs::write(&path, &fixture).unwrap();
+
+    // Same-width status and timestamp make this a genuine write at exactly 1 MiB.
+    let at_limit = presence_json(
+        &table,
+        "checkin",
+        "1001",
+        &["--session", "alpha", "--status", "edit"],
+    );
+    assert_eq!(at_limit["written"], true);
+    let accepted = fs::read(&path).unwrap();
+    assert_eq!(accepted.len(), LIMIT);
+    assert!(accepted != fixture, "the at-limit update did not write");
+
+    // One extra byte must refuse the write instead of poisoning later reads.
+    let over_limit = run(&[
+        "presence",
+        "checkin",
+        "--path",
+        &table,
+        "--json",
+        "--now",
+        "1002",
+        "--session",
+        "alpha",
+        "--status",
+        "edits",
+    ]);
+    assert_eq!(
+        over_limit.status.code(),
+        Some(1),
+        "{}",
+        text(&over_limit.stdout)
+    );
+    let denied: Value = serde_json::from_slice(&over_limit.stdout).unwrap();
+    assert_eq!(
+        denied,
+        serde_json::json!({
+            "status": "error",
+            "error": {"code": "store_full", "message": "presence table size limit exceeded"}
+        })
+    );
+    assert!(text(&over_limit.stderr).contains("store_full"));
+    assert!(
+        fs::read(&path).unwrap() == accepted,
+        "refused write changed the table"
+    );
+
+    let listed = presence_json(&table, "list", "1003", &[]);
+    assert_eq!(listed["count"], 1);
+    assert_eq!(listed["agents"][0]["status"], "edit");
+    assert_eq!(listed["agents"][0]["last_checkin"], 1001.0);
+}
+
+#[test]
 fn unknown_activity_is_a_usage_error_and_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("presence.json");

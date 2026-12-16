@@ -37,14 +37,19 @@ pub fn run(command: PresenceCommand) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Err(error) => {
-            eprintln!("presence error: {}: {error}", error.as_str());
+            let (code, message) = if error.is_table_full() {
+                (
+                    "store_full",
+                    "presence table size limit exceeded".to_owned(),
+                )
+            } else {
+                (error.as_str(), error.to_string())
+            };
+            eprintln!("presence error: {code}: {message}");
             if json {
                 print_json(&json!({
                     "status": "error",
-                    "error": {
-                        "code": error.as_str(),
-                        "message": error.to_string(),
-                    }
+                    "error": { "code": code, "message": message }
                 }))?;
             }
             Ok(ExitCode::from(1))
