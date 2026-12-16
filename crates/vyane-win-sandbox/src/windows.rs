@@ -1,6 +1,6 @@
 use crate::{
     policy::Stamp,
-    slots::{Maintenance, Run},
+    slots::{Maintenance, Run, SlotGuard},
     snapshot::Snapshot,
     sys_windows::{self as sys, Acl, ReadOnly, Sid, open_file, pin_dir},
     *,
@@ -470,12 +470,17 @@ struct UninstallIdleGuard {
     run_locks: Vec<(PathBuf, File)>,
 }
 
+fn is_uninstall_slot_lock_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (lower.starts_with("run-") || lower.starts_with("slot-")) && lower.ends_with(".lock")
+}
+
 fn acquire_uninstall_idle_guard(path: &Path) -> io::Result<UninstallIdleGuard> {
     probe_root_deletable(path)?;
     let root_pin = pin_dir(path)?;
     let mut slots_pin = None;
     let mut maintenance_lock = None;
-    let mut slot_locks = Vec::with_capacity(6);
+    let mut slot_locks = Vec::new();
     let mut run_locks = Vec::new();
 
     let slots_dir = path.join("slots");
@@ -497,16 +502,53 @@ fn acquire_uninstall_idle_guard(path: &Path) -> io::Result<UninstallIdleGuard> {
             }
             maintenance_lock = Some((maint_path, maint));
 
-            for index in 0..6 {
-                let slot_path = slots_dir.join(format!("slot-{index}.lock"));
-                let slot_file = open_or_create_lock_nofollow(&slot_path)?;
+            for entry in fs::read_dir(&slots_dir)? {
+                let entry = entry?;
+                let entry_path = entry.path();
+                let entry_meta = match fs::symlink_metadata(&entry_path) {
+                    Ok(meta) => meta,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "sandbox has an active slot lock",
+                        ));
+                    }
+                    Err(e) => return Err(e),
+                };
+                if snapshot::link(&entry_meta) {
+                    return Err(io::Error::other("unsafe reparse point in sandbox slots"));
+                }
+                let fname = entry.file_name();
+                let Some(name_str) = fname.to_str() else {
+                    continue;
+                };
+                if name_str.eq_ignore_ascii_case("maintenance.lock")
+                    || !is_uninstall_slot_lock_name(name_str)
+                {
+                    continue;
+                }
+                if !entry_meta.is_file() {
+                    return Err(io::Error::other("invalid lock file"));
+                }
+                let slot_file = match open_existing_lock_nofollow(&entry_path) {
+                    Ok(Some(file)) => file,
+                    Ok(None) => continue,
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "sandbox has an active slot lock",
+                        ));
+                    }
+                    Err(e) => return Err(e),
+                };
                 if !FileExt::try_lock_exclusive(&slot_file)? {
                     return Err(io::Error::new(
                         io::ErrorKind::WouldBlock,
                         "sandbox has an active slot lock",
                     ));
                 }
-                slot_locks.push((slot_path, slot_file));
+                slot_locks.push((entry_path, slot_file));
             }
         }
     }
@@ -639,7 +681,7 @@ fn remove_entry_nofollow(target: &Path, depth: usize) -> io::Result<()> {
 }
 
 /// Remove the sandbox root in a fixed fail-closed, retry-safe order while
-/// keeping `maintenance.lock` and all 6 `slot-*.lock` handles exclusively held:
+/// keeping `maintenance.lock` and all existing slot lock handles exclusively held:
 /// `work/` -> `bin/` -> `home/` -> other non-protected items -> `slots/` ->
 /// `.kopiaignore` -> `.vyane-agy-appcontainer` -> empty root directory.
 fn remove_sandbox_root_ordered(path: &Path, guard: &mut UninstallIdleGuard) -> io::Result<()> {
@@ -684,7 +726,7 @@ fn remove_sandbox_root_ordered(path: &Path, guard: &mut UninstallIdleGuard) -> i
         }
     }
 
-    // 2. `bin/` (while `maintenance.lock` and all `slot-0..5.lock` remain held).
+    // 2. `bin/` (while `maintenance.lock` and all existing slot locks remain held).
     remove_entry_nofollow(&path.join("bin"), 1)?;
 
     // 3. `home/` (while `.kopiaignore` still protects credentials from backup).
@@ -719,9 +761,13 @@ fn remove_sandbox_root_ordered(path: &Path, guard: &mut UninstallIdleGuard) -> i
             for entry in fs::read_dir(&slots_dir)? {
                 let entry = entry?;
                 let fname = entry.file_name();
-                let name_str = fname.to_string_lossy();
-                let is_held_lock = name_str == "maintenance.lock"
-                    || (0..6).any(|i| name_str == format!("slot-{i}.lock"));
+                let is_held_lock = fname
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("maintenance.lock")
+                    || guard
+                        .slot_locks
+                        .iter()
+                        .any(|(slot_path, _)| slot_path.file_name() == Some(fname.as_os_str()));
                 if !is_held_lock {
                     remove_entry_nofollow(&entry.path(), 2)?;
                 }
@@ -850,7 +896,7 @@ pub fn uninstall_with_profile(path: &Path, name: &str) -> io::Result<UninstallOu
 pub(crate) struct Active {
     pub(crate) process: sys::Process,
     _run: Option<Run>,
-    _slot: File,
+    _slot: SlotGuard,
     _pins: Vec<File>,
 }
 
@@ -882,10 +928,10 @@ fn launch(
         return Err(io::Error::other("sandbox requires login or maintenance"));
     }
     let locks = path.join("slots");
-    let slot = slots::slot(&locks)?;
     let work = path.join("work");
     let guard = Maintenance::acquire(&locks)?;
     guard.reap(&work)?;
+    let slot = guard.slot()?;
     let (args, run) = if let Some(spec) = spec {
         let run = guard.start(&work, |p| root.ro.dir.mkdir(p))?;
         drop(guard);

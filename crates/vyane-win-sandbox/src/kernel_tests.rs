@@ -661,9 +661,10 @@ fn uninstall_holds_maintenance_and_all_slot_locks_throughout_deletion_phase() ->
             "uninstall must still be mid-deletion while retry_io is blocked on bin/agy.exe"
         );
 
-        // Concurrent slot acquisition must fail closed with WouldBlock across all 6 slots.
+        // Concurrent slot acquisition must fail closed with WouldBlock while
+        // uninstall holds maintenance.lock during deletion.
         let slot_err = slots::slot(&f.path.join("slots"))
-            .expect_err("all 6 slots must remain exclusively locked during deletion");
+            .expect_err("slot acquisition must fail closed while uninstall holds maintenance.lock");
         assert_eq!(slot_err.kind(), io::ErrorKind::WouldBlock);
 
         // Concurrent maintenance lock acquisition must also see the lock held.
@@ -793,5 +794,92 @@ fn uninstall_refuses_forged_marker_directory_without_protected_sandbox_dacl() ->
             root_removed: true,
         }
     );
+    Ok(())
+}
+
+#[test]
+fn uninstall_blocks_on_eighth_concurrent_slot_legacy_slot_and_concurrent_slot_calls()
+-> io::Result<()> {
+    let f = Fixture::new()?;
+    f.init()?;
+    let slots_dir = f.path.join("slots");
+
+    // 8+ concurrent slots must all succeed simultaneously.
+    let mut held = (0..8)
+        .map(|_| slots::slot(&slots_dir))
+        .collect::<io::Result<Vec<_>>>()?;
+    let eighth = held.pop().expect("8th slot");
+    drop(held);
+
+    // Holding only the 8th concurrent slot must still block uninstall fail-closed.
+    let busy_eighth =
+        uninstall_with_profile(&f.path, &f.name).expect_err("8th active slot must block uninstall");
+    assert_eq!(busy_eighth.kind(), io::ErrorKind::WouldBlock);
+    assert!(f.path.exists() && Sid::derive(&f.name)?.registered()?);
+    drop(eighth);
+
+    // Holding a legacy slot-0.lock must also block uninstall fail-closed.
+    let legacy_path = slots_dir.join("slot-0.lock");
+    let legacy_file = open_or_create_lock_nofollow(&legacy_path)?;
+    assert!(FileExt::try_lock_exclusive(&legacy_file)?);
+    let busy_legacy = uninstall_with_profile(&f.path, &f.name)
+        .expect_err("active legacy slot-0.lock must block uninstall");
+    assert_eq!(busy_legacy.kind(), io::ErrorKind::WouldBlock);
+    assert!(f.path.exists() && Sid::derive(&f.name)?.registered()?);
+    drop(legacy_file);
+
+    // Holding the uninstall idle guard must block concurrent slot acquisition fail-closed.
+    let idle_guard = acquire_uninstall_idle_guard(&f.path)?;
+    assert_eq!(
+        slots::slot(&slots_dir)
+            .expect_err("slot acquisition must fail closed while uninstall holds maintenance.lock")
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drop(idle_guard);
+
+    // Reparse point inside slots/ must be rejected fail-closed by uninstall idle guard.
+    let external = f.temp.path().join("slots-junction-target");
+    fs::create_dir(&external)?;
+    let slots_junction = slots_dir.join("run-link.lock");
+    assert!(
+        Command::new("cmd.exe")
+            .creation_flags(0x08000000)
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&slots_junction)
+            .arg(&external)
+            .output()?
+            .status
+            .success()
+    );
+    let link_err = uninstall_with_profile(&f.path, &f.name)
+        .expect_err("reparse point inside slots/ must be refused fail-closed");
+    assert!(
+        link_err.to_string().contains("reparse point"),
+        "unexpected error: {link_err}"
+    );
+    assert!(f.path.exists() && Sid::derive(&f.name)?.registered()?);
+    fs::remove_dir(&slots_junction)?;
+
+    // Stale unlocked run-<uuid>.lock files are reaped by reap_stale_sandboxes_with_profile.
+    let stale_slot = slots_dir.join(format!("run-{}.lock", uuid::Uuid::now_v7()));
+    File::create(&stale_slot)?;
+    assert_eq!(reap_stale_sandboxes_with_profile(&f.path, &f.name)?, 0);
+    assert!(
+        !stale_slot.exists(),
+        "stale unlocked run-*.lock must be removed by reap_stale_sandboxes_with_profile"
+    );
+
+    // Once idle, uninstall removes the root (including legacy slot-0.lock) and profile cleanly.
+    let cleaned = uninstall_with_profile(&f.path, &f.name)?;
+    assert_eq!(
+        cleaned,
+        UninstallOutcome {
+            profile_deleted: true,
+            root_removed: true,
+        }
+    );
+    assert!(!f.path.exists());
+    assert!(!Sid::derive(&f.name)?.registered()?);
     Ok(())
 }
