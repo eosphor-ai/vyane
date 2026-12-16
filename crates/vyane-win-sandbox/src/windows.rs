@@ -886,20 +886,17 @@ fn launch(
     let work = path.join("work");
     let guard = Maintenance::acquire(&locks)?;
     guard.reap(&work)?;
-    let mut args = Vec::new();
-    let run = if let Some(spec) = spec {
+    let (args, run) = if let Some(spec) = spec {
         let run = guard.start(&work, |p| root.ro.dir.mkdir(p))?;
         drop(guard);
         let mut hidden = spec.hide_paths.to_vec();
         hidden.push(path.to_owned());
         Snapshot::new(spec.workspace, &hidden)?.copy(&run.path, &root.ro)?;
-        args.extend_from_slice(spec.args);
-        args.push("--workspace".into());
-        args.push(run.path.clone().into_os_string());
-        Some(run)
+        let args = policy::launch_args(spec.args, &run.path);
+        (args, Some(run))
     } else {
         drop(guard);
-        None
+        (Vec::new(), None)
     };
     let _stage = Maintenance::acquire(&locks)?;
     root.stage(exe)?;

@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     fs::File,
     io::{self, Read, Write},
     path::Path,
@@ -74,6 +75,16 @@ pub(crate) fn environment(
 }
 
 const IGNORE: &[u8] = b"home/\nwork/\n";
+
+/// Build the child argument list for a sandboxed `agy` run by preserving caller
+/// arguments and appending `--add-dir <snapshot_dir>`.
+pub(crate) fn launch_args(spec_args: &[OsString], snapshot_dir: &Path) -> Vec<OsString> {
+    let mut args = Vec::with_capacity(spec_args.len() + 2);
+    args.extend_from_slice(spec_args);
+    args.push(OsString::from(crate::SNAPSHOT_DIR_ARG));
+    args.push(snapshot_dir.as_os_str().to_os_string());
+    args
+}
 
 /// Returns `true` when `name` matches an exact known `agy` file-backed OAuth
 /// store filename (case-insensitive). Auxiliary session or scope files such as
@@ -205,5 +216,48 @@ mod tests {
                 "expected auxiliary or unrelated filename {rejected:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn launch_args_appends_add_dir_snapshot_and_never_workspace() {
+        assert_eq!(crate::SNAPSHOT_DIR_ARG, "--add-dir");
+
+        let snapshot_dir = Path::new("sandbox/work/0193c5a0-1234-7000-8000-000000000001");
+        let base = [
+            OsString::from("-p="),
+            OsString::from("--input-format"),
+            OsString::from("stream-json"),
+            OsString::from("--output-format"),
+            OsString::from("stream-json"),
+            OsString::from("--model"),
+            OsString::from("example-model"),
+        ];
+
+        let args = launch_args(&base, snapshot_dir);
+        assert_eq!(
+            args,
+            vec![
+                OsString::from("-p="),
+                OsString::from("--input-format"),
+                OsString::from("stream-json"),
+                OsString::from("--output-format"),
+                OsString::from("stream-json"),
+                OsString::from("--model"),
+                OsString::from("example-model"),
+                OsString::from("--add-dir"),
+                snapshot_dir.as_os_str().to_os_string(),
+            ]
+        );
+        assert!(!args.iter().any(|arg| arg == "--workspace"));
+        assert_eq!(args.iter().filter(|arg| *arg == "--add-dir").count(), 1);
+
+        let empty_base = launch_args(&[], snapshot_dir);
+        assert_eq!(
+            empty_base,
+            vec![
+                OsString::from("--add-dir"),
+                snapshot_dir.as_os_str().to_os_string(),
+            ]
+        );
     }
 }
