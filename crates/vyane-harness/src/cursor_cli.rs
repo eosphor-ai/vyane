@@ -81,8 +81,8 @@
 //!   the model id or into extra flags; this CLI's documented one-round JSON
 //!   surface has no separate effort flag.
 //! * Both formats read optional camelCase token counts from the terminal
-//!   `result` object's `usage`. Without a valid input or output count,
-//!   [`HarnessOutcome::usage`] stays empty.
+//!   `result` object's `usage`. Both input and output counts must be valid
+//!   for [`HarnessOutcome::usage`] to be present; missing totals are not zero.
 //!
 //! This type is not selected by the service assembler. Profiles and routing
 //! keep the Claude Code and Codex CLI support matrix. Auto, failover, and
@@ -731,7 +731,10 @@ fn parse_cursor_json(stdout: &str) -> Parsed {
     Parsed {
         text: text.to_string(),
         native_session_id: nonempty_string(obj.get("session_id")),
-        usage: crate::agent_stream::result_usage_from_value(&root),
+        usage: crate::agent_stream::result_usage_from_value(
+            &root,
+            crate::agent_stream::UsageTotals::RequireBoth,
+        ),
         is_error: is_error_flag || subtype_failed,
         subtype,
     }
@@ -1305,22 +1308,27 @@ mod tests {
     }
 
     #[test]
-    fn one_round_distinguishes_zero_usage_from_unknown_counts() {
-        let classify = |usage: &str| {
-            let doc = format!(r#"{{"type":"result","result":"ok","usage":{usage}}}"#);
-            classify_output(&doc, false).usage
-        };
-        assert_eq!(
-            classify(r#"{"inputTokens":0,"outputTokens":0}"#),
-            Some(vyane_core::Usage::default())
-        );
-        for unknown in [
-            "null",
-            r#"{"cacheReadTokens":6,"reasoningTokens":3}"#,
-            r#"{"inputTokens":-1,"outputTokens":"2"}"#,
-            r#"{"input_tokens":1,"output_tokens":2}"#,
-        ] {
-            assert_eq!(classify(unknown), None, "{unknown}");
+    fn both_formats_require_two_totals_and_keep_explicit_zeros() {
+        for stream in [false, true] {
+            let classify = |usage: &str| {
+                let doc = format!(r#"{{"type":"result","result":"ok","usage":{usage}}}"#);
+                classify_output(&doc, stream).usage
+            };
+            assert_eq!(
+                classify(r#"{"inputTokens":0,"outputTokens":0}"#),
+                Some(vyane_core::Usage::default())
+            );
+            for unknown in [
+                "null",
+                r#"{"cacheReadTokens":6,"reasoningTokens":3}"#,
+                r#"{"inputTokens":0,"reasoningTokens":2}"#,
+                r#"{"outputTokens":2,"cacheReadTokens":3}"#,
+                r#"{"inputTokens":-1,"outputTokens":2}"#,
+                r#"{"inputTokens":2,"outputTokens":"2"}"#,
+                r#"{"input_tokens":1,"output_tokens":2}"#,
+            ] {
+                assert_eq!(classify(unknown), None, "stream={stream}, {unknown}");
+            }
         }
     }
 
