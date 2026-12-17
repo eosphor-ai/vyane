@@ -165,3 +165,105 @@ fn reversed_history_window_is_still_rejected() {
     }
     assert!(!dir.path().join("ledger.jsonl").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn cursor_cli_cost_uses_disjoint_input_counts_from_the_final_result() {
+    use common::CommandEnvExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const CACHED: &str = r#"{"type":"result","result":"billing answer","session_id":"final","usage":{"inputTokens":10,"cacheReadTokens":90,"cacheWriteTokens":30,"outputTokens":20,"reasoningTokens":4}}"#;
+    const PARTIAL: &str = r#"{"type":"result","result":"billing answer","session_id":"final","usage":{"inputTokens":0,"cacheReadTokens":7}}"#;
+
+    for (stream, final_has_usage) in [(false, true), (true, true), (true, false)] {
+        let dir = common::private_tempdir();
+        let root = dir.path();
+        let cfg =
+            config("", &rates(MODEL)).replace(r#"harness = "none""#, r#"harness = "cursor-cli""#);
+        fs::write(root.join("config.toml"), cfg).expect("config");
+        let child = root.join("cursor-agent");
+        let mut script = "#!/bin/sh\nset -eu\n".to_owned();
+        if stream {
+            script.push_str(
+                "printf '%s\\n' '{\"type\":\"result\",\"result\":\"earlier\",\"session_id\":\"old\",\"usage\":{\"inputTokens\":901,\"outputTokens\":902}}'\n",
+            );
+        }
+        let terminal = if final_has_usage { CACHED } else { PARTIAL };
+        script.push_str(&format!("printf '%s\\n' '{terminal}'\n"));
+        fs::write(&child, script).expect("write fake Cursor CLI");
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o700)).expect("fixture executable");
+
+        let mut command = Command::cargo_bin("vyane").expect("vyane binary");
+        command
+            .env_clear()
+            .preserve_llvm_profile_file()
+            .env("HOME", root)
+            .env("USERPROFILE", root)
+            .env("PATH", root)
+            .env("VYANE_DATA_DIR", root)
+            .current_dir(root)
+            .timeout(std::time::Duration::from_secs(15))
+            .args([
+                "--config",
+                "config.toml",
+                "dispatch",
+                "synthetic",
+                "--profile",
+                "test",
+            ])
+            .args(["--sandbox", "read-only", "--allow-explicit-harness"]);
+        if stream {
+            command.args(["--events", "ndjson"]);
+        } else {
+            command.arg("--json");
+        }
+        let output = command.assert().success().get_output().stdout.clone();
+        let stdout = String::from_utf8(output).expect("stdout UTF-8");
+        let events: Vec<Value> = stdout
+            .lines()
+            .filter(|_| stream)
+            .map(|line| serde_json::from_str(line).expect("NDJSON event"))
+            .collect();
+        let terminal: Value = if stream {
+            events.last().expect("terminal result").clone()
+        } else {
+            serde_json::from_str(&stdout).expect("dispatch JSON")
+        };
+        assert_eq!(terminal["native_session_id"], "final");
+        assert_eq!(terminal["output"], "billing answer");
+        let record = if stream {
+            &terminal
+        } else {
+            &terminal["record"]
+        };
+        let text = fs::read_to_string(root.join("ledger.jsonl")).expect("ledger");
+        let mut lines = text.lines();
+        let row: Value = serde_json::from_str(lines.next().expect("ledger row")).expect("row JSON");
+        assert!(lines.next().is_none(), "one terminal row");
+        assert_eq!(row["run_id"], record["run_id"]);
+        assert_eq!(row["usage"], record["usage"]);
+        assert_eq!(row["status"], "success");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["type"] == "usage")
+                .count(),
+            usize::from(stream && final_has_usage)
+        );
+        if final_has_usage {
+            assert_eq!(
+                record["usage"],
+                serde_json::json!({
+                    "input_tokens": 130, "cached_input_tokens": 90,
+                    "output_tokens": 20, "reasoning_tokens": 4,
+                })
+            );
+            // Uncached 10 + cache-write 30 at input rate, read 90 at read
+            // rate, plus output (16 ordinary + 4 reasoning), each once.
+            assert_cost(record, &row, 0.000_113);
+        } else {
+            assert!(record["usage"].is_null());
+            assert_unset(record, &row);
+        }
+    }
+}

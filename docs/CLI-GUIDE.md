@@ -1285,6 +1285,12 @@ A missing rate stays empty: an omitted table or an unlisted model leaves
 price list. A run with no usage stays empty as well. A configured rate with
 zero usage can record `0`.
 
+[Cursor CLI reports uncached input, cache reads, and cache writes separately](https://forum.cursor.com/t/discrepancies-between-cursor-cli-usage-and-billing/164471/7).
+For new Cursor CLI receipts, `input_tokens` is their sum and
+`cached_input_tokens` is the read subset. With a configured rate, cache writes
+use the ordinary input rate; Vyane has no separate write rate. This is an
+estimate, not a provider charge. Earlier receipts are not rewritten.
+
 ```toml
 [cost.models."a-capable-anthropic-model"]
 input_per_mtok = 5.0
