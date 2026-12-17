@@ -80,9 +80,9 @@
 //!   effort and other [`vyane_core::GenParams`] fields are not rewritten into
 //!   the model id or into extra flags; this CLI's documented one-round JSON
 //!   surface has no separate effort flag.
-//! * The published JSON result has no token-usage object. [`HarnessOutcome::usage`]
-//!   stays empty even if a future or non-standard payload adds one. The
-//!   `type` field must be the string `result`.
+//! * Both formats read optional camelCase token counts from the terminal
+//!   `result` object's `usage`. Both input and output counts must be valid
+//!   for [`HarnessOutcome::usage`] to be present; missing totals are not zero.
 //!
 //! This type is not selected by the service assembler. Profiles and routing
 //! keep the Claude Code and Codex CLI support matrix. Auto, failover, and
@@ -345,7 +345,7 @@ impl CursorCliHarness {
     }
 
     /// Classify a run. In stream mode stdout holds many event lines; only the
-    /// last `result` line is the one-round document, and its usage is kept.
+    /// last `result` line is the one-round document.
     fn classify(&self, result: RunResult, stream: bool) -> Result<HarnessOutcome> {
         match result.termination {
             Termination::Cancelled => Err(VyaneError::cancelled()),
@@ -355,13 +355,10 @@ impl CursorCliHarness {
             )),
             Termination::Exited(code) => {
                 if code == 0 {
-                    let (document, usage) = if stream {
-                        match crate::agent_stream::last_result_line(&result.stdout) {
-                            Some(line) => (line, crate::agent_stream::result_usage(line)),
-                            None => ("", None),
-                        }
+                    let document = if stream {
+                        crate::agent_stream::last_result_line(&result.stdout).unwrap_or_default()
                     } else {
-                        (result.stdout.as_str(), None)
+                        result.stdout.as_str()
                     };
                     let parsed = parse_cursor_json(document);
                     if parsed.is_error {
@@ -380,7 +377,7 @@ impl CursorCliHarness {
                     Ok(HarnessOutcome {
                         text: parsed.text,
                         native_session_id: parsed.native_session_id,
-                        usage,
+                        usage: parsed.usage,
                         model: None,
                         exit_code: code,
                         duration: result.duration,
@@ -680,6 +677,7 @@ fn build_argv_with_format(
 struct Parsed {
     text: String,
     native_session_id: Option<String>,
+    usage: Option<vyane_core::Usage>,
     is_error: bool,
     subtype: Option<String>,
 }
@@ -689,7 +687,7 @@ struct Parsed {
 /// The document is a single JSON object. `result` is the answer text and must
 /// be a string (an empty string is a present answer). `session_id` is kept
 /// when it is a non-empty string. `duration_ms`, `duration_api_ms`,
-/// `request_id`, and any `usage` object are ignored.
+/// and `request_id` are ignored. Optional usage follows the stream format.
 ///
 /// A zero exit is not terminal evidence by itself. Malformed output, a
 /// non-object document, a non-`result` type, or an object without a string
@@ -733,6 +731,10 @@ fn parse_cursor_json(stdout: &str) -> Parsed {
     Parsed {
         text: text.to_string(),
         native_session_id: nonempty_string(obj.get("session_id")),
+        usage: crate::agent_stream::result_usage_from_value(
+            &root,
+            crate::agent_stream::UsageTotals::RequireBoth,
+        ),
         is_error: is_error_flag || subtype_failed,
         subtype,
     }
@@ -749,6 +751,7 @@ fn missing(detail: &'static str) -> Parsed {
     Parsed {
         text: format!("cursor-cli output ended without a one-round JSON result: {detail}"),
         native_session_id: None,
+        usage: None,
         is_error: true,
         subtype: Some("missing_result".to_string()),
     }
@@ -1273,6 +1276,60 @@ mod tests {
         assert_eq!(parsed.text, "line1\nline2");
         assert_eq!(parsed.native_session_id.as_deref(), Some("cursor-session"));
         assert_eq!(parsed.subtype.as_deref(), Some("success"));
+    }
+
+    fn classify_output(stdout: &str, stream: bool) -> HarnessOutcome {
+        let result = RunResult {
+            termination: Termination::Exited(0),
+            stdout: stdout.to_owned(),
+            stderr: String::new(),
+            stdin_write_error: None,
+            duration: std::time::Duration::ZERO,
+        };
+        CursorCliHarness::new().classify(result, stream).unwrap()
+    }
+
+    #[test]
+    fn one_round_usage_matches_the_same_stream_result() {
+        let result = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","usage":{"inputTokens":12,"outputTokens":3,"cacheReadTokens":40,"cacheWriteTokens":5,"reasoningTokens":0}}"#;
+        let expected = vyane_core::Usage {
+            input_tokens: 12,
+            output_tokens: 3,
+            cached_input_tokens: Some(40),
+            reasoning_tokens: Some(0),
+        };
+        for stream in [true, false] {
+            assert_eq!(
+                classify_output(result, stream).usage,
+                Some(expected),
+                "stream={stream}"
+            );
+        }
+    }
+
+    #[test]
+    fn both_formats_require_two_totals_and_keep_explicit_zeros() {
+        for stream in [false, true] {
+            let classify = |usage: &str| {
+                let doc = format!(r#"{{"type":"result","result":"ok","usage":{usage}}}"#);
+                classify_output(&doc, stream).usage
+            };
+            assert_eq!(
+                classify(r#"{"inputTokens":0,"outputTokens":0}"#),
+                Some(vyane_core::Usage::default())
+            );
+            for unknown in [
+                "null",
+                r#"{"cacheReadTokens":6,"reasoningTokens":3}"#,
+                r#"{"inputTokens":0,"reasoningTokens":2}"#,
+                r#"{"outputTokens":2,"cacheReadTokens":3}"#,
+                r#"{"inputTokens":-1,"outputTokens":2}"#,
+                r#"{"inputTokens":2,"outputTokens":"2"}"#,
+                r#"{"input_tokens":1,"output_tokens":2}"#,
+            ] {
+                assert_eq!(classify(unknown), None, "stream={stream}, {unknown}");
+            }
+        }
     }
 
     #[test]
