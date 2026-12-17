@@ -110,12 +110,17 @@ pub(crate) fn last_result_line(stdout: &str) -> Option<&str> {
     })
 }
 
-/// Token usage from a stream `result` line (`inputTokens`, `outputTokens`,
+/// Token usage from a stream `result` line.
+pub(crate) fn result_usage(result_line: &str) -> Option<Usage> {
+    let value: Value = serde_json::from_str(result_line).ok()?;
+    result_usage_from_value(&value)
+}
+
+/// Token usage from a parsed `result` envelope (`inputTokens`, `outputTokens`,
 /// `reasoningTokens`, `cacheReadTokens`). Counts are stored as reported;
 /// cache reads are not added into the input count. `None` when the object
 /// is absent or has neither input nor output count.
-pub(crate) fn result_usage(result_line: &str) -> Option<Usage> {
-    let value: Value = serde_json::from_str(result_line).ok()?;
+pub(crate) fn result_usage_from_value(value: &Value) -> Option<Usage> {
     let usage = value.get("usage")?.as_object()?;
     let count = |key: &str| usage.get(key).and_then(Value::as_u64);
     let input = count("inputTokens");

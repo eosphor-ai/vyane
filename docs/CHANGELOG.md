@@ -264,6 +264,8 @@ This is a curated history, not a complete reconstruction of all development.
 
 ### Fixed
 
+- Cursor CLI one-shot JSON now retains the same optional token counts as
+  streaming dispatch. Missing usage stays unknown; explicit zeros are kept.
 - The deterministic router now tries the next stage, tag, tier, or default
   preference when a matching provider is unavailable, preserving the selected
   preference's model and effort. Existing frontier rejection and unkeyed
