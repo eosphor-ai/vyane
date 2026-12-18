@@ -2889,12 +2889,17 @@ async fn run_durable_task_cancel(
             .ok_or_else(|| anyhow!("durable task `{id}` disappeared after cancellation"))?;
         Ok(finish_requested_cancel(id, paths, &current).await)
     } else {
-        let interrupted = interrupt_current_task(
-            store,
-            id,
-            Some(record.executor_epoch),
-            FailureCode::ControlUnavailable,
-        )?;
+        // Unix confirmed both owned process groups are gone. With no
+        // worker settlement, account for the published run as a lost worker.
+        // Off Unix the PID probe can also return false on an inspection
+        // error, which is not enough evidence to synthesize a ledger record.
+        let failure_code = if cfg!(unix) {
+            FailureCode::WorkerLost
+        } else {
+            FailureCode::ControlUnavailable
+        };
+        let interrupted =
+            interrupt_current_task(store, id, Some(record.executor_epoch), failure_code)?;
         Ok(report_cancel_interruption(
             id,
             paths,
@@ -5722,22 +5727,22 @@ mod tests {
                 chrono::Utc::now(),
             )
             .unwrap();
+        let storage = test_storage(directory.path());
         let paths = TaskPaths::new(&directory.path().join("tasks"), &created.id);
+        paths.ensure_dir().unwrap();
+        paths
+            .write_run_plan(&sample_run_plan("0198c0de-0000-7000-8000-00000000a010"))
+            .unwrap();
 
-        let observed = reconcile_detached_process(
-            &store,
-            &test_storage(directory.path()),
-            &paths,
-            running.clone(),
-        )
-        .unwrap();
+        let observed =
+            reconcile_detached_process(&store, &storage, &paths, running.clone()).unwrap();
         assert_eq!(observed, running);
         assert_eq!(
             store.get(LOCAL_TASK_OWNER, &created.id).unwrap().unwrap(),
             running
         );
 
-        let _ = refuse_unverifiable_cancel(
+        let exit = refuse_unverifiable_cancel(
             &store,
             &created.id,
             &paths,
@@ -5746,11 +5751,14 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(exit, ExitCode::from(1));
         assert_eq!(
             store.get(LOCAL_TASK_OWNER, &created.id).unwrap().unwrap(),
             running,
             "a failed identity probe must not terminalize a live worker"
         );
+        assert!(ledger_lines(&storage).is_empty());
+        assert!(paths.run_plan().exists());
     }
 
     #[test]

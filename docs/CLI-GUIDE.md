@@ -90,11 +90,14 @@ session and labels; no task text and no paths). When `vyane task status`,
 `vyane task list`, `vyane task cancel` or the MCP task tools settle the task
 `interrupted` with `worker_lost`, they append one terminal run record with
 status `interrupted` and `error` `worker_lost` for that run id, so `history`
-shows the run. Use `vyane history --status interrupted --json` to list these
-runs separately from errors and cancellations. The append is skipped when the
-worker had already appended a record for that run id, and the check runs
-under the ledger lock, so repeated and concurrent reads leave exactly one
-record. A worker lost before it dispatched has no plan and no run record.
+shows the run. On Unix, this also covers forced cancellation when both owned
+process groups are confirmed gone but the worker did not settle the task.
+Any missing run record is written as interrupted, not cancelled. Use
+`vyane history --status interrupted --json` to list these runs separately from
+errors and cancellations. If the worker already appended a record for that run
+id, the original record is kept. The check runs under the ledger lock, so
+repeated and concurrent reads leave exactly one record. A worker lost before
+it dispatched has no plan and no run record.
 The duplicate check looks only at the live ledger, not the history archive.
 
 These three tools exist only on the `vyane mcp` server, stdio or `--http`;

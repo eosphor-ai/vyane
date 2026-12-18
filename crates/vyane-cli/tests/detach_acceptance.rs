@@ -1582,6 +1582,7 @@ async fn forced_cancel_kills_stubborn_nested_harness_when_worker_is_stopped() {
     let processes =
         spawn_stubborn_detached_harness(&config_dir, &data_dir, &bin_dir, "run stubborn harness")
             .await;
+    let original_plan = fs::read(processes.sidecar.with_file_name("run-plan.json"));
 
     unix_signal_pid(processes.worker_pid, 19); // SIGSTOP: block token forwarding.
     assert!(unix_pid_alive(processes.worker_pid));
@@ -1591,9 +1592,12 @@ async fn forced_cancel_kills_stubborn_nested_harness_when_worker_is_stopped() {
         .env("PATH", &processes.path)
         .env("VYANE_DATA_DIR", data_dir.path())
         .args(["task", "cancel", &processes.id])
+        .timeout(Duration::from_secs(40))
         .assert()
         .code(1)
-        .stderr(predicate::str::contains("interrupted"));
+        .stderr(predicate::str::contains(
+            "kill delivered; worker did not settle metadata",
+        ));
 
     assert!(
         wait_group_empty(processes.harness_pgid, Duration::from_secs(8)),
@@ -1614,10 +1618,32 @@ async fn forced_cancel_kills_stubborn_nested_harness_when_worker_is_stopped() {
         !processes.sidecar.exists(),
         "dead nested controller sidecar was not cleared"
     );
+    let original_plan: Value =
+        serde_json::from_slice(&original_plan.expect("run plan before cancellation"))
+            .expect("run plan JSON");
+    let run_id = original_plan["run_id"].as_str().expect("planned run ID");
+
+    // Read storage directly before any status/list/cancel invocation: a CLI
+    // reconciliation read could otherwise hide an unaccounted cancellation.
+    assert!(
+        data_dir.path().join("ledger.jsonl").is_file(),
+        "forced cancellation must write the planned run receipt before task status"
+    );
+    let initial_records = ledger_records(data_dir.path());
+    assert_eq!(initial_records.len(), 1);
+    assert_eq!(initial_records[0]["run_id"], run_id);
+    assert_eq!(initial_records[0]["status"], "interrupted");
+    assert_eq!(initial_records[0]["error"], "worker_lost");
+
     let final_status =
         task_status_json(data_dir.path(), &processes.id).expect("terminal durable status");
     assert_eq!(final_status["state"], "interrupted");
-    assert_eq!(final_status["failure_code"], "control_unavailable");
+    assert_eq!(final_status["ledger_run_id"], run_id);
+    assert_eq!(final_status["failure_code"], "worker_lost");
+
+    // Reconcile repeatedly and verify history still exposes the one row.
+    assert_one_lost_worker_run(data_dir.path(), &processes.id);
+    assert_eq!(ledger_records(data_dir.path()), initial_records);
 }
 
 /// SIGKILL bypasses the worker's reporter Drop path. A direct cancel must use
