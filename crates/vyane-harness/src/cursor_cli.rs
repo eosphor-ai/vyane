@@ -83,6 +83,8 @@
 //! * Both formats read optional camelCase token counts from the terminal
 //!   `result` object's `usage`. Both input and output counts must be valid
 //!   for [`HarnessOutcome::usage`] to be present; missing totals are not zero.
+//!   Cursor CLI counts uncached input separately from cache reads and writes.
+//!   Normalize all three into total input, with cache reads as a subset.
 //!
 //! This type is not selected by the service assembler. Profiles and routing
 //! keep the Claude Code and Codex CLI support matrix. Auto, failover, and
@@ -94,6 +96,7 @@ use std::path::Path;
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
+use vyane_core::Usage;
 use vyane_core::error::{ErrorKind, Result, VyaneError};
 use vyane_core::target::{Endpoint, HarnessKind, Sandbox};
 use vyane_core::traits::{Harness, HarnessJob, HarnessOutcome, HarnessStreamEvent};
@@ -731,13 +734,31 @@ fn parse_cursor_json(stdout: &str) -> Parsed {
     Parsed {
         text: text.to_string(),
         native_session_id: nonempty_string(obj.get("session_id")),
-        usage: crate::agent_stream::result_usage_from_value(
-            &root,
-            crate::agent_stream::UsageTotals::RequireBoth,
-        ),
+        usage: parse_cursor_usage(&root),
         is_error: is_error_flag || subtype_failed,
         subtype,
     }
+}
+
+/// Cursor CLI (not the Cursor SDK) reports three disjoint input counts.
+/// Normalize them here so priced cache reads replace part of the total;
+/// cache writes use the existing ordinary input rate. Invalid reported
+/// cache counts or an unrepresentable total leave usage unknown.
+fn parse_cursor_usage(root: &Value) -> Option<Usage> {
+    let mut usage = crate::agent_stream::result_usage_from_value(
+        root,
+        crate::agent_stream::UsageTotals::RequireBoth,
+    )?;
+    let counts = root.get("usage")?.as_object()?;
+    let cache_count = |key| match counts.get(key) {
+        None | Some(Value::Null) => Some(0),
+        Some(value) => value.as_u64(),
+    };
+    usage.input_tokens = usage
+        .input_tokens
+        .checked_add(cache_count("cacheReadTokens")?)?
+        .checked_add(cache_count("cacheWriteTokens")?)?;
+    Some(usage)
 }
 
 fn nonempty_string(value: Option<&Value>) -> Option<String> {
@@ -1293,7 +1314,7 @@ mod tests {
     fn one_round_usage_matches_the_same_stream_result() {
         let result = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","usage":{"inputTokens":12,"outputTokens":3,"cacheReadTokens":40,"cacheWriteTokens":5,"reasoningTokens":0}}"#;
         let expected = vyane_core::Usage {
-            input_tokens: 12,
+            input_tokens: 57,
             output_tokens: 3,
             cached_input_tokens: Some(40),
             reasoning_tokens: Some(0),
@@ -1326,9 +1347,50 @@ mod tests {
                 r#"{"inputTokens":-1,"outputTokens":2}"#,
                 r#"{"inputTokens":2,"outputTokens":"2"}"#,
                 r#"{"input_tokens":1,"output_tokens":2}"#,
+                r#"{"inputTokens":2,"outputTokens":3,"cacheReadTokens":-1}"#,
+                r#"{"inputTokens":2,"outputTokens":3,"cacheWriteTokens":"0"}"#,
+                r#"{"inputTokens":18446744073709551615,"outputTokens":2,"cacheReadTokens":1}"#,
+                r#"{"inputTokens":18446744073709551614,"outputTokens":2,"cacheReadTokens":1,"cacheWriteTokens":1}"#,
             ] {
                 assert_eq!(classify(unknown), None, "stream={stream}, {unknown}");
             }
+        }
+    }
+
+    #[test]
+    fn cursor_cache_usage_keeps_optional_counts_and_exact_u64_max() {
+        for (counts, total, cached) in [
+            (r#"{"inputTokens":3,"outputTokens":4}"#, 3, None),
+            (
+                r#"{"inputTokens":3,"outputTokens":4,"cacheReadTokens":null}"#,
+                3,
+                None,
+            ),
+            (
+                r#"{"inputTokens":0,"outputTokens":0,"cacheReadTokens":0,"cacheWriteTokens":0}"#,
+                0,
+                Some(0),
+            ),
+            (
+                r#"{"inputTokens":0,"outputTokens":0,"cacheReadTokens":12}"#,
+                12,
+                Some(12),
+            ),
+            (
+                r#"{"inputTokens":0,"outputTokens":0,"cacheWriteTokens":12}"#,
+                12,
+                None,
+            ),
+            (
+                r#"{"inputTokens":18446744073709551613,"outputTokens":2,"cacheReadTokens":1,"cacheWriteTokens":1}"#,
+                u64::MAX,
+                Some(1),
+            ),
+        ] {
+            let result = format!(r#"{{"type":"result","result":"ok","usage":{counts}}}"#);
+            let usage = classify_output(&result, false).usage.unwrap();
+            assert_eq!(usage.input_tokens, total, "{counts}");
+            assert_eq!(usage.cached_input_tokens, cached, "{counts}");
         }
     }
 

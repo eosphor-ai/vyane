@@ -264,6 +264,10 @@ This is a curated history, not a complete reconstruction of all development.
 
 ### Fixed
 
+- Cursor CLI receipts now include uncached input, cache reads and cache writes
+  in their total input, so configured prices count each bucket once. The
+  existing input rate applies to cache writes, and old receipts are unchanged.
+  Missing required counts, invalid cache counts and overflow stay unknown.
 - Cursor CLI one-shot JSON and streaming dispatch retain usage when the final
   result includes both input and output counts. Missing or incomplete usage
   stays unknown; explicit zeros are kept.

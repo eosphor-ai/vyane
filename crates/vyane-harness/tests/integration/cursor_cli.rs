@@ -892,7 +892,9 @@ async fn stream_maps_events_and_reads_the_final_result_line() {
         Some("6d3e16b9-8745-4b30-8f33-a676c1ae1dde")
     );
     let usage = outcome.usage.unwrap();
-    assert_eq!((usage.input_tokens, usage.output_tokens), (12, 3));
+    assert_eq!((usage.input_tokens, usage.output_tokens), (16, 3));
+    assert_eq!(usage.cached_input_tokens, Some(4));
+    assert_eq!(usage.reasoning_tokens, Some(1));
 
     let argv = read_lines(&argv_file);
     assert!(contains_window(&argv, &["--output-format", "stream-json"]));
