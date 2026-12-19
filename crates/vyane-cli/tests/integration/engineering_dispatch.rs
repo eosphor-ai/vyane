@@ -69,6 +69,16 @@ model = "other"
         .expect("config");
     }
 
+    fn extend_config(&self, settings: &str) {
+        use std::io::Write;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(self.root.path().join("config.toml"))
+            .expect("config")
+            .write_all(settings.as_bytes())
+            .expect("extend config");
+    }
+
     fn command(&self) -> Command {
         let root = self.root.path();
         let mut command = Command::cargo_bin("vyane").expect("binary");
@@ -205,6 +215,88 @@ fn answer() -> ResponseTemplate {
         "choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],
         "usage":{"prompt_tokens":3,"completion_tokens":2}
     }))
+}
+
+const OVERRIDE: &[&str] = &["--profile", "backup", "-m", "fixture"];
+
+async fn reject_duplicate_model(extra: &[&str]) {
+    let f = Fixture::new(answer()).await;
+    f.extend_config("[profiles.backup.params.extra]\nmodel = \"other\"\n");
+    let output = f
+        .command()
+        .arg("check")
+        .args(JOB)
+        .args(OVERRIDE)
+        .args(extra)
+        .output()
+        .expect("dispatch");
+    let requests = f.server.received_requests().await.expect("requests");
+    // A JSON map would collapse the duplicate keys and hide the conflict.
+    assert!(
+        requests.is_empty(),
+        "unexpected raw bodies: {:?}",
+        requests
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.body))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(output.status.code(), Some(2));
+    let receipt: Value = serde_json::from_slice(&output.stdout).expect("error receipt");
+    assert_eq!(receipt["status"], "error");
+    assert!(
+        receipt["error"]
+            .as_str()
+            .expect("message")
+            .contains("params.extra.model")
+    );
+    assert_eq!(receipt["retryable"], false);
+    assert!(receipt.get("dispatch_run_id").is_none());
+    assert!(!f.root.path().join("data/ledger.jsonl").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_collision_is_rejected_before_send() {
+    reject_duplicate_model(&[]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_collision_is_rejected_before_explicit_send() {
+    reject_duplicate_model(&["--allow-explicit-harness"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn model_override_agrees_with_wire_receipt_and_cost() {
+    for extra in [&[][..], &["--allow-explicit-harness"]] {
+        let f = Fixture::new(answer()).await;
+        f.extend_config(
+            r#"
+[cost.models.fixture]
+input_per_mtok = 1.0
+output_per_mtok = 2.0
+
+[cost.models.other]
+input_per_mtok = 10.0
+output_per_mtok = 20.0
+"#,
+        );
+        let receipt = f.dispatch(&[JOB, OVERRIDE, extra].concat(), 0);
+        let requests = f.server.received_requests().await.expect("requests");
+        assert_eq!(requests.len(), 1);
+        let raw = std::str::from_utf8(&requests[0].body).expect("raw request");
+        assert_eq!(raw.matches("\"model\"").count(), 1, "{raw}");
+        let body: Value = serde_json::from_str(raw).expect("request");
+        assert_eq!(body["model"], "fixture");
+        assert_eq!(receipt["model"], body["model"]);
+        let ledger = fs::read_to_string(f.root.path().join("data/ledger.jsonl")).expect("ledger");
+        let row: Value = serde_json::from_str(&ledger).expect("one record");
+        for record in [&receipt["record"], &row] {
+            assert_eq!(record["target"]["model"], body["model"]);
+            assert_eq!(record["cost_usd"], receipt["total_cost_usd"]);
+        }
+        // Three input and two output tokens at the requested model's rates.
+        let cost = receipt["total_cost_usd"].as_f64().expect("estimate");
+        assert!((cost - 0.000_007).abs() < 1e-12, "{cost}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

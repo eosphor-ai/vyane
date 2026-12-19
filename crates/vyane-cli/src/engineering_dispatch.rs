@@ -169,6 +169,12 @@ pub(crate) fn validate_plan(args: &DispatchArgs, chain: &[BoundTarget]) -> Resul
     let [bound] = chain else {
         bail!("engineering dispatch requires one target without failover")
     };
+    // Flattened parameters can add a second model key after profile resolution.
+    // The receipt and cost estimate must describe the only model sent.
+    ensure!(
+        !bound.params.extra.contains_key("model"),
+        "engineering dispatch rejects params.extra.model; set the profile model or use --model"
+    );
     let model = bound.target.model.as_str();
     ensure!(
         !model.trim().is_empty()
