@@ -36,6 +36,7 @@ use crate::cli::{
 };
 use crate::daemon_client::DaemonWorkflowClient;
 use crate::dispatch_input::TargetSelection;
+use crate::engineering_dispatch;
 use crate::output::{BroadcastJson, BroadcastRow, DurableTaskStatusJson, RunJson, TaskRow};
 use crate::task::proc::{
     IdentityCheck, SIGKILL, SIGTERM, pgid_of, process_birth_fingerprint, process_group_alive,
@@ -608,15 +609,17 @@ fn dispatch_flag_rejection(args: &DispatchArgs, selection: &TargetSelection) -> 
     } else {
         return None;
     };
-    report_input_error(args.events.is_some(), message);
+    report_input_error(args, message);
     Some(ExitCode::from(2))
 }
 
 /// Report an input-phase failure on stderr and, in events mode, as the
-/// terminal `error` event on stdout. Callers exit 2.
-fn report_input_error(events: bool, message: &str) {
+/// terminal `error` event on stdout. Engineering callers get one JSON error.
+fn report_input_error(args: &DispatchArgs, message: &str) {
     eprintln!("{}", crate::output::format_config_error_line(message));
-    if events {
+    if args.engineering.active() {
+        engineering_dispatch::emit_error(message);
+    } else if args.events.is_some() {
         crate::dispatch_events::emit_error(message, 2);
     }
 }
@@ -639,16 +642,16 @@ fn explicit_harness_dispatcher(
     config: ResolvedConfig,
     runtime: &Runtime,
 ) -> vyane_kernel::Dispatcher {
-    scoped_harness_dispatcher(config, runtime, true, false)
+    scoped_dispatcher(config, runtime, true, None)
 }
 
 /// Scope per-dispatch adapter choices without changing admission, the
 /// permission ceiling, persistence, or rates on the shared runtime.
-fn scoped_harness_dispatcher(
+fn scoped_dispatcher(
     config: ResolvedConfig,
     runtime: &Runtime,
     admit_explicit: bool,
-    disable_codex_fast_mode: bool,
+    foreground: Option<&DispatchArgs>,
 ) -> vyane_kernel::Dispatcher {
     let harness_sandbox_ceiling = config
         .harness_permission_ceilings
@@ -658,8 +661,11 @@ fn scoped_harness_dispatcher(
         });
     let model_rates = config.model_rates.clone();
     let mut factory = vyane_service::AssemblerFactory::new(config);
-    if disable_codex_fast_mode {
+    if foreground.is_some_and(|args| args.fast == Some(false)) {
         factory = factory.with_codex_fast_mode_disabled();
+    }
+    if foreground.is_some_and(|args| args.engineering.active()) {
+        factory = factory.with_direct_http_retries_disabled();
     }
     let factory: Arc<dyn vyane_kernel::ExecutorFactory> = if admit_explicit {
         Arc::new(ExplicitAssemblerFactory(factory))
@@ -678,6 +684,9 @@ fn scoped_harness_dispatcher(
 /// How a foreground dispatch reports its progress and result on stdout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DispatchOutputMode {
+    Engineering {
+        timeout_s: u64,
+    },
     /// Answer text (and streamed deltas) as plain text.
     Text,
     /// One pretty JSON document at the end (`--json`).
@@ -688,7 +697,13 @@ enum DispatchOutputMode {
 
 impl DispatchOutputMode {
     fn from_args(args: &DispatchArgs) -> Self {
-        if args.events.is_some() {
+        if args.engineering.active() {
+            Self::Engineering {
+                timeout_s: args
+                    .timeout
+                    .unwrap_or(engineering_dispatch::DEFAULT_TIMEOUT_S),
+            }
+        } else if args.events.is_some() {
             Self::Events
         } else if args.json {
             Self::Json
@@ -720,6 +735,13 @@ fn finish_foreground_dispatch(
     mode: DispatchOutputMode,
     outcome: vyane_kernel::DispatchOutcome,
 ) -> Result<ExitCode> {
+    if let DispatchOutputMode::Engineering { timeout_s } = mode {
+        engineering_dispatch::emit_outcome(&outcome, timeout_s);
+        return Ok(exit_for_completed_dispatch(
+            outcome.record.status,
+            &outcome.persistence,
+        ));
+    }
     if mode == DispatchOutputMode::Events {
         crate::dispatch_events::emit_outcome(&outcome);
         return Ok(exit_for_completed_dispatch(
@@ -744,6 +766,10 @@ fn finish_foreground_dispatch(
 }
 
 async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> Result<ExitCode> {
+    if let Err(error) = engineering_dispatch::prepare(&mut args) {
+        report_input_error(&args, &error.to_string());
+        return Ok(ExitCode::from(2));
+    }
     let (selection, overrides) = match TargetSelection::from_flags(
         args.target.as_deref(),
         args.provider.as_deref(),
@@ -753,7 +779,7 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
     ) {
         Ok(selection) => selection,
         Err(error) => {
-            report_input_error(args.events.is_some(), &format!("{error:#}"));
+            report_input_error(&args, &format!("{error:#}"));
             return Ok(ExitCode::from(2));
         }
     };
@@ -767,7 +793,7 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
     ) {
         Ok(request) => request,
         Err(error) => {
-            report_input_error(args.events.is_some(), &format!("{error:#}"));
+            report_input_error(&args, &format!("{error:#}"));
             return Ok(ExitCode::from(2));
         }
     };
@@ -777,7 +803,10 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
     let task_text = match crate::dispatch_input::resolve_task(args.task.take()) {
         Ok(task) => task,
         Err(error) => {
-            report_input_error(args.events.is_some(), &error.to_string());
+            report_input_error(&args, &error.to_string());
+            if args.engineering.active() && error == crate::dispatch_input::TaskInputError::Empty {
+                return Ok(ExitCode::from(1));
+            }
             return Ok(ExitCode::from(2));
         }
     };
@@ -846,13 +875,21 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
                 args.allow_explicit_harness,
                 &mut task,
             )?;
+            let plan = engineering_dispatch::freeze_plan(&args, plan, &task, &loaded.config)?;
             vyane_kernel::validate_explicit_native_resume(&task, &plan.chain)?;
             Ok((loaded, plan, task))
         });
     let (loaded, plan, mut task) = match phase {
         Ok(value) => value,
         Err(error) => {
-            report_input_error(args.events.is_some(), &format!("{error:#}"));
+            report_input_error(&args, &format!("{error:#}"));
+            if args.engineering.active()
+                && error
+                    .downcast_ref::<VyaneError>()
+                    .is_some_and(|e| e.kind == ErrorKind::NotFound)
+            {
+                return Ok(ExitCode::from(1));
+            }
             return Ok(ExitCode::from(2));
         }
     };
@@ -885,7 +922,7 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
                 Some(runtime)
             }
             Err(error) => {
-                report_input_error(args.events.is_some(), &format!("{error:#}"));
+                report_input_error(&args, &format!("{error:#}"));
                 return Ok(ExitCode::from(2));
             }
         }
@@ -965,6 +1002,10 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
         // No run record exists for this failure, so the terminal event is
         // `error`. `main` still prints the error on stderr and exits 1.
         crate::dispatch_events::emit_dispatch_error(error);
+    } else if args.engineering.active()
+        && let Err(error) = &result
+    {
+        engineering_dispatch::emit_error(&format!("{error:#}"));
     }
     result
 }
@@ -984,15 +1025,8 @@ async fn run_foreground_dispatch(
         Some(runtime) => runtime,
         None => Runtime::new(loaded.config.clone(), StoragePaths::resolve()?)?,
     };
-    let disable_codex_fast_mode = args.fast == Some(false);
-    let scoped = (admit_explicit || disable_codex_fast_mode).then(|| {
-        scoped_harness_dispatcher(
-            loaded.config,
-            &runtime,
-            admit_explicit,
-            disable_codex_fast_mode,
-        )
-    });
+    let scoped = (admit_explicit || args.fast == Some(false) || args.engineering.active())
+        .then(|| scoped_dispatcher(loaded.config, &runtime, admit_explicit, Some(args)));
     let dispatcher = scoped.as_ref().unwrap_or(&runtime.dispatcher);
     // Built once and shared by both the streaming attempt and the
     // non-streaming fallback below, so a ctrl-c during the streaming path is
