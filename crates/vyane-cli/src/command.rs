@@ -875,7 +875,7 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
                 args.allow_explicit_harness,
                 &mut task,
             )?;
-            engineering_dispatch::validate_plan(&args, &plan.chain)?;
+            let plan = engineering_dispatch::freeze_plan(&args, plan, &task, &loaded.config)?;
             vyane_kernel::validate_explicit_native_resume(&task, &plan.chain)?;
             Ok((loaded, plan, task))
         });

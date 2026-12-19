@@ -6,8 +6,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail, ensure};
 use clap::Args;
 use serde_json::json;
-use vyane_core::{AdapterTransport, BoundTarget, Effort, Protocol, RunStatus};
+use vyane_config::ResolvedConfig;
+use vyane_core::{
+    APPLIED_EFFORT_LABEL, AdapterTransport, BoundTarget, Effort, GenParams, Protocol, RunStatus,
+    Sandbox, TaskSpec,
+};
 use vyane_kernel::DispatchOutcome;
+use vyane_service::DispatchPlan;
 
 use crate::cli::{DispatchArgs, SandboxArg};
 
@@ -195,11 +200,102 @@ fn validate_http_params(bound: &BoundTarget) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_plan(args: &DispatchArgs, chain: &[BoundTarget]) -> Result<()> {
-    if !args.engineering.active() {
-        return Ok(());
+// The kernel builds both HarnessJob and RunRecord from this single target.
+// Construct it from the adapter's typed inputs, never an open-ended flag map.
+// In particular, profile defaults must not reach the kernel's effort-dropping
+// fallback, and aliases must never be read again at argv construction time.
+fn harness_target(
+    bound: BoundTarget,
+    task: &TaskSpec,
+    config: &ResolvedConfig,
+    explicit: bool,
+) -> Result<BoundTarget> {
+    let Some(kind) = &bound.target.harness else {
+        bail!("engineering dispatch requires a named CLI adapter")
+    };
+    let capabilities = kind.capabilities();
+    ensure!(
+        (kind.is_builtin_pool() || (explicit && kind.is_explicit_only()))
+            && task.sandbox == Sandbox::ReadOnly
+            && capabilities.supports_sandbox(task.sandbox),
+        "engineering dispatch requires an admitted read-only adapter"
+    );
+    ensure!(
+        task.session.is_none() && task.native_resume.is_none(),
+        "engineering dispatch cannot resume a session"
+    );
+    let model = bound.target.model.as_str();
+    ensure!(
+        !model.starts_with('-') && !model.chars().any(|c| c.is_whitespace() || c.is_control()),
+        "engineering dispatch requires a single CLI model identifier"
+    );
+    let workdir = task.workdir.as_deref();
+    ensure!(
+        workdir.is_none_or(|dir| !dir.as_os_str().as_encoded_bytes().starts_with(b"-")),
+        "engineering dispatch workdir cannot be a CLI option"
+    );
+    match kind.as_str() {
+        "agy" => {
+            vyane_service::validate_agy_model_syntax(model)?;
+            ensure!(
+                workdir.is_some_and(|dir| !dir.as_os_str().is_empty()),
+                "engineering dispatch requires an explicit workdir for agy"
+            );
+        }
+        // These adapters put the task on argv without an option terminator.
+        "opencode" | "codebuddy" | "kimi-code" => ensure!(
+            !task.prompt.trim_start().starts_with('-'),
+            "engineering dispatch cannot pass an option-shaped task to {kind}"
+        ),
+        "claude-code" | "codex-cli" | "cursor-cli" => {}
+        _ => bail!("unsupported adapter for engineering dispatch"),
     }
-    let [bound] = chain else {
+    // A provider can otherwise inject a second model (or other launch
+    // settings) independently of the validated argv.
+    if let Ok(provider) = config.providers.get(bound.target.provider.as_str()) {
+        for (key, source) in &provider.env_inject {
+            ensure!(
+                matches!(
+                    (kind.as_str(), key.as_str(), source.as_str()),
+                    ("claude-code", "ANTHROPIC_MODEL", "model")
+                        | ("claude-code", "ANTHROPIC_BASE_URL", "base_url")
+                        | (
+                            "claude-code",
+                            "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN",
+                            "api_key"
+                        )
+                        | ("codex-cli", "OPENAI_API_KEY", "api_key")
+                ),
+                "engineering dispatch cannot verify this CLI environment override"
+            );
+        }
+    }
+    let effort = bound.params.effort;
+    ensure!(
+        effort.is_none_or(|level| capabilities.supports_effort(level)),
+        "engineering dispatch cannot apply the selected effort to {kind}"
+    );
+    let params = GenParams {
+        effort,
+        ..Default::default()
+    };
+    ensure!(
+        bound.params == params,
+        "engineering dispatch only supports structured effort for {kind}. Remove params.extra and other generation parameters"
+    );
+    Ok(BoundTarget { params, ..bound })
+}
+
+pub(crate) fn freeze_plan(
+    args: &DispatchArgs,
+    mut plan: DispatchPlan,
+    task: &TaskSpec,
+    config: &ResolvedConfig,
+) -> Result<DispatchPlan> {
+    if !args.engineering.active() {
+        return Ok(plan);
+    }
+    let Ok([bound]) = <[BoundTarget; 1]>::try_from(plan.chain) else {
         bail!("engineering dispatch requires one target without failover")
     };
     // Flattened parameters can add a second model key after profile resolution.
@@ -208,9 +304,6 @@ pub(crate) fn validate_plan(args: &DispatchArgs, chain: &[BoundTarget]) -> Resul
         !bound.params.extra.contains_key("model"),
         "engineering dispatch rejects params.extra.model; set the profile model or use --model"
     );
-    if bound.transport == AdapterTransport::DirectHttp {
-        validate_http_params(bound)?;
-    }
     let model = bound.target.model.as_str();
     ensure!(
         !model.trim().is_empty()
@@ -227,7 +320,21 @@ pub(crate) fn validate_plan(args: &DispatchArgs, chain: &[BoundTarget]) -> Resul
             .is_none_or(|p| p == bound.target.provider.as_str()),
         "engineering dispatch provider mismatch"
     );
-    Ok(())
+    ensure!(
+        args.effort
+            .is_none_or(|level| Some(level) == bound.params.effort),
+        "engineering dispatch effort mismatch"
+    );
+    let explicit = args.allow_explicit_harness || plan.profile_admits_explicit_harness;
+    plan.chain = vec![match bound.transport {
+        AdapterTransport::DirectHttp => {
+            validate_http_params(&bound)?;
+            bound
+        }
+        AdapterTransport::CliWrap => harness_target(bound, task, config, explicit)?,
+        _ => bail!("unsupported transport for engineering dispatch"),
+    }];
+    Ok(plan)
 }
 
 pub(crate) fn emit_outcome(outcome: &DispatchOutcome, timeout_s: u64) {
@@ -244,6 +351,12 @@ pub(crate) fn emit_outcome(outcome: &DispatchOutcome, timeout_s: u64) {
         "sandbox": record.sandbox, "token_usage": record.usage, "total_cost_usd": record.cost_usd,
         "timeout_s": timeout_s, "persistence_complete": complete, "retryable": false,
     });
+    if record.target.harness.is_some() {
+        // Values sent to the child. Only the child's own report can populate
+        // observed_model. There is no equivalent observed effort in the API.
+        receipt["requested_model"] = json!(record.target.model);
+        receipt["requested_effort"] = json!(record.labels.get(APPLIED_EFFORT_LABEL));
+    }
     if let Some(id) = &outcome.native_session_id {
         receipt["native_session_id"] = json!(id);
     }

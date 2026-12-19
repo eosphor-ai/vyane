@@ -1,4 +1,6 @@
 //! Engineering callers consume one JSON document, even without --json.
+mod harness;
+
 use crate::common::{CommandEnvExt as _, private_tempdir};
 use assert_cmd::Command;
 use serde_json::{Value, json};
@@ -86,7 +88,10 @@ model = "other"
     }
 
     fn command(&self) -> Command {
-        let root = self.root.path();
+        Self::isolated_command(self.root.path())
+    }
+
+    fn isolated_command(root: &std::path::Path) -> Command {
         let mut command = Command::cargo_bin("vyane").expect("binary");
         command
             .env_clear()
