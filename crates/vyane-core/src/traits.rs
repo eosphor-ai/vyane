@@ -154,13 +154,26 @@ pub struct HarnessJob {
 /// carrying an executable directory handle.
 #[derive(Debug, Clone, Default)]
 pub struct HarnessExecutionContext {
+    verify_route: bool,
     pinned_workdir: Option<PinnedWorkdir>,
     spawn_authority: Option<HarnessSpawnAuthority>,
 }
 
 impl HarnessExecutionContext {
+    /// Require the adapter to check trusted routing evidence before reporting success.
+    #[must_use]
+    pub fn with_route_verification(mut self) -> Self {
+        self.verify_route = true;
+        self
+    }
+
+    pub fn verify_route(&self) -> bool {
+        self.verify_route
+    }
+
     pub fn with_pinned_workdir(pinned_workdir: PinnedWorkdir) -> Self {
         Self {
+            verify_route: false,
             pinned_workdir: Some(pinned_workdir),
             spawn_authority: None,
         }
@@ -169,6 +182,7 @@ impl HarnessExecutionContext {
     /// Construct a context carrying only a live subprocess-spawn authority.
     pub fn with_spawn_authority(spawn_authority: HarnessSpawnAuthority) -> Self {
         Self {
+            verify_route: false,
             pinned_workdir: None,
             spawn_authority: Some(spawn_authority),
         }
@@ -181,6 +195,7 @@ impl HarnessExecutionContext {
         spawn_authority: HarnessSpawnAuthority,
     ) -> Self {
         Self {
+            verify_route: false,
             pinned_workdir: Some(pinned_workdir),
             spawn_authority: Some(spawn_authority),
         }

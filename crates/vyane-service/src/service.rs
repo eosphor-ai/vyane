@@ -47,9 +47,7 @@ use crate::outcomes::{
     validate_outcome_group_by,
 };
 use crate::owner::OwnerContext;
-use crate::routing::{
-    DispatchPlan, plan_dispatch, plan_dispatch_with_effort, plan_dispatch_with_overrides,
-};
+use crate::routing::{DispatchPlan, plan_dispatch};
 use crate::rules::{ServiceRules, ServiceRulesConfig};
 use crate::secret_hook::{RunCredentialOffer, RunSecretError, RunSecretLease, SecretBrokerHook};
 use crate::selector::{RequestTargetOverrides, resolve_target_chain, split_targets};
@@ -633,6 +631,7 @@ impl From<SessionSnapshot> for SessionView {
 /// authentication and multi-user REST wiring remain separate concerns.
 #[derive(Clone)]
 pub struct VyaneService {
+    routing: crate::ManagedRouting,
     loaded: Arc<LoadedConfig>,
     runtime: Arc<Runtime>,
     storage_paths: Arc<StoragePaths>,
@@ -667,7 +666,16 @@ impl VyaneService {
     /// Assemble from an already-loaded config.
     pub fn from_loaded(loaded: LoadedConfig) -> Result<Self> {
         let paths = StoragePaths::resolve()?;
-        Self::from_loaded_with_paths(loaded, paths)
+        let mut service = Self::from_loaded_with_paths(loaded, paths)?;
+        service.routing = crate::ManagedRouting::from_env();
+        Ok(service)
+    }
+
+    /// Pin the operator's policy for an embedded service. Request payloads cannot set this.
+    #[must_use]
+    pub fn with_routing_policy(mut self, path: PathBuf) -> Self {
+        self.routing = crate::ManagedRouting::new(path);
+        self
     }
 
     /// Assemble from an already-loaded config and explicit storage paths.
@@ -678,6 +686,7 @@ impl VyaneService {
     pub fn from_loaded_with_paths(loaded: LoadedConfig, paths: StoragePaths) -> Result<Self> {
         let runtime = Runtime::new(loaded.config.clone(), paths.clone())?;
         Ok(Self {
+            routing: crate::ManagedRouting::default(),
             loaded: Arc::new(loaded),
             runtime: Arc::new(runtime),
             storage_paths: Arc::new(paths),
@@ -721,6 +730,7 @@ impl VyaneService {
     #[must_use]
     pub fn with_runtime(&self, runtime: Runtime) -> Self {
         Self {
+            routing: self.routing.clone(),
             loaded: Arc::clone(&self.loaded),
             runtime: Arc::new(runtime),
             storage_paths: Arc::clone(&self.storage_paths),
@@ -739,6 +749,7 @@ impl VyaneService {
     pub fn with_rules_manifest(&self, config: &ServiceRulesConfig) -> Result<Self> {
         let rules = ServiceRules::load(config)?;
         Ok(Self {
+            routing: self.routing.clone(),
             loaded: Arc::clone(&self.loaded),
             runtime: Arc::clone(&self.runtime),
             storage_paths: Arc::clone(&self.storage_paths),
@@ -757,6 +768,7 @@ impl VyaneService {
     #[must_use]
     pub fn with_secret_broker(&self, broker: SecretBroker) -> Self {
         Self {
+            routing: self.routing.clone(),
             loaded: Arc::clone(&self.loaded),
             runtime: Arc::clone(&self.runtime),
             storage_paths: Arc::clone(&self.storage_paths),
@@ -1547,10 +1559,15 @@ impl VyaneService {
         task: &mut TaskSpec,
         effort: Option<Effort>,
     ) -> Result<DispatchPlan> {
-        if overrides.harness.is_none() && overrides.model.is_none() {
-            return plan_dispatch_with_effort(&self.loaded, selector, task, None, effort);
-        }
-        plan_dispatch_with_overrides(&self.loaded, selector, overrides, task, None, effort)
+        self.routing.plan(
+            &self.loaded,
+            selector,
+            overrides,
+            task,
+            None,
+            effort,
+            crate::DispatchCallerOrigin::RemoteBoundary,
+        )
     }
 
     /// Fan out one task across multiple targets concurrently.
@@ -2182,6 +2199,13 @@ fn write_dispatch_audit(owner: &str, audit_path: &Path, selector: &str, outcome:
 }
 
 impl OwnerScopedService {
+    /// Scope task metadata to one request, keeping the same owner and policy.
+    pub fn for_task_class(&self, class: Option<crate::TaskClass>, labels: &[String]) -> Self {
+        let mut scoped = self.clone();
+        scoped.service.routing = self.service.routing.clone().for_request(class, labels);
+        scoped
+    }
+
     /// Loaded configuration shared across owner scopes.
     #[must_use]
     pub fn config(&self) -> &LoadedConfig {
@@ -2825,6 +2849,7 @@ mod tests {
             secrets: BTreeMap::new(),
         };
         VyaneService {
+            routing: crate::ManagedRouting::default(),
             loaded: Arc::new(loaded),
             runtime: Arc::new(Runtime {
                 dispatcher,

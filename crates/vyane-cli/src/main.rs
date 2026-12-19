@@ -70,7 +70,24 @@ use clap::Parser;
 #[tokio::main]
 async fn main() -> ExitCode {
     app::init_tracing();
-    match command::run(cli::Cli::parse()).await {
+    let cli = match cli::Cli::try_parse() {
+        Ok(cli) => cli,
+        // clap includes rejected values in its diagnostics. A managed
+        // launcher must not echo them before policy admission can run.
+        Err(err)
+            if err.use_stderr()
+                && std::env::var_os("VYANE_ROUTING_POLICY").is_some()
+                && std::env::args_os()
+                    .skip(1)
+                    .take_while(|a| a != "--")
+                    .any(|a| a == "dispatch") =>
+        {
+            eprintln!("{}", vyane_service::ROUTING_DENIED);
+            return ExitCode::from(2);
+        }
+        Err(err) => err.exit(),
+    };
+    match command::run(cli).await {
         Ok(code) => code,
         Err(err) => {
             eprintln!("{}", crate::output::format_error_line(&format!("{err:#}")));

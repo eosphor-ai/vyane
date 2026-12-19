@@ -546,7 +546,7 @@ pub fn harness_backed_provider(config: &ResolvedConfig, provider: &str) -> bool 
 /// direct HTTP: it uses the single harness its profiles bind, and fails when
 /// there is none or more than one rather than silently changing the
 /// execution layer.
-fn provider_harness(config: &ResolvedConfig, provider: &str) -> Result<Option<String>> {
+pub(crate) fn provider_harness(config: &ResolvedConfig, provider: &str) -> Result<Option<String>> {
     if !harness_backed_provider(config, provider) {
         return Ok(None);
     }

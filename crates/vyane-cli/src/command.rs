@@ -816,7 +816,10 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
                 task.session = Some(SessionRef::try_new(session.clone())?);
             }
             task.native_resume = args.resume.clone();
-            let plan = vyane_service::plan_dispatch_with_overrides_and_origin(
+            let routing = vyane_service::ManagedRouting::from_env()
+                .for_request(args.task_class, &args.label)
+                .require_path(args.routing_policy.as_deref())?;
+            let plan = routing.plan(
                 &loaded,
                 &selector,
                 &overrides,
@@ -827,6 +830,12 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
                     allow_explicit_harness_flag: args.allow_explicit_harness,
                 },
             )?;
+            // Provider shorthand can synthesize a configured default. Managed
+            // dispatch requires the caller to identify the model explicitly.
+            if task.labels.contains_key("routing.managed")
+                && (args.detach || (args.provider.is_some() && args.model.is_none())) {
+                bail!(vyane_service::ROUTING_DENIED);
+            }
             if args.fast.is_some()
                 && !matches!(plan.chain.as_slice(), [bound]
                     if bound.transport == AdapterTransport::CliWrap
@@ -4666,6 +4675,7 @@ fn print_run_json(
     println!(
         "{}",
         serde_json::to_string_pretty(&RunJson {
+            routing: vyane_service::RoutingReceipt::from_record(&record),
             record,
             output,
             persistence,

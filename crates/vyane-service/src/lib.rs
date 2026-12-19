@@ -100,6 +100,8 @@ mod history_stats;
 mod inprocess_agent;
 mod kernel_boundary;
 mod kernel_store;
+mod managed_routing;
+pub use managed_routing::{ManagedRouting, ROUTING_DENIED, RoutingReceipt, TaskClass};
 mod message;
 mod native_authority;
 mod native_permissions;

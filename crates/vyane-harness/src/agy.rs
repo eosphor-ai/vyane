@@ -121,6 +121,7 @@ pub struct AgyPreparedLaunch {
 #[derive(Debug, Clone)]
 pub struct AgyHarness {
     bin: String,
+    expected_model: Option<String>,
     allowed_models: Option<BTreeSet<String>>,
     state_dir: Option<PathBuf>,
     ac_root: Option<PathBuf>,
@@ -134,6 +135,7 @@ impl AgyHarness {
     pub fn new() -> Self {
         Self {
             bin: BIN.to_owned(),
+            expected_model: None,
             allowed_models: None,
             state_dir: None,
             ac_root: None,
@@ -147,6 +149,7 @@ impl AgyHarness {
     pub fn with_binary(bin: impl Into<String>) -> Self {
         Self {
             bin: bin.into(),
+            expected_model: None,
             allowed_models: None,
             state_dir: None,
             ac_root: None,
@@ -195,6 +198,7 @@ impl AgyHarness {
     ) -> Self {
         Self {
             bin: bin.into(),
+            expected_model: None,
             allowed_models: None,
             state_dir: None,
             ac_root: None,
@@ -303,9 +307,13 @@ impl AgyHarness {
             Termination::TimedOut => {
                 Err(VyaneError::new(ErrorKind::Timeout, "agy harness timed out"))
             }
-            Termination::Exited(code) => {
-                classify_exit(code, &result.stdout, &result.stderr, result.duration)
-            }
+            Termination::Exited(code) => classify_exit(
+                code,
+                &result.stdout,
+                &result.stderr,
+                result.duration,
+                self.expected_model.as_deref(),
+            ),
         }
     }
 
@@ -323,6 +331,7 @@ impl AgyHarness {
         let ac_profile = self.resolved_appcontainer_profile()?;
         let bin = self.bin.clone();
         let search_path = self.lookup_search_path();
+        let expected_model = self.expected_model.clone();
         let sandbox = job.sandbox;
         let timeout = job.timeout;
 
@@ -333,6 +342,7 @@ impl AgyHarness {
                 &ac_root,
                 &ac_profile,
                 prepared,
+                expected_model.as_deref(),
                 sandbox,
                 timeout,
                 cancel,
@@ -907,9 +917,38 @@ fn classify_exit(
     stdout: &str,
     stderr: &str,
     duration: Duration,
+    expected_model: Option<&str>,
 ) -> Result<HarnessOutcome> {
     let mut lines: Vec<String> = stdout.lines().map(ToOwned::to_owned).collect();
-    lines.extend(stderr.lines().map(ToOwned::to_owned));
+    if let Some(expected) = expected_model {
+        // Only the structured stdout stream is evidence. Check every init
+        // before reducing to the last one, never text, labels, or stderr.
+        let (family, level) = expected
+            .rsplit_once('-')
+            .ok_or_else(|| VyaneError::config("managed routing denied"))?;
+        for event in parsed_events(&lines) {
+            if event.get("event").and_then(Value::as_str) != Some("init") {
+                continue;
+            }
+            if let Some(init) = event.get("init")
+                && (init
+                    .get("model")
+                    .filter(|v| !v.is_null())
+                    .is_some_and(|v| v.as_str() != Some(expected) && v.as_str() != Some(family))
+                    || init
+                        .get("effort")
+                        .filter(|v| !v.is_null())
+                        .is_some_and(|v| v.as_str() != Some(level)))
+            {
+                return Err(VyaneError::new(
+                    ErrorKind::HarnessFailed,
+                    "managed routing mismatch",
+                ));
+            }
+        }
+    } else {
+        lines.extend(stderr.lines().map(ToOwned::to_owned));
+    }
     let parsed = parse_agy_output(&lines);
 
     if code != 0 {
@@ -947,6 +986,7 @@ fn execute_windows_appcontainer_turn(
     ac_root: &Path,
     ac_profile: &str,
     prepared: AgyPreparedLaunch,
+    expected_model: Option<&str>,
     sandbox: Sandbox,
     timeout: Option<Duration>,
     cancel: CancellationToken,
@@ -1116,7 +1156,13 @@ fn execute_windows_appcontainer_turn(
                     .filter(|&c| c != 0)
                     .unwrap_or(1)
             };
-            classify_exit(exit_code, &stdout_text, &stderr_text, elapsed)
+            classify_exit(
+                exit_code,
+                &stdout_text,
+                &stderr_text,
+                elapsed,
+                expected_model,
+            )
         }
     }
 }
@@ -1155,6 +1201,25 @@ impl Harness for AgyHarness {
         {
             false
         }
+    }
+
+    async fn run_scoped(
+        &self,
+        job: HarnessJob,
+        context: vyane_core::HarnessExecutionContext,
+        cancel: CancellationToken,
+    ) -> Result<HarnessOutcome> {
+        if context.pinned_workdir().is_some() || context.spawn_authority().is_some() {
+            return Err(VyaneError::unsupported(
+                "agy does not support pinned or live-authority execution",
+            ));
+        }
+        if !context.verify_route() {
+            return self.run(job, cancel).await;
+        }
+        let mut scoped = self.clone();
+        scoped.expected_model = Some(job.model.as_str().to_owned());
+        scoped.run(job, cancel).await
     }
 
     async fn run(&self, job: HarnessJob, cancel: CancellationToken) -> Result<HarnessOutcome> {
@@ -1368,18 +1433,53 @@ mod tests {
     }
 
     #[test]
+    fn managed_routing_accepts_only_consistent_stdout_init_evidence() {
+        let success = r#"{"event":"result","result":{"status":"SUCCESS","response":"ok"}}"#;
+        let good = r#"{"event":"init","init":{"model":"sample-high"}}"#;
+        let wrong = r#"{"event":"init","init":{"model":"other-high"}}"#;
+        let wrong_level = r#"{"event":"init","init":{"model":"sample-high","effort":"low"}}"#;
+        let run = |init: &str| {
+            classify_exit(
+                0,
+                &format!("{init}\n{success}"),
+                wrong,
+                Duration::ZERO,
+                Some("sample-high"),
+            )
+        };
+        assert_eq!(run("").unwrap().model, None);
+        assert_eq!(
+            run(&good.replace("sample-high", "sample"))
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("sample")
+        );
+        assert_eq!(run(good).unwrap().model.as_deref(), Some("sample-high"));
+        for init in [
+            wrong.to_string(),
+            format!("{wrong}\n{good}"),
+            wrong_level.into(),
+        ] {
+            assert_eq!(run(&init).unwrap_err().message, "managed routing mismatch");
+        }
+    }
+
+    #[test]
     fn classify_exit_maps_success_and_failures() {
         let ok_stdout = r#"{"event":"result","result":{"status":"SUCCESS","response":"ok","conversation_id":"c1","usage":{"input_tokens":5,"output_tokens":3}}}"#;
-        let outcome = classify_exit(0, ok_stdout, "", Duration::from_millis(50)).unwrap();
+        let outcome = classify_exit(0, ok_stdout, "", Duration::from_millis(50), None).unwrap();
         assert_eq!(outcome.text, "ok");
         assert_eq!(outcome.native_session_id.as_deref(), Some("c1"));
         assert_eq!(outcome.exit_code, 0);
 
-        let err_zero = classify_exit(0, "no json here", "", Duration::from_millis(10)).unwrap_err();
+        let err_zero =
+            classify_exit(0, "no json here", "", Duration::from_millis(10), None).unwrap_err();
         assert_eq!(err_zero.kind, ErrorKind::HarnessFailed);
         assert!(err_zero.message.contains(MISSING_RESULT_ERROR));
 
-        let err_nonzero = classify_exit(2, "", "boom", Duration::from_millis(10)).unwrap_err();
+        let err_nonzero =
+            classify_exit(2, "", "boom", Duration::from_millis(10), None).unwrap_err();
         assert_eq!(err_nonzero.kind, ErrorKind::HarnessFailed);
         assert!(err_nonzero.message.contains("code 2"));
     }

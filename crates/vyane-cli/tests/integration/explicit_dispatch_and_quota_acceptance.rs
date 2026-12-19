@@ -2602,3 +2602,207 @@ max_sandbox = "read-only"
 
     accept_task.abort();
 }
+
+#[test]
+fn managed_routing_checks_profile_aliases_before_capability_admission() {
+    let dir = common::private_tempdir();
+    let root = dir.path();
+    let config = root.join("config.toml");
+    fs::write(
+        &config,
+        r#"
+[providers.sample]
+base_url = ""
+auth_style = "bearer"
+protocol = "openai_chat"
+default_model = "sample-high"
+
+[profiles.defaulted]
+provider = "sample"
+protocol = "openai_chat"
+harness = "agy"
+model = "sample-high"
+
+[profiles.alias]
+provider = "local"
+protocol = "cli"
+harness = "agy"
+model = "sample-high"
+allow_explicit_harness = true
+"#,
+    )
+    .unwrap();
+    let policy = root.join("policy.json");
+    let (bin, marker) = install_agy_marker(root);
+    let run = |args: &[&str]| {
+        vyane(root)
+            .env("PATH", &bin)
+            .env("VYANE_ROUTING_POLICY", &policy)
+            .arg("--config")
+            .arg(&config)
+            .args([
+                "dispatch",
+                "--profile",
+                "alias",
+                "--sandbox",
+                "write",
+                "--json",
+            ])
+            .arg("--workdir")
+            .arg(root)
+            .args(args)
+            .arg("synthetic")
+            .output()
+            .unwrap()
+    };
+    let denied = |args: &[&str]| {
+        let result = run(args);
+        assert_exit_2(&result, "managed routing denied");
+        let (stdout, stderr) = output_text(&result);
+        assert!(!format!("{stdout}{stderr}").contains("private-sentinel"));
+    };
+    denied(&["--model", "sample-high"]);
+    for invalid in [
+        r#"{"version":2,"rules":[]}"#,
+        r#"{"version":1,"version":1,"rules":[]}"#,
+        r#"{"version":1,"rules":[{"model":"sample-high","effort":"medium","harness":"agy","task_class":"general"}]}"#,
+        "private-sentinel",
+    ] {
+        fs::write(&policy, invalid).unwrap();
+        denied(&["--model", "sample-high"]);
+    }
+    fs::write(
+        &policy,
+        r#"{"version":1,"rules":[
+        {"harness":"agy","model":"sample-high","effort":"high","task_class":"general"},
+        {"harness":"agy","model":"small-high","effort":"high","task_class":"light"}
+    ]}"#,
+    )
+    .unwrap();
+    let implicit = vyane(root)
+        .env("PATH", &bin)
+        .env("VYANE_ROUTING_POLICY", &policy)
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "dispatch",
+            "--provider",
+            "sample",
+            "--allow-explicit-harness",
+            "--sandbox",
+            "write",
+            "synthetic",
+        ])
+        .output()
+        .unwrap();
+    assert_exit_2(&implicit, "managed routing denied");
+    // No workdir: the adapter fails before launch. The completed error
+    // record must still distinguish the original request from observation.
+    for managed in [false, true] {
+        let mut cmd = vyane(root);
+        cmd.env("PATH", &bin)
+            .env_remove("VYANE_ROUTING_POLICY")
+            .arg("--config")
+            .arg(&config)
+            .args([
+                "dispatch",
+                "--profile",
+                "alias",
+                "--model",
+                "sample",
+                "--effort",
+                "high",
+                "--routing-policy",
+            ])
+            .arg(&policy)
+            .args(["--json", "synthetic"]);
+        if managed {
+            cmd.env("VYANE_ROUTING_POLICY", &policy);
+        }
+        let result = cmd.output().unwrap();
+        if !managed {
+            assert_exit_2(&result, "managed routing denied");
+            continue;
+        }
+        assert_eq!(result.status.code(), Some(1));
+        let body: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(body["record"]["target"]["model"], "sample-high");
+        assert_eq!(body["record"]["attempts"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            body["routing"],
+            json!({
+                "requested_model":"sample", "requested_effort":"high",
+                "actual_model":null, "actual_effort":null
+            })
+        );
+    }
+    for args in [
+        vec!["--model", "sample-high"],
+        vec!["--model", "sample", "--effort", "high"],
+        vec![
+            "--model",
+            "sample-high",
+            "--effort",
+            "high",
+            "--routing-policy",
+            policy.to_str().unwrap(),
+        ],
+        vec!["--model", "small-high", "--task-class", "light"],
+    ] {
+        let result = run(&args);
+        let (_, stderr) = output_text(&result);
+        assert!(stderr.contains("exceeds profile max_sandbox"), "{stderr}");
+    }
+    for args in [
+        vec!["--model", "sample"],
+        vec!["--model", "sample-high", "--effort", "medium"],
+        vec!["--model", "sample-high-high"],
+        vec!["--model", "sample-high", "--effort", "private-sentinel"],
+        vec!["--model", "sample-high", "--model", "private-sentinel"],
+        vec![
+            "--model",
+            "small-high",
+            "--task-class",
+            "light",
+            "--task-class",
+            "general",
+        ],
+        vec!["--model", "private-sentinel-high"],
+        vec!["--model", "small-high"],
+        vec![
+            "--model",
+            "small-high",
+            "--task-class",
+            "light",
+            "--label",
+            "role=reviewer",
+        ],
+        vec![
+            "--model",
+            "small-high",
+            "--task-class",
+            "light",
+            "--label",
+            "job.critical=true",
+            "--label",
+            "job.critical=false",
+        ],
+        vec![
+            "--model",
+            "sample-high",
+            "--allow-explicit-harness",
+            "--harness",
+            "opencode",
+        ],
+        vec![
+            "--model",
+            "sample-high",
+            "--routing-policy",
+            "private-sentinel",
+        ],
+        vec!["--model", "sample-high", "--detach"],
+    ] {
+        denied(&args);
+    }
+    assert!(!marker.exists());
+}

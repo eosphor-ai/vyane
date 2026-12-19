@@ -1864,6 +1864,12 @@ pub struct DispatchArgs {
     /// failover legs follow the profile effort rules.
     #[arg(long, value_name = "LEVEL")]
     pub effort: Option<vyane_core::Effort>,
+    /// Workload classification for managed dispatch (general or light).
+    #[arg(long, value_name = "CLASS")]
+    pub task_class: Option<vyane_service::TaskClass>,
+    /// Require a single managed agy target and verify the operator's absolute policy path.
+    #[arg(long, value_name = "PATH")]
+    pub routing_policy: Option<PathBuf>,
     /// Pass --disable fast_mode to one foreground codex-cli target. Only
     /// false is supported; omit this option to keep the native default.
     #[arg(long, action = clap::ArgAction::Set, value_name = "BOOL", hide_possible_values = true)]
