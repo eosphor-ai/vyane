@@ -79,6 +79,12 @@ model = "other"
             .expect("extend config");
     }
 
+    fn set_protocol(&self, protocol: &str) {
+        let path = self.root.path().join("config.toml");
+        let config = fs::read_to_string(&path).expect("config");
+        fs::write(path, config.replace("openai_chat", protocol)).expect("protocol");
+    }
+
     fn command(&self) -> Command {
         let root = self.root.path();
         let mut command = Command::cargo_bin("vyane").expect("binary");
@@ -218,6 +224,172 @@ fn answer() -> ResponseTemplate {
 }
 
 const OVERRIDE: &[&str] = &["--profile", "backup", "-m", "fixture"];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passthrough_cannot_change_effort_stream_or_duplicate_fields() {
+    let high = &["--effort", "high"][..];
+    let mut unexpected = Vec::new();
+    for extra in [&[][..], &["--allow-explicit-harness"]] {
+        for (protocol, settings, flags, diagnostic) in [
+            (
+                "openai_chat",
+                "extra.reasoning_effort = 'low'",
+                high,
+                "reasoning_effort",
+            ),
+            ("openai_chat", "extra.stream = true", &[][..], "stream"),
+            ("openai_chat", "extra.stream = 'false'", high, "stream"),
+            (
+                "openai_chat",
+                "extra.reasoning_effort = 'low'",
+                &[],
+                "reasoning_effort",
+            ),
+            (
+                "openai_chat",
+                "effort = 'high'\nextra.reasoning_effort = 'low'",
+                &[],
+                "reasoning_effort",
+            ),
+            ("openai_chat", "extra.messages = []", high, "params.extra"),
+            (
+                "openai_chat",
+                "temperature = 0.2\nextra.temperature = 0.9",
+                high,
+                "params.extra",
+            ),
+            (
+                "openai_chat",
+                "extra.reasoning.effort = 'low'",
+                high,
+                "params.extra",
+            ),
+            (
+                "openai_responses",
+                "extra.reasoning.effort = 'low'",
+                high,
+                "reasoning",
+            ),
+            (
+                "openai_responses",
+                "extra.reasoning.summary = 'auto'",
+                high,
+                "reasoning",
+            ),
+            ("openai_responses", "extra.input = []", high, "params.extra"),
+            (
+                "anthropic_messages",
+                "extra.thinking.type = 'disabled'",
+                high,
+                "params.extra",
+            ),
+            (
+                "gemini",
+                "extra.generationConfig.thinkingConfig.thinkingBudget = 1024",
+                high,
+                "params.extra",
+            ),
+            ("openai_chat", "", &["--effort", "max"], "max"),
+            ("openai_responses", "effort = 'max'", &[], "max"),
+        ] {
+            let response = if settings == "extra.stream = true" {
+                ResponseTemplate::new(200).set_body_raw("data: [DONE]\n\n", "text/event-stream")
+            } else {
+                answer()
+            };
+            let f = Fixture::new(response).await;
+            f.set_protocol(protocol);
+            f.extend_config(&format!("[profiles.backup.params]\n{settings}\n"));
+            let output = f
+                .command()
+                .arg("check")
+                .args(JOB)
+                .args(OVERRIDE)
+                .args(flags)
+                .args(extra)
+                .output()
+                .expect("dispatch");
+            let requests = f.server.received_requests().await.expect("requests");
+            if !requests.is_empty() {
+                for request in requests {
+                    let raw = String::from_utf8_lossy(&request.body);
+                    unexpected.push(format!(
+                        "{extra:?} {protocol} {settings:?} {flags:?}: {raw}"
+                    ));
+                }
+                continue;
+            }
+            assert_eq!(output.status.code(), Some(2), "{protocol} {settings}");
+            let receipt: Value = serde_json::from_slice(&output.stdout).expect("error receipt");
+            assert_eq!(receipt["status"], "error");
+            assert!(
+                receipt["error"]
+                    .as_str()
+                    .expect("message")
+                    .contains(diagnostic),
+                "{protocol} {settings} {receipt}"
+            );
+            assert_eq!(receipt["retryable"], false);
+            assert!(receipt.get("run_id").is_none());
+            assert!(receipt.get("dispatch_run_id").is_none());
+            assert!(!f.root.path().join("data/ledger.jsonl").exists());
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "unexpected POSTs:\n{}",
+        unexpected.join("\n")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn passthrough_matches_final_effort_on_wire_receipt_and_ledger() {
+    for extra in [&[][..], &["--allow-explicit-harness"]] {
+        for (protocol, settings, field) in [
+            ("openai_chat", "", "reasoning_effort"),
+            (
+                "openai_chat",
+                "reasoning_effort = 'high'",
+                "reasoning_effort",
+            ),
+            ("openai_responses", "reasoning.effort = 'high'", "reasoning"),
+        ] {
+            let f = Fixture::new(if protocol == "openai_chat" {
+                answer()
+            } else {
+                ResponseTemplate::new(200).set_body_json(json!({"output_text":"done"}))
+            })
+            .await;
+            f.set_protocol(protocol);
+            f.extend_config(&format!(
+                "[profiles.backup.params]\neffort = 'low'\n[profiles.backup.params.extra]\nstream = false\n{settings}\n"
+            ));
+            let receipt = f.dispatch(&[JOB, OVERRIDE, &["--effort", "high"], extra].concat(), 0);
+            let requests = f.server.received_requests().await.expect("requests");
+            assert_eq!(requests.len(), 1);
+            let raw = std::str::from_utf8(&requests[0].body).expect("raw request");
+            // Check multiplicity before deserialization can collapse duplicate keys.
+            for key in ["model", "stream", field] {
+                assert_eq!(raw.matches(&format!("\"{key}\"")).count(), 1, "{raw}");
+            }
+            let body: Value = serde_json::from_str(raw).expect("request");
+            assert_eq!(body["stream"], false);
+            let effort = if field == "reasoning" {
+                assert_eq!(raw.matches("\"effort\"").count(), 1, "{raw}");
+                &body[field]["effort"]
+            } else {
+                &body[field]
+            };
+            assert_eq!(effort, "high");
+            let ledger =
+                fs::read_to_string(f.root.path().join("data/ledger.jsonl")).expect("ledger");
+            let row: Value = serde_json::from_str(&ledger).expect("one record");
+            for record in [&receipt["record"], &row] {
+                assert_eq!(&record["labels"]["routing.applied_effort"], effort);
+            }
+        }
+    }
+}
 
 async fn reject_duplicate_model(extra: &[&str]) {
     let f = Fixture::new(answer()).await;

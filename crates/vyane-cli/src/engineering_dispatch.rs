@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail, ensure};
 use clap::Args;
 use serde_json::json;
-use vyane_core::{BoundTarget, RunStatus};
+use vyane_core::{AdapterTransport, BoundTarget, Effort, Protocol, RunStatus};
 use vyane_kernel::DispatchOutcome;
 
 use crate::cli::{DispatchArgs, SandboxArg};
@@ -162,6 +162,39 @@ pub(crate) fn prepare(args: &mut DispatchArgs) -> Result<()> {
     Ok(())
 }
 
+// HTTP encoders flatten extra fields or use them in preference to typed
+// parameters. Only accept passthroughs that preserve the resolved plan.
+fn validate_http_params(bound: &BoundTarget) -> Result<()> {
+    let protocol = bound.target.protocol;
+    let effort = bound.params.effort;
+    // Native OpenAI clients encode max as xhigh, but the record would say max.
+    ensure!(
+        !matches!(protocol, Protocol::OpenaiChat | Protocol::OpenaiResponses)
+            || effort != Some(Effort::Max),
+        "engineering dispatch cannot send max effort unchanged over this protocol"
+    );
+    for (key, value) in &bound.params.extra {
+        match (protocol, key.as_str()) {
+            (_, "stream") => ensure!(
+                value.as_bool() == Some(false),
+                "synchronous engineering dispatch requires params.extra.stream to be false"
+            ),
+            (Protocol::OpenaiChat, "reasoning_effort") => ensure!(
+                effort.is_some_and(|level| value == level.as_str()),
+                "params.extra.reasoning_effort must match the resolved effort"
+            ),
+            (Protocol::OpenaiResponses, "reasoning") => ensure!(
+                effort.is_some_and(|level| value == &json!({"effort": level.as_str()})),
+                "params.extra.reasoning must contain only the resolved effort"
+            ),
+            _ => bail!(
+                "unsupported params.extra for engineering dispatch over {protocol}. Use structured profile parameters"
+            ),
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_plan(args: &DispatchArgs, chain: &[BoundTarget]) -> Result<()> {
     if !args.engineering.active() {
         return Ok(());
@@ -175,6 +208,9 @@ pub(crate) fn validate_plan(args: &DispatchArgs, chain: &[BoundTarget]) -> Resul
         !bound.params.extra.contains_key("model"),
         "engineering dispatch rejects params.extra.model; set the profile model or use --model"
     );
+    if bound.transport == AdapterTransport::DirectHttp {
+        validate_http_params(bound)?;
+    }
     let model = bound.target.model.as_str();
     ensure!(
         !model.trim().is_empty()
