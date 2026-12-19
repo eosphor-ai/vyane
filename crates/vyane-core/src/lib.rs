@@ -36,6 +36,7 @@ pub mod error;
 pub mod identifier;
 pub mod localipc;
 pub mod native_authority;
+pub mod origin;
 pub mod pathsformats;
 pub mod proc;
 pub mod receipt;

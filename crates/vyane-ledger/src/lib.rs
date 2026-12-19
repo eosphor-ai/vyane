@@ -43,6 +43,7 @@ pub mod feedback;
 pub mod history_archive;
 pub mod jsonl;
 mod live_file;
+pub mod origin;
 pub mod pricing_source;
 pub mod session;
 

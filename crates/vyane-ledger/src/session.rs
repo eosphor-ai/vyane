@@ -1397,7 +1397,7 @@ fn reject_matching_legacy_record(
     Ok(())
 }
 
-fn secure_directory(path: &Path) -> Result<()> {
+pub(crate) fn secure_directory(path: &Path) -> Result<()> {
     secure_directory_with_sync(path, &sync_directory)
 }
 
@@ -1510,7 +1510,7 @@ fn verify_private_path(path: &Path) -> Result<()> {
     }
 }
 
-fn verify_private_file(file: &File, path: &Path) -> Result<()> {
+pub(crate) fn verify_private_file(file: &File, path: &Path) -> Result<()> {
     match private_problem(SecureTarget::File(file), None, false) {
         Ok(None) => Ok(()),
         Ok(Some(_)) => Err(VyaneError::config(format!(
@@ -1773,7 +1773,7 @@ fn collect_namespace(
     Ok(())
 }
 
-fn open_private_lock(path: &Path) -> Result<File> {
+pub(crate) fn open_private_lock(path: &Path) -> Result<File> {
     let file = match open_nofollow(path, OpenFlags::RDWR | OpenFlags::CREAT, PRIVATE_FILE_MODE) {
         Ok(file) => file,
         Err(error) if is_non_regular_open_error(path, &error) => {
@@ -1794,7 +1794,7 @@ fn open_private_lock(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn create_private_file(path: &Path) -> Result<File> {
+pub(crate) fn create_private_file(path: &Path) -> Result<File> {
     let file = open_nofollow(
         path,
         OpenFlags::WRONLY | OpenFlags::CREAT | OpenFlags::EXCL,
@@ -1808,7 +1808,7 @@ fn create_private_file(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn acquire_exclusive_lock(file: &File) -> Result<()> {
+pub(crate) fn acquire_exclusive_lock(file: &File) -> Result<()> {
     let deadline = Instant::now() + LOCK_TIMEOUT;
     loop {
         if fs4::fs_std::FileExt::try_lock_exclusive(file)? {
@@ -1869,7 +1869,7 @@ fn is_non_regular_open_error(path: &Path, error: &SecureFileError) -> bool {
     }
 }
 
-fn sync_directory(path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_directory(path: &Path) -> std::io::Result<()> {
     fsync_directory(path).map_err(secure_file_error_to_io)
 }
 

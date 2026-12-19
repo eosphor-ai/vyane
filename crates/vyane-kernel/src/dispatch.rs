@@ -25,6 +25,9 @@ use vyane_core::{
     TaskSpec, Usage, VyaneError, estimate_configured_cost,
 };
 
+mod origin;
+pub use origin::OriginDispatch;
+
 use crate::digest::task_digest;
 use crate::executor::{Executor, ExecutorFactory};
 use crate::retry_policy::{
@@ -277,6 +280,11 @@ struct AttemptOk {
 struct AuthorizedHarnessDispatch {
     spawn_authority: HarnessSpawnAuthority,
     lifecycle_reporter: HarnessLifecycleReporter,
+}
+
+enum SessionPolicy {
+    LoadOrCreate,
+    ContinueExisting,
 }
 
 /// Session continuity context loaded once, before the attempt loop.
@@ -857,6 +865,7 @@ impl Dispatcher {
             None,
             DispatchExecutionOptions::default(),
             cancel,
+            SessionPolicy::LoadOrCreate,
         )
         .await
     }
@@ -890,8 +899,15 @@ impl Dispatcher {
         options: DispatchExecutionOptions,
         cancel: CancellationToken,
     ) -> Result<DispatchOutcome> {
-        self.dispatch_prepared_inner(task, prepared, None, options, cancel)
-            .await
+        self.dispatch_prepared_inner(
+            task,
+            prepared,
+            None,
+            options,
+            cancel,
+            SessionPolicy::LoadOrCreate,
+        )
+        .await
     }
 
     /// Execute one prepared, fresh CLI-harness plan under live spawn authority.
@@ -919,6 +935,7 @@ impl Dispatcher {
             }),
             DispatchExecutionOptions::default(),
             cancel,
+            SessionPolicy::LoadOrCreate,
         )
         .await
     }
@@ -930,6 +947,7 @@ impl Dispatcher {
         authorized_harness: Option<AuthorizedHarnessDispatch>,
         options: DispatchExecutionOptions,
         cancel: CancellationToken,
+        session_policy: SessionPolicy,
     ) -> Result<DispatchOutcome> {
         self.validate_prepared_provenance(&prepared)?;
         if task.sandbox != prepared.execution_scope.requested_sandbox {
@@ -956,8 +974,12 @@ impl Dispatcher {
                 ));
             }
         }
+        let required_target = match session_policy {
+            SessionPolicy::LoadOrCreate => None,
+            SessionPolicy::ContinueExisting => Some(&prepared.admitted[0].bound.target),
+        };
         let session_ctx = self
-            .load_session_context(task, prepared.execution_id())
+            .load_session_context(task, prepared.execution_id(), required_target)
             .await?;
         validate_native_resume(&prepared, &session_ctx)?;
         prepared.consume_for_dispatch()?;
@@ -1960,6 +1982,7 @@ impl Dispatcher {
         &self,
         task: &TaskSpec,
         execution_id: &str,
+        required_target: Option<&Target>,
     ) -> Result<SessionContext> {
         let Some(session_ref) = task.session.as_ref() else {
             return Ok(SessionContext::default());
@@ -1974,6 +1997,17 @@ impl Dispatcher {
         match lease.load_snapshot().await {
             Ok(Some(snapshot)) => {
                 validate_session_snapshot_identity(&snapshot, &self.owner, sid)?;
+                if let Some(target) = required_target
+                    && (target.harness.is_some()
+                        || snapshot.record.target != *target
+                        || snapshot.record.transcript.is_empty()
+                        || snapshot.record.native_session_id.is_some()
+                        || !matches!(snapshot.native_session, NativeSessionState::Absent))
+                {
+                    return Err(VyaneError::unsupported(
+                        "no matching direct session to continue",
+                    ));
+                }
                 Ok(SessionContext {
                     execution_lease: Some(lease),
                     session_revision: snapshot.session_revision,
@@ -1981,6 +2015,9 @@ impl Dispatcher {
                     transcript: snapshot.record.transcript,
                 })
             }
+            Ok(None) if required_target.is_some() => Err(VyaneError::unsupported(
+                "no matching direct session to continue",
+            )),
             Ok(None) => Ok(SessionContext {
                 execution_lease: Some(lease),
                 ..SessionContext::default()

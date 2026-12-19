@@ -29,6 +29,8 @@ use vyane_kernel::{
 };
 use vyane_ledger::FsSessionStore;
 
+mod origin;
+
 // ---------------------------------------------------------------------------
 // Shared probe: concurrency high-water mark + captured requests/jobs
 // ---------------------------------------------------------------------------
