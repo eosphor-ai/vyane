@@ -268,6 +268,332 @@ async fn corrupt_claim_is_never_treated_as_a_new_request() {
     assert_eq!(probe.chat_requests().len(), 1);
 }
 
+async fn continue_on(
+    d: &Dispatcher,
+    root: &Path,
+    provider: &str,
+    key: &str,
+) -> Result<OriginDispatch> {
+    let mut task = TaskSpec::new("follow-up");
+    task.session = Some(SessionRef::new("topic"));
+    let plan = d.prepare(&task, vec![http_target(provider, "model")])?;
+    d.dispatch_prepared_once(
+        &task,
+        plan,
+        CancellationToken::new(),
+        &DispatchOrigin::new("chat", key)?,
+        &FsOriginStore::new(root.join("origins")),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn cancelled_retarget_cannot_authorize_another_providers_transcript() {
+    let root = tempfile::tempdir().unwrap();
+    let factory = MockFactory::new().on("model", Behaviour::succeed("answer-a"));
+    let probe = factory.probe();
+    let factory = factory.into_arc();
+    let other = MockFactory::new().on("model", Behaviour::succeed("answer-b"));
+    let other_probe = other.probe();
+    let other_calls = other.make_calls();
+    let other = other.into_arc();
+    let sessions = || FsSessionStore::new(root.path().join("sessions"));
+    let open = |f| Dispatcher::new(f, Arc::new(MockLedger::new()), Arc::new(sessions()));
+    let mut task = TaskSpec::new("turn-a");
+    task.session = Some(SessionRef::new("topic"));
+    let a = open(factory.clone())
+        .dispatch(
+            &task,
+            vec![http_target("provider-a", "model")],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(a.record.status, RunStatus::Success);
+    assert!(a.persistence.is_complete());
+    assert!(matches!(
+        continue_on(&open(factory.clone()), root.path(), "provider-a", "second").await,
+        Ok(OriginDispatch::Executed {
+            receipt_saved: true,
+            ..
+        })
+    ));
+    assert_eq!(probe.chat_requests().len(), 2);
+
+    task.prompt = "cancel-before-b".into();
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let b = open(other.clone())
+        .dispatch(&task, vec![http_target("provider-b", "model")], cancelled)
+        .await
+        .unwrap();
+    assert_eq!(b.record.status, RunStatus::Cancelled);
+    assert!(b.persistence.is_complete());
+    assert!(other_probe.chat_requests().is_empty());
+    assert_eq!(other_calls.load(Ordering::SeqCst), 0);
+    let before = sessions()
+        .load_snapshot("local", "topic")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.record.transcript.len(), 4);
+    let result = continue_on(&open(other), root.path(), "provider-b", "new-key").await;
+    let requests = other_probe.chat_requests();
+    assert_eq!(
+        requests.len(),
+        0,
+        "unexpected request to B: {:?}",
+        requests.first().map(|r| &r.messages)
+    );
+    assert_eq!(other_calls.load(Ordering::SeqCst), 0);
+    assert!(result.is_err());
+    let after = sessions()
+        .load_snapshot("local", "topic")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.session_revision, before.session_revision);
+    assert_eq!(after.record.transcript, before.record.transcript);
+
+    let OriginDispatch::Executed { outcome, .. } =
+        continue_on(&open(factory), root.path(), "provider-a", "original")
+            .await
+            .unwrap()
+    else {
+        panic!("new turn was replayed")
+    };
+    assert_eq!(outcome.record.status, RunStatus::Success);
+    assert_eq!(
+        probe.chat_requests()[2].messages,
+        [
+            ChatMessage::user("turn-a"),
+            ChatMessage::assistant("answer-a"),
+            ChatMessage::user("follow-up"),
+            ChatMessage::assistant("answer-a"),
+            ChatMessage::user("follow-up"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn mixed_history_cannot_be_rebound_by_a_later_success() {
+    let root = tempfile::tempdir().unwrap();
+    let factory = MockFactory::new().on("model", Behaviour::succeed("answer"));
+    let calls = factory.make_calls();
+    let d = Dispatcher::new(
+        factory.into_arc(),
+        Arc::new(MockLedger::new()),
+        Arc::new(FsSessionStore::new(root.path().join("sessions"))),
+    );
+    let mut task = TaskSpec::new("turn");
+    task.session = Some(SessionRef::new("topic"));
+    for provider in ["a", "b", "a"] {
+        let outcome = d
+            .dispatch(
+                &task,
+                vec![http_target(provider, "model")],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.record.status, RunStatus::Success);
+        assert!(outcome.persistence.is_complete());
+    }
+    for provider in ["a", "b"] {
+        assert!(
+            continue_on(&d, root.path(), provider, provider)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn saved_history_without_provenance_remains_unknown_after_append() {
+    let root = tempfile::tempdir().unwrap();
+    let sessions = Arc::new(FsSessionStore::new(root.path().join("sessions")));
+    let mut record = seed_record(
+        "topic",
+        None,
+        vec![
+            ChatMessage::user("imported"),
+            ChatMessage::assistant("reply"),
+        ],
+    );
+    record.target = http_target("a", "model").target;
+    sessions.save("local", &record).await.unwrap();
+    let factory = MockFactory::new().on("model", Behaviour::succeed("answer"));
+    let calls = factory.make_calls();
+    let d = Dispatcher::new(factory.into_arc(), Arc::new(MockLedger::new()), sessions);
+    assert!(continue_on(&d, root.path(), "a", "before").await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let mut task = TaskSpec::new("turn");
+    task.session = Some(SessionRef::new("topic"));
+    let appended = d
+        .dispatch(
+            &task,
+            vec![http_target("a", "model")],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(appended.record.status, RunStatus::Success);
+    assert!(appended.persistence.is_complete());
+    assert!(continue_on(&d, root.path(), "a", "after").await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+// A frozen V2 reader. These records must not acquire additional JSON fields.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct V2 {
+    schema: u32,
+    session: SessionRecord,
+    session_revision: u64,
+    native_session: serde_json::Value,
+}
+
+struct Fixture {
+    root: tempfile::TempDir,
+    dispatcher: Dispatcher,
+    calls: Arc<AtomicUsize>,
+    session: std::path::PathBuf,
+    proof: std::path::PathBuf,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("sessions");
+        let factory = MockFactory::new().on("model", Behaviour::succeed("answer"));
+        let calls = factory.make_calls();
+        let dispatcher = Dispatcher::new(
+            factory.into_arc(),
+            Arc::new(MockLedger::new()),
+            Arc::new(FsSessionStore::new(dir.clone())),
+        );
+        let mut task = TaskSpec::new("first");
+        task.session = Some(SessionRef::new("topic"));
+        let first = dispatcher
+            .dispatch(
+                &task,
+                vec![http_target("a", "model")],
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(first.persistence.is_complete());
+        let owner_dir = std::fs::read_dir(&dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut files = std::fs::read_dir(owner_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "json"));
+        let session = files.next().unwrap();
+        assert!(files.next().is_none());
+        let proof = session.with_extension("transcript");
+        Self {
+            root,
+            dispatcher,
+            calls,
+            session,
+            proof,
+        }
+    }
+
+    async fn assert_refused(&self, key: &str) {
+        let before = std::fs::read(&self.session).unwrap();
+        let count = self.calls.load(Ordering::SeqCst);
+        let result = continue_on(&self.dispatcher, self.root.path(), "a", key).await;
+        assert_eq!(self.calls.load(Ordering::SeqCst), count);
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&self.session).unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn old_reader_sees_only_the_original_v2_shape() {
+    let fixture = Fixture::new().await;
+    let bytes = std::fs::read(&fixture.session).unwrap();
+    let legacy: V2 = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(legacy.schema, 2);
+    assert_eq!(legacy.session.transcript.len(), 2);
+    let value = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap();
+    let fields = value["session"].as_object().unwrap();
+    let expected = [
+        "session_id",
+        "owner",
+        "target",
+        "transcript",
+        "created_at",
+        "updated_at",
+        "run_count",
+    ];
+    assert_eq!(fields.len(), expected.len());
+    assert!(expected.iter().all(|field| fields.contains_key(*field)));
+    assert_eq!(legacy.native_session, serde_json::json!({"state":"absent"}));
+    assert_eq!(
+        serde_json::to_value(&legacy).unwrap(),
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn new_reader_can_inspect_old_v2_but_missing_proof_cannot_authorize() {
+    let fixture = Fixture::new().await;
+    if fixture.proof.exists() {
+        std::fs::remove_file(&fixture.proof).unwrap();
+    }
+    let sessions = FsSessionStore::new(fixture.root.path().join("sessions"));
+    let snapshot = sessions
+        .load_snapshot("local", "topic")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        snapshot.record.transcript,
+        [ChatMessage::user("first"), ChatMessage::assistant("answer")]
+    );
+    fixture.assert_refused("missing").await;
+}
+
+#[tokio::test]
+async fn interrupted_publication_leaves_prior_proof_unusable() {
+    let fixture = Fixture::new().await;
+    let old = std::fs::read(&fixture.proof);
+    let second = continue_on(&fixture.dispatcher, fixture.root.path(), "a", "second")
+        .await
+        .unwrap();
+    assert!(matches!(
+        second,
+        OriginDispatch::Executed {
+            receipt_saved: true,
+            ..
+        }
+    ));
+    // Simulate the interval between publishing the second V2 file and its proof.
+    if let Ok(previous) = &old {
+        std::fs::write(&fixture.proof, previous).unwrap();
+    }
+    fixture.assert_refused("stale").await;
+    assert!(old.is_ok(), "missing initial transcript proof");
+}
+
+#[tokio::test]
+async fn exact_revision_cannot_authorize_changed_messages() {
+    let fixture = Fixture::new().await;
+    let mut changed: V2 =
+        serde_json::from_slice(&std::fs::read(&fixture.session).unwrap()).unwrap();
+    changed.session.transcript[0].content = "changed".into();
+    std::fs::write(&fixture.session, serde_json::to_vec(&changed).unwrap()).unwrap();
+    fixture.assert_refused("edited").await;
+}
+
 #[tokio::test]
 async fn unverified_native_handle_and_multiple_targets_never_execute() {
     let root = tempfile::tempdir().unwrap();

@@ -34,8 +34,16 @@ impl Dispatcher {
     /// never ran; this is not exactly-once execution. Use the same trusted
     /// store and owner for every submission from a source.
     ///
-    /// A named session must already have a direct transcript for this owner
-    /// and target. Native handles require separate live authority.
+    /// This controls logical admission only. A single executor attempt can
+    /// send several HTTP requests through protocol or transport retries.
+    /// Callers requiring single-send behavior must verify the actual factory
+    /// and client path disables automatic retries and redirects before
+    /// admission, and reject unsupported paths without falling back to
+    /// ordinary clients. This method cannot enforce that transport policy.
+    ///
+    /// A named session must have a direct transcript attributable in full
+    /// to this owner and target. Old or mixed history without evidence is
+    /// refused. Native handles require separate live authority.
     pub async fn dispatch_prepared_once(
         &self,
         task: &TaskSpec,

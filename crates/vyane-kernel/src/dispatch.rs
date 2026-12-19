@@ -1994,12 +1994,15 @@ impl Dispatcher {
             .await?;
         validate_session_lease_identity(lease.as_ref(), &self.owner, sid, execution_id)?;
         lease.revalidate().await?;
-        match lease.load_snapshot().await {
+        let snapshot = match required_target {
+            Some(target) => lease.load_direct_continuation(target).await,
+            None => lease.load_snapshot().await,
+        };
+        match snapshot {
             Ok(Some(snapshot)) => {
                 validate_session_snapshot_identity(&snapshot, &self.owner, sid)?;
                 if let Some(target) = required_target
                     && (target.harness.is_some()
-                        || snapshot.record.target != *target
                         || snapshot.record.transcript.is_empty()
                         || snapshot.record.native_session_id.is_some()
                         || !matches!(snapshot.native_session, NativeSessionState::Absent))

@@ -23,6 +23,12 @@
 //! directory is synced. This prevents a successfully acknowledged
 //! binding transition from reverting to an older directory entry after a
 //! crash on filesystems that honour the usual `fsync` contract.
+//!
+//! Direct transcript provenance is kept in a private `.transcript` sidecar.
+//! Strict V2 readers can still read the unmodified envelope. A missing or
+//! stale sidecar never grants permission to forward a transcript.
+
+mod transcript;
 
 use std::fs::File;
 use std::io::{Read as _, Write as _};
@@ -288,6 +294,29 @@ impl SessionExecutionLease for FsSessionExecutionLease {
         let session_id = self.session_id.clone();
         self.run_blocking(move || {
             FsSessionStore::load_snapshot_blocking(&root, &owner, &session_id)
+        })
+        .await
+    }
+
+    async fn load_direct_continuation(
+        &self,
+        target: &vyane_core::Target,
+    ) -> Result<Option<SessionSnapshot>> {
+        self.revalidate().await?;
+        let root = self.root.clone();
+        let owner = self.owner.clone();
+        let session_id = self.session_id.clone();
+        let target = target.clone();
+        self.run_blocking(move || {
+            let path = owner_directory(&root, &owner)
+                .join(format!("{}.transcript", session_key(&session_id)));
+            Ok(
+                FsSessionStore::load_envelope_blocking(&root, &owner, &session_id)?
+                    .filter(|session| {
+                        transcript::verified_target(&path, session).as_ref() == Some(&target)
+                    })
+                    .map(SessionEnvelope::into_snapshot),
+            )
         })
         .await
     }
@@ -627,6 +656,9 @@ impl FsSessionStore {
                 ));
             }
             let session_revision = next_revision(observed_revision)?;
+            let proof_path = target.with_extension("transcript");
+            let transcript_target = expected_revision
+                .and_then(|_| transcript::next_target(&proof_path, existing.as_ref(), update));
             let prior_native_session = existing
                 .as_ref()
                 .map(|envelope| envelope.native_session.clone());
@@ -653,6 +685,12 @@ impl FsSessionStore {
             };
             validate_envelope(&envelope)?;
             write_envelope_atomic(&owner_root, &key, &target, &envelope)?;
+            // Publish evidence last. Until it lands, the old digest cannot
+            // match the new revision. Unfenced and native writes likewise
+            // invalidate earlier evidence without depending on cleanup.
+            if let Some(target) = transcript_target {
+                transcript::publish(&owner_root, &key, &proof_path, &envelope, target)?;
+            }
             Ok(envelope)
         })();
 
@@ -1001,11 +1039,21 @@ fn write_envelope_atomic_with_sync(
             format!("session record exceeds {MAX_SESSION_RECORD_BYTES} serialized bytes"),
         ));
     }
+    write_private_atomic(owner_root, key, target, &bytes, sync_parent)
+}
+
+fn write_private_atomic(
+    owner_root: &Path,
+    key: &str,
+    target: &Path,
+    bytes: &[u8],
+    sync_parent: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<()> {
     let stamp = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = owner_root.join(format!(".{key}.json.tmp.{}.{}", std::process::id(), stamp));
     let result = (|| -> Result<()> {
         let mut file = create_private_file(&tmp)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         replace(&tmp, target).map_err(secure_file_error_to_io)?;

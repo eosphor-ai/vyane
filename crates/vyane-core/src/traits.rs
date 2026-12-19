@@ -416,6 +416,16 @@ pub trait SessionExecutionLease: Send + Sync {
     async fn revalidate(&self) -> Result<()>;
     /// Load continuity while the execution lease is held.
     async fn load_snapshot(&self) -> Result<Option<SessionSnapshot>>;
+    /// Load a direct transcript only if every stored turn is attributable to
+    /// this target under the same lease and revision. A record's last attempted
+    /// target alone cannot establish provenance. Stores without evidence
+    /// decline continuation by default.
+    async fn load_direct_continuation(
+        &self,
+        _target: &crate::target::Target,
+    ) -> Result<Option<SessionSnapshot>> {
+        Ok(None)
+    }
     /// Apply one completed transcript/legacy update with the revision observed
     /// after acquisition. A live lease is single-commit: retries after any
     /// commit attempt must reload through a new execution.
