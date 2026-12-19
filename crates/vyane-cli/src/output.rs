@@ -12,6 +12,8 @@ use crate::task::store::{StatusFile, TaskListRow, TaskState};
 
 #[derive(Debug, Serialize)]
 pub struct RunJson {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routing: Option<vyane_service::RoutingReceipt>,
     pub record: RunRecord,
     pub output: Option<String>,
     pub persistence: DispatchPersistence,

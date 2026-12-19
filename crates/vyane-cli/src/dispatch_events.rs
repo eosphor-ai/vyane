@@ -132,6 +132,8 @@ struct ToolResultBody<'a> {
 
 #[derive(Serialize)]
 struct ResultBody<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    routing: Option<vyane_service::RoutingReceipt>,
     run_id: &'a str,
     status: vyane_core::RunStatus,
     /// Convenience copy of `target.provider`, so a reader of the final line
@@ -171,6 +173,7 @@ fn result_model(record: &vyane_core::RunRecord) -> &str {
 fn result_body(outcome: &DispatchOutcome) -> ResultBody<'_> {
     let record = &outcome.record;
     ResultBody {
+        routing: vyane_service::RoutingReceipt::from_record(record),
         run_id: &record.run_id,
         status: record.status,
         provider: record.target.provider.as_str(),
@@ -322,6 +325,35 @@ mod tests {
                 effective_model: effective_model.map(str::to_owned),
                 labels: std::collections::BTreeMap::new(),
             },
+        }
+    }
+
+    #[test]
+    fn managed_routing_receipt_does_not_invent_observed_values() {
+        for observed in [None, Some("sample"), Some("sample-high")] {
+            let mut outcome = sample_outcome("sample-high", observed);
+            outcome.record.target.harness = Some(vyane_core::HarnessKind::from("agy"));
+            outcome
+                .record
+                .labels
+                .insert("routing.managed".into(), "v1".into());
+            outcome
+                .record
+                .labels
+                .insert("routing.requested_model".into(), "sample".into());
+            outcome
+                .record
+                .labels
+                .insert(vyane_core::APPLIED_EFFORT_LABEL.into(), "high".into());
+            let expected = serde_json::json!({
+                "requested_model":"sample","requested_effort":"high",
+                "actual_model":observed,"actual_effort":(observed == Some("sample-high")).then_some("high"),
+            });
+            let result = serde_json::to_value(result_body(&outcome)).expect("serialize result");
+            assert_eq!(result["routing"], expected);
+            let rest = serde_json::to_value(crate::api::DispatchResponse::from(outcome))
+                .expect("serialize response");
+            assert_eq!(rest["routing"], expected);
         }
     }
 

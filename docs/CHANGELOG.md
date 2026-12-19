@@ -9,6 +9,7 @@ This is a curated history, not a complete reconstruction of all development.
 
 ### Added
 
+- [Managed agy dispatch](CLI-GUIDE.md#managed-agy-dispatch) checks an optional operator policy before launch and reports requested and observed routing separately.
 - [`vyane dispatch --fast false`](CLI-GUIDE.md#codex-cli-fast-mode) passes `--disable fast_mode` to one foreground `codex-cli` target. Omitting the flag leaves native defaults unchanged.
 - Per-request reasoning effort and MCP background-task tools:
   - `vyane dispatch --effort <LEVEL>` and `vyane broadcast --effort <LEVEL>`, MCP `vyane_dispatch` / `vyane_broadcast` `effort`, and REST `effort` on `POST /v1/dispatch`, `/v1/dispatch/stream`, `/v1/tasks`, and `/v1/broadcast` override the profile effort on every leg (`vyane-service` `plan_dispatch_with_effort`, `apply_request_effort`, `override_chain_effort`, `DispatchParams::effort`, `BroadcastParams::effort`). A single named CLI harness target that cannot map the level is refused before spawn with `UnsupportedRequestEffort` (CLI exit 2, REST `400`, MCP `invalid_argument`); `auto` routes, failover chains, and broadcast targets follow kernel effort admission. Detached runs carry the level to the worker.

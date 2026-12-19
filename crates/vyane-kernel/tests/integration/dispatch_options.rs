@@ -315,6 +315,39 @@ async fn transient_failures_retry_on_same_target_and_record_all_attempts() {
 }
 
 #[tokio::test]
+async fn managed_routing_never_repeats_an_attempt() {
+    for kind in [
+        ErrorKind::Timeout,
+        ErrorKind::Cancelled,
+        ErrorKind::Transport,
+    ] {
+        let factory = Arc::new(SequenceFactory::new(vec![
+            Step::Err(kind, "first attempt"),
+            Step::Ok("must-not-run"),
+        ]));
+        let calls = Arc::clone(&factory.make_calls);
+        let (_dir, dispatcher) = make_dispatcher(factory);
+        let mut task = TaskSpec::new("once");
+        task.labels.insert("routing.managed".into(), "v1".into());
+        let outcome = dispatcher
+            .dispatch_with_options(
+                &task,
+                vec![bound_target("primary", "sample-high")],
+                DispatchExecutionOptions {
+                    max_same_target_retries: 3,
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(outcome.record.attempts.len(), 1);
+        assert_ne!(outcome.record.status, RunStatus::Success);
+    }
+}
+
+#[tokio::test]
 async fn trusted_non_retryable_kinds_stop_same_target_retries_immediately() {
     for kind in [ErrorKind::Auth, ErrorKind::Config] {
         let factory = Arc::new(SequenceFactory::new(vec![

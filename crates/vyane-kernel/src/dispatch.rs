@@ -1189,7 +1189,9 @@ impl Dispatcher {
                             (raw_err, None)
                         };
 
-                        let can_retry_same_target = !cancel.is_cancelled()
+                        // A managed dispatch authorizes one attempt only.
+                        let can_retry_same_target = !task.labels.contains_key("routing.managed")
+                            && !cancel.is_cancelled()
                             && err.kind != ErrorKind::Cancelled
                             && same_target_attempt < options.max_same_target_retries
                             && classify_vyane_error_for_retry(
@@ -2100,7 +2102,27 @@ impl Dispatcher {
                 // Await the harness directly: racing it in `drive` would drop
                 // the process-owning future before it can reap/kill the group.
                 let child = cancel.clone();
-                let out = harness.run_scoped(job, harness_context, child).await?;
+                let managed = task.labels.contains_key("routing.managed");
+                let context = if managed {
+                    harness_context.with_route_verification()
+                } else {
+                    harness_context
+                };
+                let out = harness.run_scoped(job, context, child).await?;
+                if managed
+                    && out.model.as_deref().is_some_and(|model| {
+                        let requested = bound.target.model.as_str();
+                        model != requested
+                            && requested
+                                .rsplit_once('-')
+                                .is_none_or(|(family, _)| model != family)
+                    })
+                {
+                    return Err(VyaneError::new(
+                        ErrorKind::HarnessFailed,
+                        "managed routing mismatch",
+                    ));
+                }
                 Ok(AttemptOk {
                     text: out.text,
                     usage: out.usage,

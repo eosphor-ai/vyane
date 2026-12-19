@@ -1413,6 +1413,8 @@ async fn read_task_output(path: PathBuf) -> Result<Option<String>> {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawDispatchRequest {
+    #[serde(default)]
+    task_class: Option<vyane_service::TaskClass>,
     task: String,
     #[serde(default)]
     target: Option<String>,
@@ -1463,6 +1465,7 @@ impl TryFrom<RawDispatchRequest> for DispatchRequest {
             (Some(_), Some(_)) => unreachable!("checked mutual exclusion above"),
         };
         Ok(Self {
+            task_class: raw.task_class,
             task: raw.task,
             target,
             harness: raw.harness,
@@ -1483,6 +1486,7 @@ impl TryFrom<RawDispatchRequest> for DispatchRequest {
 #[derive(Debug, Deserialize)]
 #[serde(try_from = "RawDispatchRequest")]
 pub struct DispatchRequest {
+    pub task_class: Option<vyane_service::TaskClass>,
     pub task: String,
     /// Profile name or `provider/model` (normalized from `target` or `profile`).
     pub target: String,
@@ -1612,6 +1616,8 @@ pub struct BroadcastItem {
 
 #[derive(Debug, Serialize)]
 pub struct DispatchResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routing: Option<vyane_service::RoutingReceipt>,
     pub record: RunView,
     pub output: Option<String>,
     /// Post-run ledger and session result. HTTP stays successful when the
@@ -1623,6 +1629,7 @@ pub struct DispatchResponse {
 impl From<DispatchOutcome> for DispatchResponse {
     fn from(outcome: DispatchOutcome) -> Self {
         Self {
+            routing: vyane_service::RoutingReceipt::from_record(&outcome.record),
             record: RunView::from(outcome.record),
             output: outcome.output,
             persistence: outcome.persistence,
@@ -1708,6 +1715,11 @@ impl ApiError {
     /// generic message reaches the client to avoid leaking internal paths,
     /// endpoint URLs, or secret-resolution details.
     fn from_service_error(e: anyhow::Error) -> Self {
+        if e.downcast_ref::<VyaneError>()
+            .is_some_and(|err| err.message == vyane_service::ROUTING_DENIED)
+        {
+            return Self::bad_request(vyane_service::ROUTING_DENIED);
+        }
         // A per-request effort refusal names only the harness and levels.
         if let Some(refusal) = e.downcast_ref::<UnsupportedRequestEffort>() {
             return Self::bad_request(refusal.message());
@@ -2191,12 +2203,13 @@ async fn health() -> Json<HealthResponse> {
 }
 
 async fn dispatch(
-    State(state): State<ApiState>,
+    State(mut state): State<ApiState>,
     Json(req): Json<DispatchRequest>,
 ) -> Result<Json<DispatchResponse>, ApiError> {
     let sandbox = parse_optional_sandbox(req.sandbox.as_deref())?;
     let effort = parse_effort(req.effort.as_deref())?;
     let labels = req.labels.unwrap_or_default();
+    state.service = Arc::new(state.service.for_task_class(req.task_class, &labels));
     // Validate label shape up front (mirrors the CLI's input-phase check) so a
     // malformed `key=value` is rejected before any dispatch work begins.
     let _ = parse_labels(labels.clone()).map_err(|error| {
@@ -2280,12 +2293,13 @@ async fn send_sse_terminal(tx: &mpsc::Sender<SsePayload>, payload: SsePayload) {
 /// When the selected adapter declines streaming, an `unsupported` event is sent
 /// and the caller should retry with the non-streaming `/v1/dispatch` endpoint.
 async fn dispatch_stream(
-    State(state): State<ApiState>,
+    State(mut state): State<ApiState>,
     Json(req): Json<DispatchRequest>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, std::convert::Infallible>>>, ApiError> {
     let sandbox = parse_optional_sandbox(req.sandbox.as_deref())?;
     let effort = parse_effort(req.effort.as_deref())?;
     let labels = req.labels.unwrap_or_default();
+    state.service = Arc::new(state.service.for_task_class(req.task_class, &labels));
     let _ = parse_labels(labels.clone()).map_err(|error| {
         eprintln!(
             "{}",
@@ -2313,7 +2327,7 @@ async fn dispatch_stream(
         labels,
         effort,
     };
-    let _ = state
+    let input = state
         .service
         .task_from_dispatch(stream_params.clone())
         .map_err(|error| {
@@ -2323,6 +2337,7 @@ async fn dispatch_stream(
             );
             ApiError::bad_request("invalid dispatch request")
         })?;
+    validate_external_task_labels(&input)?;
     let (task, plan) = state
         .service
         .plan_and_validate_dispatch_admission(&stream_params)
@@ -2339,7 +2354,6 @@ async fn dispatch_stream(
             );
             ApiError::bad_request("invalid dispatch request")
         })?;
-    validate_external_task_labels(&task)?;
     let bound = streamable_bound(&plan.chain, false)?;
 
     let cancel = CancellationToken::new();
@@ -2773,12 +2787,13 @@ async fn session_inspect(
 /// immediately; the dispatch runs in a spawned task. Poll with
 /// `GET /v1/tasks/:id`.
 async fn submit_task(
-    State(state): State<ApiState>,
+    State(mut state): State<ApiState>,
     Json(req): Json<DispatchRequest>,
 ) -> Result<(StatusCode, Json<TaskEntry>), ApiError> {
     let sandbox = parse_optional_sandbox(req.sandbox.as_deref())?;
     let effort = parse_effort(req.effort.as_deref())?;
     let labels = req.labels.unwrap_or_default();
+    state.service = Arc::new(state.service.for_task_class(req.task_class, &labels));
     let _ = parse_labels(labels.clone()).map_err(|error| {
         eprintln!(
             "{}",
@@ -3352,6 +3367,7 @@ mod tests {
 
     fn dispatch_request(session: Option<&str>) -> DispatchRequest {
         DispatchRequest {
+            task_class: None,
             task: "scope test".into(),
             target: "test".into(),
             harness: None,
@@ -6606,6 +6622,114 @@ mod tests {
         assert!(is_caller_fault("endpoint has no key"));
         assert!(!is_caller_fault("connection refused"));
         assert!(!is_caller_fault("internal panic"));
+    }
+
+    #[tokio::test]
+    async fn managed_routing_is_checked_before_sync_stream_and_task_submission() {
+        let (_sup_dir, supervisor) = temp_supervisor().await;
+        let root = crate::test_support::private_tempdir();
+        let config = root.path().join("trusted.toml");
+        std::fs::write(
+            &config,
+            r#"
+[profiles.alias]
+provider = "local"
+protocol = "cli"
+harness = "agy"
+model = "sample-high"
+allow_explicit_harness = true
+"#,
+        )
+        .unwrap();
+        let policy = root.path().join("policy.json");
+        std::fs::write(
+            &policy,
+            r#"{"version":1,"rules":[
+            {"harness":"agy","model":"sample-high","effort":"high","task_class":"light"}
+        ]}"#,
+        )
+        .unwrap();
+        let service = VyaneService::from_loaded_with_paths(
+            crate::app::load_config(Some(&config)).unwrap(),
+            vyane_service::StoragePaths::from_data_dir(root.path().join("data")),
+        )
+        .unwrap()
+        .with_routing_policy(policy.clone());
+        let scoped = service
+            .scope(OwnerContext::single_user_local())
+            .for_task_class(Some(vyane_service::TaskClass::Light), &[]);
+        let params = DispatchParams {
+            target: "profile:alias".into(),
+            model: Some("sample".into()),
+            effort: Some(Effort::High),
+            task: "synthetic".into(),
+            ..Default::default()
+        };
+        let (_, plan) = scoped
+            .plan_and_validate_dispatch_admission(&params)
+            .unwrap();
+        assert_eq!(plan.chain[0].target.model.as_str(), "sample-high");
+        assert_eq!(plan.chain[0].params.effort, Some(Effort::High));
+        let app = router_from_parts(service, supervisor, API_TOKEN).unwrap();
+        for endpoint in ["/v1/dispatch", "/v1/dispatch/stream", "/v1/tasks"] {
+            for (extra, status) in [
+                (
+                    serde_json::json!({"task_class":"light"}),
+                    StatusCode::BAD_REQUEST,
+                ),
+                (serde_json::json!({}), StatusCode::BAD_REQUEST),
+                (
+                    serde_json::json!({"task_class":"light","labels":["role=reviewer"]}),
+                    StatusCode::BAD_REQUEST,
+                ),
+                (
+                    serde_json::json!({"task_class":"light","model":"private-sentinel-high"}),
+                    StatusCode::BAD_REQUEST,
+                ),
+                (
+                    serde_json::json!({"task_class":"light","effort":"low"}),
+                    StatusCode::BAD_REQUEST,
+                ),
+                (
+                    serde_json::json!({"routing_policy":"caller"}),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                ),
+            ] {
+                let mut body = serde_json::json!({"profile":"alias","model":"sample-high","task":"synthetic","sandbox":"write"});
+                body.as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                let response = app
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::post(endpoint)
+                            .header("host", "127.0.0.1:9721")
+                            .header("authorization", format!("Bearer {API_TOKEN}"))
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), status);
+                if status == StatusCode::BAD_REQUEST {
+                    // The matching light request reaches the pre-existing
+                    // read-only ceiling. The others fail policy admission.
+                    let expected = if extra == serde_json::json!({"task_class":"light"}) {
+                        "invalid dispatch request"
+                    } else {
+                        "managed routing denied"
+                    };
+                    assert_eq!(response_json(response).await["error"], expected);
+                }
+            }
+        }
+        std::fs::write(policy, "{}").unwrap();
+        assert!(
+            scoped
+                .plan_and_validate_dispatch_admission(&params)
+                .is_err()
+        );
     }
 
     #[tokio::test]

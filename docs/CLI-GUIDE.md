@@ -1557,6 +1557,61 @@ Separately, `daemon::tick_due_schedules` provides an internal revision-guarded
 hook for advancing due `SqliteDispatchStore` interval schedules while respecting
 `max_concurrency`; the default daemon loop does not invoke it yet.
 
+## Managed agy dispatch
+
+An operator can start `vyane dispatch` or `vyane serve` with
+`VYANE_ROUTING_POLICY` set to the absolute path of a local JSON file. Keep
+the file and process environment outside request and project control. A
+launcher that expects an agy route should also pass `--routing-policy PATH`
+to dispatch. This assertion must match the process setting and requires the
+resolved target to be agy. Never forward a caller-supplied policy argument.
+An embedded service constructed with explicit storage paths uses
+`with_routing_policy` to pin the same setting.
+
+A synthetic v1 policy might allow one combination.
+
+```json
+{
+  "version": 1,
+  "rules": [
+    {"harness": "agy", "model": "sample-high", "effort": "high", "task_class": "light"}
+  ]
+}
+```
+
+The file is limited to 1 MiB. Missing, malformed, unknown-version and
+nonmatching policies deny managed dispatch. Every rule has the four fields
+shown. Matching is exact and case-sensitive. Existing trusted profile grants,
+model locks, sandbox ceilings and explicit harness requirements still apply.
+Automatic routing and broadcast exclude agy. Managed runs cannot detach or
+use fallback targets. A managed attempt never retries, including after
+timeout or cancellation.
+
+For that example use `--profile NAME --task-class light` with either
+`--model sample-high` or `--model sample --effort high`. Explicit effort must agree
+with any suffix. A duplicate suffix or missing level fails admission.
+`--task-class general|light` defaults to general. Light describes the work
+and is incompatible with review or critical metadata (including profile
+names, stages and role labels). It grants no harness access. Without the
+process setting, ordinary calls retain their behavior and requests for a
+managed agy route fail closed.
+
+The same optional `task_class` field applies to authenticated
+`POST /v1/dispatch`, `POST /v1/dispatch/stream` and `POST /v1/tasks`. The
+server checks admission before streaming or queuing and checks again on
+execution. Clients cannot supply a policy path or grant explicit access.
+Policy refusal returns HTTP 400 or CLI exit 2 with `managed routing denied`.
+Malformed request bodies can return 422. These failures are permanent.
+The existing SSE unsupported response and async task format are unchanged.
+
+Managed CLI JSON, terminal result events and synchronous REST results add a
+`routing` object with `requested_model`, `requested_effort`, `actual_model`
+and `actual_effort`. The request keeps the supplied model spelling and resolved
+effort. Only structured stdout `init.model` supplies observed identity and
+its suffix supplies observed effort. Missing observations remain null.
+A conflicting model or effort fails the run before successful persistence.
+No output text, labels or requested defaults serve as execution evidence.
+
 ## Reasoning effort levels
 
 A profile's `[profiles.<name>.params] effort` (and a route's effort) is one
