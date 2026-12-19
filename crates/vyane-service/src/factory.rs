@@ -69,6 +69,7 @@ pub const CHAT_TRANSPORT_EXTRA_KEY: &str = "chat_transport";
 pub struct AssemblerFactory {
     config: ResolvedConfig,
     disable_codex_fast_mode: bool,
+    disable_direct_http_retries: bool,
 }
 
 impl AssemblerFactory {
@@ -76,6 +77,7 @@ impl AssemblerFactory {
         Self {
             config,
             disable_codex_fast_mode: false,
+            disable_direct_http_retries: false,
         }
     }
 
@@ -85,6 +87,22 @@ impl AssemblerFactory {
     pub fn with_codex_fast_mode_disabled(mut self) -> Self {
         self.disable_codex_fast_mode = true;
         self
+    }
+
+    /// Limit each direct HTTP call made by this factory to one wire attempt.
+    /// The caller still controls kernel retries and failover separately.
+    #[must_use]
+    pub fn with_direct_http_retries_disabled(mut self) -> Self {
+        self.disable_direct_http_retries = true;
+        self
+    }
+
+    fn http_client(&self, bound: &BoundTarget) -> Result<Arc<dyn ChatClient>> {
+        if self.disable_direct_http_retries {
+            direct_http_client_with_retry(bound, RetryConfig::new(1))
+        } else {
+            direct_http_client(bound)
+        }
     }
 
     /// Credential-free identity of `bound`, safe for logs and status objects.
@@ -329,7 +347,7 @@ impl AssemblerFactory {
 
         match bound.transport {
             AdapterTransport::DirectHttp => {
-                let client = direct_http_client(bound)?;
+                let client = self.http_client(bound)?;
                 Ok(Executor::Chat(client))
             }
             AdapterTransport::CliWrap => {
@@ -616,7 +634,7 @@ impl ExecutorFactory for AssemblerFactory {
         trace_assembly(&self.endpoint_identity(bound));
         match bound.transport {
             AdapterTransport::DirectHttp => {
-                let client = direct_http_client(bound)?;
+                let client = self.http_client(bound)?;
                 Ok(Executor::Chat(client))
             }
             AdapterTransport::CliWrap => {
@@ -698,6 +716,13 @@ impl ExecutorFactory for ExplicitAssemblerFactory {
 /// streaming drives the client directly rather than through
 /// `Dispatcher::dispatch` (see `docs/plan/WP-09.md`'s "known seam" note).
 pub fn direct_http_client(bound: &BoundTarget) -> Result<Arc<dyn ChatClient>> {
+    direct_http_client_with_retry(bound, RetryConfig::default().without_sleep())
+}
+
+fn direct_http_client_with_retry(
+    bound: &BoundTarget,
+    retry: RetryConfig,
+) -> Result<Arc<dyn ChatClient>> {
     validate_assembler_combo(
         bound.transport,
         bound.target.protocol,
@@ -711,7 +736,7 @@ pub fn direct_http_client(bound: &BoundTarget) -> Result<Arc<dyn ChatClient>> {
         )
     })?;
     let options = ClientOptions {
-        retry: RetryConfig::default().without_sleep(),
+        retry,
         request_timeout: None,
     };
     let client: Arc<dyn ChatClient> = match bound.target.protocol {

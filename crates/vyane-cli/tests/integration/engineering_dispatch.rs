@@ -34,12 +34,18 @@ impl Fixture {
             .respond_with(response)
             .mount(&server)
             .await;
+        let fixture = Self { root, server };
+        fixture.configure(&fixture.server.uri());
+        fixture
+    }
+
+    fn configure(&self, base_url: &str) {
         fs::write(
-            root.path().join("config.toml"),
+            self.root.path().join("config.toml"),
             format!(
                 r#"
 [providers.mock]
-base_url = "{}"
+base_url = "{base_url}"
 protocol = "openai_chat"
 auth_style = "bearer"
 api_key_env = "MOCK_KEY"
@@ -57,12 +63,10 @@ provider = "mock"
 protocol = "openai_chat"
 harness = "none"
 model = "other"
-"#,
-                server.uri()
+"#
             ),
         )
         .expect("config");
-        Self { root, server }
     }
 
     fn command(&self) -> Command {
@@ -79,6 +83,12 @@ model = "other"
             .current_dir(root)
             .timeout(Duration::from_secs(20))
             .args(["--config", "config.toml", "dispatch"]);
+        // Winsock needs the system directory even for loopback requests.
+        #[cfg(windows)]
+        command.env(
+            "SystemRoot",
+            std::env::var_os("SystemRoot").expect("SystemRoot"),
+        );
         command
     }
 
@@ -94,6 +104,99 @@ model = "other"
             .expect("requests")
             .len()
     }
+}
+
+// Close *after* receiving the complete POST. Counting accepted connections or
+// ledger attempts alone cannot tell us how many copies reached the provider.
+async fn disconnect_after_post(f: &Fixture, flags: &[&str]) -> (Value, usize) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    use tokio::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    f.configure(&format!(
+        "http://{}",
+        listener.local_addr().expect("address")
+    ));
+    let (stop, mut done) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut posts = 0;
+        loop {
+            let socket = tokio::select! {
+                _ = &mut done => return posts,
+                next = listener.accept() => next.expect("accept").0,
+            };
+            let mut request = BufReader::new(socket);
+            let mut line = String::new();
+            request.read_line(&mut line).await.expect("request line");
+            assert!(line.starts_with("POST "));
+            let mut len = None;
+            loop {
+                line.clear();
+                assert_ne!(request.read_line(&mut line).await.expect("header"), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((key, value)) = line.split_once(':')
+                    && key.eq_ignore_ascii_case("content-length")
+                {
+                    len = Some(value.trim().parse::<usize>().expect("length"));
+                }
+            }
+            let mut body = vec![0; len.expect("JSON body length")];
+            request.read_exact(&mut body).await.expect("full body");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).expect("body")["model"],
+                "fixture"
+            );
+            posts += 1;
+            drop(request);
+        }
+    });
+    let receipt = f.dispatch(flags, 1);
+    stop.send(()).expect("stop");
+    (receipt, server.await.expect("disconnect server"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_post_even_when_delivery_is_uncertain() {
+    let mut counts = Vec::new();
+    for extra in [&[][..], &["--allow-explicit-harness"]] {
+        let flags = [JOB, &["-p", "mock"], extra].concat();
+        let unavailable = Fixture::new(ResponseTemplate::new(503)).await;
+        let limited = Fixture::new(ResponseTemplate::new(429)).await;
+        let redirect =
+            Fixture::new(ResponseTemplate::new(307).insert_header("Location", "/unexpected")).await;
+        let failed = unavailable.dispatch(&flags, 1);
+        let throttled = limited.dispatch(&flags, 1);
+        let redirected = redirect.dispatch(&flags, 1);
+        let (lost, disconnected) = disconnect_after_post(&limited, &flags).await;
+        counts.push([
+            unavailable.calls().await,
+            limited.calls().await,
+            disconnected,
+            redirect.calls().await,
+        ]);
+        for receipt in [failed, throttled, lost, redirected] {
+            assert_eq!(receipt["status"], "error");
+            assert_eq!(receipt["retryable"], false);
+            assert_eq!(receipt["dispatch_run_id"], receipt["record"]["run_id"]);
+            assert_eq!(
+                receipt["record"]["attempts"]
+                    .as_array()
+                    .expect("attempts")
+                    .len(),
+                1
+            );
+        }
+        // An ordinary invocation through either factory retains its retry budget.
+        let before = unavailable.calls().await;
+        unavailable.dispatch(&[&["--json", "-p", "mock"][..], extra].concat(), 1);
+        assert_eq!(unavailable.calls().await - before, 3);
+    }
+    assert_eq!(
+        counts,
+        [[1, 1, 1, 1]; 2],
+        "make and make_explicit request counts for 503, 429, disconnect, 307"
+    );
 }
 
 fn answer() -> ResponseTemplate {

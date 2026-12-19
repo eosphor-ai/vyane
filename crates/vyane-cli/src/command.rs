@@ -642,16 +642,16 @@ fn explicit_harness_dispatcher(
     config: ResolvedConfig,
     runtime: &Runtime,
 ) -> vyane_kernel::Dispatcher {
-    scoped_harness_dispatcher(config, runtime, true, false)
+    scoped_dispatcher(config, runtime, true, None)
 }
 
 /// Scope per-dispatch adapter choices without changing admission, the
 /// permission ceiling, persistence, or rates on the shared runtime.
-fn scoped_harness_dispatcher(
+fn scoped_dispatcher(
     config: ResolvedConfig,
     runtime: &Runtime,
     admit_explicit: bool,
-    disable_codex_fast_mode: bool,
+    foreground: Option<&DispatchArgs>,
 ) -> vyane_kernel::Dispatcher {
     let harness_sandbox_ceiling = config
         .harness_permission_ceilings
@@ -661,8 +661,11 @@ fn scoped_harness_dispatcher(
         });
     let model_rates = config.model_rates.clone();
     let mut factory = vyane_service::AssemblerFactory::new(config);
-    if disable_codex_fast_mode {
+    if foreground.is_some_and(|args| args.fast == Some(false)) {
         factory = factory.with_codex_fast_mode_disabled();
+    }
+    if foreground.is_some_and(|args| args.engineering.active()) {
+        factory = factory.with_direct_http_retries_disabled();
     }
     let factory: Arc<dyn vyane_kernel::ExecutorFactory> = if admit_explicit {
         Arc::new(ExplicitAssemblerFactory(factory))
@@ -1022,15 +1025,8 @@ async fn run_foreground_dispatch(
         Some(runtime) => runtime,
         None => Runtime::new(loaded.config.clone(), StoragePaths::resolve()?)?,
     };
-    let disable_codex_fast_mode = args.fast == Some(false);
-    let scoped = (admit_explicit || disable_codex_fast_mode).then(|| {
-        scoped_harness_dispatcher(
-            loaded.config,
-            &runtime,
-            admit_explicit,
-            disable_codex_fast_mode,
-        )
-    });
+    let scoped = (admit_explicit || args.fast == Some(false) || args.engineering.active())
+        .then(|| scoped_dispatcher(loaded.config, &runtime, admit_explicit, Some(args)));
     let dispatcher = scoped.as_ref().unwrap_or(&runtime.dispatcher);
     // Built once and shared by both the streaming attempt and the
     // non-streaming fallback below, so a ctrl-c during the streaming path is
