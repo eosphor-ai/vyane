@@ -145,6 +145,8 @@ fn directory_lock_env_child() {
         return;
     };
     let (disabled, sandbox) = match kind.as_str() {
+        #[cfg(windows)]
+        "hold-write" => (Some(false), Sandbox::Write),
         "inherit-write" => (None, Sandbox::Write),
         "force-off-full" => (Some(true), Sandbox::Full),
         "force-on-write" => (Some(false), Sandbox::Write),
@@ -179,6 +181,124 @@ fn directory_lock_env_child() {
         sandbox.as_str(),
     );
     fs::write(report_path, report).unwrap();
+    #[cfg(windows)]
+    if kind == "hold-write" {
+        // EOF also releases the guard if the parent exits unexpectedly.
+        let _ = std::io::stdin().read_line(&mut String::new());
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn rejects_unverifiable_workdirs_before_creating_lock_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let locks = dir.path().join("locks");
+        let file = dir.path().join("file");
+        fs::write(&file, b"data").unwrap();
+        for path in [dir.path().join("missing"), file, PathBuf::new()] {
+            let result =
+                acquire_directory_lock(&locks, &path, Sandbox::Write, locking("bad"), None);
+            assert!(matches!(result, Err(DirectoryLockError::Io(_))));
+            assert!(!locks.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn waiter_rejects_changed_checkout_before_publishing_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("checkout");
+        make_checkout(&root);
+        let nested = root.join("a");
+        let locks = dir.path().join("locks");
+        let mut holder = Some(
+            acquire_directory_lock(&locks, &root, Sandbox::Write, locking("first"), None).unwrap(),
+        );
+        let mut change = |_: Option<&LockHolder>| {
+            drop(holder.take());
+            assert!(fs::rename(&nested, root.join("replacement")).is_err());
+            // The checkout boundary can change even with a pinned directory chain.
+            fs::create_dir(nested.join(".git")).unwrap();
+        };
+        let result = acquire_directory_lock_async(
+            &locks,
+            &nested,
+            Sandbox::Write,
+            locking("second"),
+            Some(&mut change),
+        )
+        .await;
+        assert!(holder.is_none());
+        assert!(matches!(result, Err(DirectoryLockError::Io(_))));
+        assert!(!lock_paths(&locks, &root).1.exists());
+        assert!(!lock_paths(&locks, &nested).1.exists());
+    }
+
+    #[test]
+    fn writer_pins_the_workdir_through_contention_and_releases_on_process_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("checkout");
+        let other = dir.path().join("other");
+        make_checkout(&root);
+        make_checkout(&other);
+        let work = root.join("a");
+        let original = vyane_core::TrustedWorkspaceGrant::authorize(&work).unwrap();
+        assert!(original.matches_pinned(&vyane_core::pin_workspace_directory(&work).unwrap()));
+        let moved = root.join("old");
+        let locks = dir.path().join("locks");
+        let ready = dir.path().join("ready");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "directory_lock::directory_lock_env_child",
+                "--exact",
+                "--ignored",
+            ])
+            .env(PROBE_CHECKOUT_ENV, &work)
+            .env(PROBE_LOCKS_ENV, &locks)
+            .env(PROBE_KIND_ENV, "hold-write")
+            .env(PROBE_REPORT_ENV, &ready)
+            .stdin(Stdio::piped())
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !ready.exists() {
+            assert!(child.try_wait().unwrap().is_none());
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut opts = locking("contender");
+        opts.fail_fast = true;
+        let same =
+            acquire_directory_lock(&locks, &work.join("."), Sandbox::Write, opts.clone(), None);
+        let different = acquire_directory_lock(&locks, &other, Sandbox::Write, opts.clone(), None);
+        let rename = fs::rename(&work, &moved);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(matches!(same, Err(DirectoryLockError::Busy(_))));
+        assert!(different.unwrap().lock_held());
+        assert!(
+            rename.is_err(),
+            "writer must retain the workdir, not just the checkout lock"
+        );
+        fs::rename(&work, &moved).unwrap();
+        fs::create_dir(&work).unwrap();
+        // An interrupted owner's checkout lock can be reclaimed, but its
+        // workspace trust cannot transfer to a new object at the old name.
+        let replacement = vyane_core::pin_workspace_directory(&work).unwrap();
+        assert!(!original.matches_pinned(&replacement));
+        drop(replacement);
+        let recovered = acquire_directory_lock(&locks, &work, Sandbox::Write, opts, None).unwrap();
+        assert!(recovered.lock_held());
+        assert!(recovered.outcome().stale_lock_reclaimed);
+        assert!(fs::rename(&work, root.join("new")).is_err());
+    }
 }
 
 #[cfg(windows)]
