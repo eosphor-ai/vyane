@@ -563,6 +563,28 @@ async fn new_reader_can_inspect_old_v2_but_missing_proof_cannot_authorize() {
 }
 
 #[tokio::test]
+async fn target_only_proof_remains_readable_but_cannot_authorize_a_route() {
+    let fixture = Fixture::new().await;
+    let session: V2 = serde_json::from_slice(&std::fs::read(&fixture.session).unwrap()).unwrap();
+    let target = &session.session.target;
+    let mut bytes = b"vyane.transcript.v1\0".to_vec();
+    serde_json::to_writer(&mut bytes, &(&session, target)).unwrap();
+    let legacy = serde_json::json!({
+        "target": target,
+        "digest": vyane_core::text::sha256_hex(&bytes),
+    });
+    std::fs::write(&fixture.proof, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    let sessions = FsSessionStore::new(fixture.root.path().join("sessions"));
+    let snapshot = sessions
+        .load_snapshot("local", "topic")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.record.transcript, session.session.transcript);
+    fixture.assert_refused("old-route").await;
+}
+
+#[tokio::test]
 async fn interrupted_publication_leaves_prior_proof_unusable() {
     let fixture = Fixture::new().await;
     let old = std::fs::read(&fixture.proof);

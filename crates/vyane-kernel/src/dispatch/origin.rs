@@ -42,8 +42,9 @@ impl Dispatcher {
     /// ordinary clients. This method cannot enforce that transport policy.
     ///
     /// A named session must have a direct transcript attributable in full
-    /// to this owner and target. Old or mixed history without evidence is
-    /// refused. Native handles require separate live authority.
+    /// to this owner, target and effective route. Factories must attest to
+    /// the route at admission. Old, mixed or unverified history is refused
+    /// after reservation. Native handles require separate live authority.
     pub async fn dispatch_prepared_once(
         &self,
         task: &TaskSpec,

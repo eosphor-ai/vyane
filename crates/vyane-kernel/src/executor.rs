@@ -46,6 +46,17 @@ pub trait ExecutorFactory: Send + Sync {
         CapabilityManifest::chat_only()
     }
 
+    /// Side-effect-free routing digest for direct transcript continuity.
+    /// Return a lowercase SHA-256 hex digest only when this factory's trusted
+    /// configuration agrees with the endpoint that `make_scoped` will use.
+    /// Never include credentials. A wrapper must delegate to the same inner
+    /// factory that sends the request, or decline by leaving this unset.
+    /// Without evidence, ordinary writes cannot establish ownership and
+    /// origin-keyed continuation is refused before executor construction.
+    fn direct_session_route(&self, _target: &BoundTarget) -> Option<String> {
+        None
+    }
+
     /// Construct the executor for `target`, or fail if it cannot be built.
     fn make(&self, target: &BoundTarget) -> Result<Executor>;
 

@@ -323,6 +323,8 @@ impl Default for SessionContext {
 /// One target that survived whole-chain capability admission.
 struct AdmittedTarget {
     bound: BoundTarget,
+    // Frozen with the bound endpoint. Never reconstructed from a run record.
+    session_route: Option<String>,
     scope: AttemptScope,
 }
 
@@ -532,6 +534,15 @@ fn prepare_dispatch_inner(
         .zip(evidences)
         .filter_map(|(bound, admission)| match admission.decision {
             CapabilityAdmissionDecision::Admitted => Some(AdmittedTarget {
+                session_route: if task.session.is_some()
+                    && bound.transport == AdapterTransport::DirectHttp
+                {
+                    factory
+                        .direct_session_route(&bound)
+                        .filter(|digest| vyane_core::text::is_lower_hex(digest, 64))
+                } else {
+                    None
+                },
                 bound,
                 scope: AttemptScope {
                     execution: execution_scope.clone(),
@@ -976,7 +987,7 @@ impl Dispatcher {
         }
         let required_target = match session_policy {
             SessionPolicy::LoadOrCreate => None,
-            SessionPolicy::ContinueExisting => Some(&prepared.admitted[0].bound.target),
+            SessionPolicy::ContinueExisting => Some(&prepared.admitted[0]),
         };
         let session_ctx = self
             .load_session_context(task, prepared.execution_id(), required_target)
@@ -1014,6 +1025,7 @@ impl Dispatcher {
             Err(VyaneError::new(ErrorKind::Other, "no attempt executed"));
         // Identity/transport of the last attempt drives the record's headline.
         let mut last_target: Option<Target> = None;
+        let mut transcript_route = None;
         let mut last_transport: AdapterTransport = AdapterTransport::DirectHttp;
         // The effort level the last attempt's leg ran with, after admission.
         let mut last_effort: Option<Effort> = None;
@@ -1196,6 +1208,7 @@ impl Dispatcher {
                             duration_ms,
                             outcome: AttemptOutcome::Ok,
                         });
+                        transcript_route = admitted.session_route.as_deref();
                         final_outcome = Ok(ok);
                         break 'chain;
                     }
@@ -1377,6 +1390,7 @@ impl Dispatcher {
                     &record,
                     session_id_from_run.as_deref(),
                     transcript_delta,
+                    transcript_route,
                 )
                 .await
             {
@@ -1982,7 +1996,7 @@ impl Dispatcher {
         &self,
         task: &TaskSpec,
         execution_id: &str,
-        required_target: Option<&Target>,
+        required_target: Option<&AdmittedTarget>,
     ) -> Result<SessionContext> {
         let Some(session_ref) = task.session.as_ref() else {
             return Ok(SessionContext::default());
@@ -1995,14 +2009,21 @@ impl Dispatcher {
         validate_session_lease_identity(lease.as_ref(), &self.owner, sid, execution_id)?;
         lease.revalidate().await?;
         let snapshot = match required_target {
-            Some(target) => lease.load_direct_continuation(target).await,
+            Some(admitted) => {
+                let route = admitted.session_route.as_deref().ok_or_else(|| {
+                    VyaneError::unsupported("cannot establish the direct session route")
+                })?;
+                lease
+                    .load_direct_continuation(&admitted.bound.target, route)
+                    .await
+            }
             None => lease.load_snapshot().await,
         };
         match snapshot {
             Ok(Some(snapshot)) => {
                 validate_session_snapshot_identity(&snapshot, &self.owner, sid)?;
-                if let Some(target) = required_target
-                    && (target.harness.is_some()
+                if let Some(admitted) = required_target
+                    && (admitted.bound.target.harness.is_some()
                         || snapshot.record.transcript.is_empty()
                         || snapshot.record.native_session_id.is_some()
                         || !matches!(snapshot.native_session, NativeSessionState::Absent))
@@ -2162,6 +2183,7 @@ impl Dispatcher {
         record: &RunRecord,
         native_session_id: Option<&str>,
         transcript_delta: Option<(ChatMessage, ChatMessage)>,
+        transcript_route: Option<&str>,
     ) -> Result<()> {
         let transcript_delta = transcript_delta
             .map(|(user, assistant)| vec![user, assistant])
@@ -2179,7 +2201,7 @@ impl Dispatcher {
         }
         lease.revalidate().await?;
         lease
-            .apply_update(
+            .apply_update_with_route(
                 session_ctx.session_revision,
                 &SessionUpdate {
                     owner: self.owner.clone(),
@@ -2189,6 +2211,7 @@ impl Dispatcher {
                     transcript_delta,
                     occurred_at: Utc::now(),
                 },
+                transcript_route,
             )
             .await
             .map(|_| ())

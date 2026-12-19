@@ -301,19 +301,22 @@ impl SessionExecutionLease for FsSessionExecutionLease {
     async fn load_direct_continuation(
         &self,
         target: &vyane_core::Target,
+        route: &str,
     ) -> Result<Option<SessionSnapshot>> {
         self.revalidate().await?;
         let root = self.root.clone();
         let owner = self.owner.clone();
         let session_id = self.session_id.clone();
-        let target = target.clone();
+        let Some(binding) = transcript::binding(target, route) else {
+            return Ok(None);
+        };
         self.run_blocking(move || {
             let path = owner_directory(&root, &owner)
                 .join(format!("{}.transcript", session_key(&session_id)));
             Ok(
                 FsSessionStore::load_envelope_blocking(&root, &owner, &session_id)?
                     .filter(|session| {
-                        transcript::verified_target(&path, session).as_ref() == Some(&target)
+                        transcript::verified_binding(&path, session).as_ref() == Some(&binding)
                     })
                     .map(SessionEnvelope::into_snapshot),
             )
@@ -326,6 +329,16 @@ impl SessionExecutionLease for FsSessionExecutionLease {
         expected_revision: u64,
         update: &SessionUpdate,
     ) -> Result<SessionSnapshot> {
+        self.apply_update_with_route(expected_revision, update, None)
+            .await
+    }
+
+    async fn apply_update_with_route(
+        &self,
+        expected_revision: u64,
+        update: &SessionUpdate,
+        route: Option<&str>,
+    ) -> Result<SessionSnapshot> {
         self.revalidate().await?;
         if update.owner != self.owner || update.session_id != self.session_id {
             return Err(VyaneError::config(
@@ -336,8 +349,15 @@ impl SessionExecutionLease for FsSessionExecutionLease {
         let root = self.root.clone();
         let owner = self.owner.clone();
         let update = update.clone();
+        let route = route.map(str::to_owned);
         self.run_blocking(move || {
-            FsSessionStore::apply_update_cas_blocking(&root, &owner, expected_revision, &update)
+            FsSessionStore::apply_update_cas_blocking(
+                &root,
+                &owner,
+                expected_revision,
+                &update,
+                route.as_deref(),
+            )
         })
         .await
     }
@@ -581,7 +601,7 @@ impl FsSessionStore {
         authority: &str,
         update: &SessionUpdate,
     ) -> Result<SessionRecord> {
-        Self::apply_update_envelope_blocking(root, authority, update, None)
+        Self::apply_update_envelope_blocking(root, authority, update, None, None)
             .map(SessionEnvelope::public_record)
     }
 
@@ -590,9 +610,16 @@ impl FsSessionStore {
         authority: &str,
         expected_revision: u64,
         update: &SessionUpdate,
+        route: Option<&str>,
     ) -> Result<SessionSnapshot> {
-        Self::apply_update_envelope_blocking(root, authority, update, Some(expected_revision))
-            .map(SessionEnvelope::into_snapshot)
+        Self::apply_update_envelope_blocking(
+            root,
+            authority,
+            update,
+            Some(expected_revision),
+            route,
+        )
+        .map(SessionEnvelope::into_snapshot)
     }
 
     fn apply_update_envelope_blocking(
@@ -600,6 +627,7 @@ impl FsSessionStore {
         authority: &str,
         update: &SessionUpdate,
         expected_revision: Option<u64>,
+        route: Option<&str>,
     ) -> Result<SessionEnvelope> {
         validate_owner(authority)?;
         validate_identity(&update.owner, &update.session_id)?;
@@ -657,8 +685,9 @@ impl FsSessionStore {
             }
             let session_revision = next_revision(observed_revision)?;
             let proof_path = target.with_extension("transcript");
-            let transcript_target = expected_revision
-                .and_then(|_| transcript::next_target(&proof_path, existing.as_ref(), update));
+            let transcript_binding = expected_revision.and_then(|_| {
+                transcript::next_binding(&proof_path, existing.as_ref(), update, route)
+            });
             let prior_native_session = existing
                 .as_ref()
                 .map(|envelope| envelope.native_session.clone());
@@ -688,8 +717,8 @@ impl FsSessionStore {
             // Publish evidence last. Until it lands, the old digest cannot
             // match the new revision. Unfenced and native writes likewise
             // invalidate earlier evidence without depending on cleanup.
-            if let Some(target) = transcript_target {
-                transcript::publish(&owner_root, &key, &proof_path, &envelope, target)?;
+            if let Some(binding) = transcript_binding {
+                transcript::publish(&owner_root, &key, &proof_path, &envelope, binding)?;
             }
             Ok(envelope)
         })();
