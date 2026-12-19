@@ -1785,6 +1785,8 @@ pub struct DaemonStatusArgs {
 
 #[derive(Debug, Args)]
 pub struct DispatchArgs {
+    #[command(flatten)]
+    pub engineering: Box<crate::engineering_dispatch::EngineeringArgs>,
     /// Task text to submit. Omit it or pass `-` to read the task from standard
     /// input (UTF-8, at most 4 MiB); exits 2 when standard input is a terminal
     /// or the task read from it is empty.

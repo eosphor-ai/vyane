@@ -36,6 +36,7 @@ use crate::cli::{
 };
 use crate::daemon_client::DaemonWorkflowClient;
 use crate::dispatch_input::TargetSelection;
+use crate::engineering_dispatch;
 use crate::output::{BroadcastJson, BroadcastRow, DurableTaskStatusJson, RunJson, TaskRow};
 use crate::task::proc::{
     IdentityCheck, SIGKILL, SIGTERM, pgid_of, process_birth_fingerprint, process_group_alive,
@@ -608,15 +609,17 @@ fn dispatch_flag_rejection(args: &DispatchArgs, selection: &TargetSelection) -> 
     } else {
         return None;
     };
-    report_input_error(args.events.is_some(), message);
+    report_input_error(args, message);
     Some(ExitCode::from(2))
 }
 
 /// Report an input-phase failure on stderr and, in events mode, as the
-/// terminal `error` event on stdout. Callers exit 2.
-fn report_input_error(events: bool, message: &str) {
+/// terminal `error` event on stdout. Engineering callers get one JSON error.
+fn report_input_error(args: &DispatchArgs, message: &str) {
     eprintln!("{}", crate::output::format_config_error_line(message));
-    if events {
+    if args.engineering.active() {
+        engineering_dispatch::emit_error(message);
+    } else if args.events.is_some() {
         crate::dispatch_events::emit_error(message, 2);
     }
 }
@@ -678,6 +681,9 @@ fn scoped_harness_dispatcher(
 /// How a foreground dispatch reports its progress and result on stdout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DispatchOutputMode {
+    Engineering {
+        timeout_s: u64,
+    },
     /// Answer text (and streamed deltas) as plain text.
     Text,
     /// One pretty JSON document at the end (`--json`).
@@ -688,7 +694,13 @@ enum DispatchOutputMode {
 
 impl DispatchOutputMode {
     fn from_args(args: &DispatchArgs) -> Self {
-        if args.events.is_some() {
+        if args.engineering.active() {
+            Self::Engineering {
+                timeout_s: args
+                    .timeout
+                    .unwrap_or(engineering_dispatch::DEFAULT_TIMEOUT_S),
+            }
+        } else if args.events.is_some() {
             Self::Events
         } else if args.json {
             Self::Json
@@ -720,6 +732,13 @@ fn finish_foreground_dispatch(
     mode: DispatchOutputMode,
     outcome: vyane_kernel::DispatchOutcome,
 ) -> Result<ExitCode> {
+    if let DispatchOutputMode::Engineering { timeout_s } = mode {
+        engineering_dispatch::emit_outcome(&outcome, timeout_s);
+        return Ok(exit_for_completed_dispatch(
+            outcome.record.status,
+            &outcome.persistence,
+        ));
+    }
     if mode == DispatchOutputMode::Events {
         crate::dispatch_events::emit_outcome(&outcome);
         return Ok(exit_for_completed_dispatch(
@@ -744,6 +763,10 @@ fn finish_foreground_dispatch(
 }
 
 async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> Result<ExitCode> {
+    if let Err(error) = engineering_dispatch::prepare(&mut args) {
+        report_input_error(&args, &error.to_string());
+        return Ok(ExitCode::from(2));
+    }
     let (selection, overrides) = match TargetSelection::from_flags(
         args.target.as_deref(),
         args.provider.as_deref(),
@@ -753,7 +776,7 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
     ) {
         Ok(selection) => selection,
         Err(error) => {
-            report_input_error(args.events.is_some(), &format!("{error:#}"));
+            report_input_error(&args, &format!("{error:#}"));
             return Ok(ExitCode::from(2));
         }
     };
@@ -767,7 +790,7 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
     ) {
         Ok(request) => request,
         Err(error) => {
-            report_input_error(args.events.is_some(), &format!("{error:#}"));
+            report_input_error(&args, &format!("{error:#}"));
             return Ok(ExitCode::from(2));
         }
     };
@@ -777,7 +800,10 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
     let task_text = match crate::dispatch_input::resolve_task(args.task.take()) {
         Ok(task) => task,
         Err(error) => {
-            report_input_error(args.events.is_some(), &error.to_string());
+            report_input_error(&args, &error.to_string());
+            if args.engineering.active() && error == crate::dispatch_input::TaskInputError::Empty {
+                return Ok(ExitCode::from(1));
+            }
             return Ok(ExitCode::from(2));
         }
     };
@@ -846,13 +872,21 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
                 args.allow_explicit_harness,
                 &mut task,
             )?;
+            engineering_dispatch::validate_plan(&args, &plan.chain)?;
             vyane_kernel::validate_explicit_native_resume(&task, &plan.chain)?;
             Ok((loaded, plan, task))
         });
     let (loaded, plan, mut task) = match phase {
         Ok(value) => value,
         Err(error) => {
-            report_input_error(args.events.is_some(), &format!("{error:#}"));
+            report_input_error(&args, &format!("{error:#}"));
+            if args.engineering.active()
+                && error
+                    .downcast_ref::<VyaneError>()
+                    .is_some_and(|e| e.kind == ErrorKind::NotFound)
+            {
+                return Ok(ExitCode::from(1));
+            }
             return Ok(ExitCode::from(2));
         }
     };
@@ -885,7 +919,7 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
                 Some(runtime)
             }
             Err(error) => {
-                report_input_error(args.events.is_some(), &format!("{error:#}"));
+                report_input_error(&args, &format!("{error:#}"));
                 return Ok(ExitCode::from(2));
             }
         }
@@ -965,6 +999,10 @@ async fn run_dispatch(config_path: Option<PathBuf>, mut args: DispatchArgs) -> R
         // No run record exists for this failure, so the terminal event is
         // `error`. `main` still prints the error on stderr and exits 1.
         crate::dispatch_events::emit_dispatch_error(error);
+    } else if args.engineering.active()
+        && let Err(error) = &result
+    {
+        engineering_dispatch::emit_error(&format!("{error:#}"));
     }
     result
 }

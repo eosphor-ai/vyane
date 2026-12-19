@@ -28,6 +28,7 @@ mod daemon_workflow;
 mod decompose_cmd;
 mod dispatch_events;
 mod dispatch_input;
+mod engineering_dispatch;
 mod export;
 mod factory;
 mod goal;
