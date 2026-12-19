@@ -8,8 +8,8 @@ use clap::Args;
 use serde_json::json;
 use vyane_config::ResolvedConfig;
 use vyane_core::{
-    APPLIED_EFFORT_LABEL, AdapterTransport, BoundTarget, Effort, GenParams, Protocol, RunStatus,
-    Sandbox, TaskSpec,
+    APPLIED_EFFORT_LABEL, AdapterTransport, AuthStyle, BoundTarget, Effort, GenParams, Protocol,
+    RunStatus, Sandbox, TaskSpec,
 };
 use vyane_kernel::DispatchOutcome;
 use vyane_service::DispatchPlan;
@@ -200,6 +200,96 @@ fn validate_http_params(bound: &BoundTarget) -> Result<()> {
     Ok(())
 }
 
+// How the one-shot adapter actually selects a destination. Provider mappings
+// cannot grant a transport the adapter doesn't implement.
+enum EndpointDelivery {
+    NativeOnly,
+    ClaudeEnvironment,
+    CodexInlineProvider,
+}
+
+impl EndpointDelivery {
+    fn verify(self, bound: &BoundTarget, config: &ResolvedConfig) -> Result<()> {
+        let id = bound.target.provider.as_str();
+        let Some(endpoint) = &bound.endpoint else {
+            bail!("engineering dispatch requires a resolved CLI endpoint")
+        };
+        let custom = endpoint.has_base_url_override();
+        let auth = endpoint.auth.as_ref().map(|material| material.style);
+        let Ok(provider) = config.providers.get(id) else {
+            // The implicit local provider resolves to an empty endpoint.
+            ensure!(
+                id == "local" && !custom && auth.is_none(),
+                "engineering dispatch cannot verify the CLI endpoint"
+            );
+            return Ok(());
+        };
+        ensure!(
+            provider.base_url == endpoint.base_url
+                && provider.api_key_env.as_ref().map(|_| provider.auth_style) == auth
+                && provider.extra.is_empty(),
+            "engineering dispatch cannot verify the complete provider endpoint configuration"
+        );
+        if custom {
+            let base = &endpoint.base_url;
+            ensure!(
+                !base
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+                    && base.split_once("://").is_some_and(|(scheme, rest)| {
+                        (scheme.eq_ignore_ascii_case("http")
+                            || scheme.eq_ignore_ascii_case("https"))
+                            && !rest.starts_with('/')
+                    })
+                    && vyane_protocol::endpoint_routing_digest(base).is_ok(),
+                "engineering dispatch requires an unambiguous HTTP endpoint"
+            );
+        }
+
+        // Derive the complete environment projection of this adapter. Existing
+        // provider rules may only repeat a channel already selected by the job.
+        // Never add injections or inspect the credential itself.
+        let mut channels = Vec::new();
+        match self {
+            Self::NativeOnly => ensure!(
+                !custom && auth.is_none(),
+                "engineering dispatch cannot pass a custom endpoint to this CLI adapter"
+            ),
+            Self::ClaudeEnvironment => {
+                channels.push(("ANTHROPIC_MODEL", "model"));
+                if custom {
+                    channels.push(("ANTHROPIC_BASE_URL", "base_url"));
+                }
+                if let Some(style) = auth {
+                    let key = match style {
+                        AuthStyle::Bearer => "ANTHROPIC_AUTH_TOKEN",
+                        AuthStyle::XApiKey => "ANTHROPIC_API_KEY",
+                    };
+                    channels.push((key, "api_key"));
+                }
+            }
+            Self::CodexInlineProvider => {
+                // Codex receives the URL and wire API via -c, never via env.
+                if let Some(style) = auth {
+                    ensure!(
+                        style == AuthStyle::Bearer,
+                        "engineering dispatch cannot pass this endpoint authentication to Codex"
+                    );
+                    channels.push(("OPENAI_API_KEY", "api_key"));
+                }
+            }
+        }
+        ensure!(
+            provider
+                .env_inject
+                .iter()
+                .all(|(key, source)| channels.contains(&(key.as_str(), source.as_str()))),
+            "engineering dispatch cannot verify this CLI endpoint environment"
+        );
+        Ok(())
+    }
+}
+
 // The kernel builds both HarnessJob and RunRecord from this single target.
 // Construct it from the adapter's typed inputs, never an open-ended flag map.
 // In particular, profile defaults must not reach the kernel's effort-dropping
@@ -234,42 +324,38 @@ fn harness_target(
         workdir.is_none_or(|dir| !dir.as_os_str().as_encoded_bytes().starts_with(b"-")),
         "engineering dispatch workdir cannot be a CLI option"
     );
-    match kind.as_str() {
+    let delivery = match kind.as_str() {
         "agy" => {
             vyane_service::validate_agy_model_syntax(model)?;
             ensure!(
                 workdir.is_some_and(|dir| !dir.as_os_str().is_empty()),
                 "engineering dispatch requires an explicit workdir for agy"
             );
+            EndpointDelivery::NativeOnly
         }
         // These adapters put the task on argv without an option terminator.
-        "opencode" | "codebuddy" | "kimi-code" => ensure!(
-            !task.prompt.trim_start().starts_with('-'),
-            "engineering dispatch cannot pass an option-shaped task to {kind}"
-        ),
-        "claude-code" | "codex-cli" | "cursor-cli" => {}
-        _ => bail!("unsupported adapter for engineering dispatch"),
-    }
-    // A provider can otherwise inject a second model (or other launch
-    // settings) independently of the validated argv.
-    if let Ok(provider) = config.providers.get(bound.target.provider.as_str()) {
-        for (key, source) in &provider.env_inject {
+        "opencode" | "codebuddy" | "kimi-code" => {
             ensure!(
-                matches!(
-                    (kind.as_str(), key.as_str(), source.as_str()),
-                    ("claude-code", "ANTHROPIC_MODEL", "model")
-                        | ("claude-code", "ANTHROPIC_BASE_URL", "base_url")
-                        | (
-                            "claude-code",
-                            "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN",
-                            "api_key"
-                        )
-                        | ("codex-cli", "OPENAI_API_KEY", "api_key")
-                ),
-                "engineering dispatch cannot verify this CLI environment override"
+                !task.prompt.trim_start().starts_with('-'),
+                "engineering dispatch cannot pass an option-shaped task to {kind}"
             );
+            EndpointDelivery::NativeOnly
         }
-    }
+        "cursor-cli" => EndpointDelivery::NativeOnly,
+        "claude-code" if bound.target.protocol == Protocol::AnthropicMessages => {
+            EndpointDelivery::ClaudeEnvironment
+        }
+        "codex-cli"
+            if matches!(
+                bound.target.protocol,
+                Protocol::OpenaiChat | Protocol::OpenaiResponses
+            ) =>
+        {
+            EndpointDelivery::CodexInlineProvider
+        }
+        _ => bail!("unsupported adapter or endpoint protocol for engineering dispatch"),
+    };
+    delivery.verify(&bound, config)?;
     let effort = bound.params.effort;
     ensure!(
         effort.is_none_or(|level| capabilities.supports_effort(level)),

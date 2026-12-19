@@ -4,6 +4,8 @@ use serde_json::Value;
 use std::{fs, path::Path, process::Command};
 use vyane_core::{Effort, EnvPolicy, GenParams, HarnessJob, ModelId, Protocol, Sandbox};
 
+mod endpoint;
+
 // A native binary keeps arguments intact on Windows too. No shell, launcher
 // shim, network or credentials are involved.
 fn recorder(root: &Path) {
@@ -14,7 +16,19 @@ fn main() {
     let args = env::args().skip(1).collect::<Vec<_>>();
     let mut log = OpenOptions::new().create(true).append(true).open("argv").unwrap();
     writeln!(log, "{}", args.join("\t")).unwrap();
-    if args[0] == "run" {
+    if let Ok(url) = env::var("ANTHROPIC_BASE_URL") {
+        std::fs::write("claude-url", url).unwrap();
+    }
+    // In this isolated child, log only the presence of a fixture URL.
+    if env::vars_os().any(|(_, v)| v.to_string_lossy().contains("http://127.0.0.1:")) {
+        std::fs::write("address-in-env", "yes").unwrap();
+    }
+    if args[0] == "--ask-for-approval" {
+        std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+        let path = args.windows(2).find(|a| a[0] == "-o").unwrap();
+        std::fs::write(&path[1], "done").unwrap();
+        println!("{}", r#"{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":1}}"#);
+    } else if args[0] == "run" {
         println!("{}", r#"{"type":"text","part":{"text":"done"}}"#);
     } else {
         if args[0] == "-p" && args[1] == "--output-format" {
@@ -33,7 +47,15 @@ fn main() {
         .status()
         .expect("compile recorder");
     assert!(status.success());
-    for name in ["claude", "codebuddy", "opencode", "agy"] {
+    for name in [
+        "claude",
+        "codex",
+        "codebuddy",
+        "opencode",
+        "agy",
+        "kimi",
+        "cursor-agent",
+    ] {
         fs::hard_link(
             &exe,
             root.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),
@@ -178,6 +200,7 @@ fn one_launch_matches_the_record_and_keeps_observations_separate() {
             let ledger = fs::read_to_string(root.join("data/ledger.jsonl")).expect("ledger");
             let row: Value = serde_json::from_str(&ledger).expect("one record");
             assert_eq!(receipt["model"], "fixture");
+            assert_eq!(receipt["provider"], "local");
             assert_eq!(receipt["requested_model"], receipt["model"]);
             assert_eq!(receipt["requested_effort"].as_str(), expected);
             assert!(receipt.get("observed_effort").is_none());
@@ -186,6 +209,7 @@ fn one_launch_matches_the_record_and_keeps_observations_separate() {
                 with_effort.then_some("reported")
             );
             for record in [&receipt["record"], &row] {
+                assert_eq!(record["target"]["provider"], "local");
                 assert_eq!(record["run_id"], receipt["dispatch_run_id"]);
                 assert_eq!(record["target"]["model"], receipt["model"]);
                 assert_eq!(record["effective_model"], receipt["observed_model"]);
