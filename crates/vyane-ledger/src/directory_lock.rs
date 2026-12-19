@@ -42,6 +42,9 @@ use thiserror::Error;
 use vyane_core::Sandbox;
 use vyane_core::text::lower_hex;
 
+#[cfg(windows)]
+mod windows;
+
 /// Environment variable that turns the checkout lock off.
 ///
 /// When [`DirectoryLockOptions::disabled_override`] is `None`, an
@@ -226,6 +229,9 @@ impl DirectoryLockError {
 pub struct DirectoryLockGuard {
     outcome: DirectoryLockOutcome,
     held: Option<HeldLock>,
+    // Drop releases the file lock before the directory chain is unpinned.
+    #[cfg(windows)]
+    _workspace: Option<windows::Workspace>,
 }
 
 impl DirectoryLockGuard {
@@ -306,7 +312,11 @@ pub fn checkout_root(workdir: &Path) -> PathBuf {
 /// checkout root's path string. This function does not create either file.
 #[must_use]
 pub fn lock_paths(locks_dir: &Path, workdir: &Path) -> (PathBuf, PathBuf) {
-    let digest = lock_digest(&checkout_root(workdir));
+    paths_for_root(locks_dir, &checkout_root(workdir))
+}
+
+fn paths_for_root(locks_dir: &Path, root: &Path) -> (PathBuf, PathBuf) {
+    let digest = lock_digest(root);
     (
         locks_dir.join(format!("{digest}.lock")),
         locks_dir.join(format!("{digest}.json")),
@@ -318,6 +328,9 @@ pub fn lock_paths(locks_dir: &Path, workdir: &Path) -> (PathBuf, PathBuf) {
 /// `on_waiting` runs at most once, on the first contention, before the wait.
 /// `fail_fast` returns without calling it. [`Sandbox::ReadOnly`] and a
 /// disabled lock return immediately and do not create `locks_dir`.
+/// On Windows an enabled writer must name a verifiable local directory.
+/// Its chain stays pinned through the wait and the lifetime of the guard.
+/// This does not authorize execution or provide a sandbox.
 pub fn acquire_directory_lock(
     locks_dir: &Path,
     workdir: &Path,
@@ -325,7 +338,7 @@ pub fn acquire_directory_lock(
     options: DirectoryLockOptions,
     mut on_waiting: OnWaiting<'_>,
 ) -> Result<DirectoryLockGuard, DirectoryLockError> {
-    match plan(locks_dir, workdir, sandbox, &options) {
+    match plan(locks_dir, workdir, sandbox, &options)? {
         Plan::Idle(guard) => Ok(guard),
         Plan::Exclusive(target) => wait_sync(&target, &options, &mut on_waiting),
     }
@@ -342,7 +355,7 @@ pub async fn acquire_directory_lock_async(
     options: DirectoryLockOptions,
     mut on_waiting: OnWaiting<'_>,
 ) -> Result<DirectoryLockGuard, DirectoryLockError> {
-    match plan(locks_dir, workdir, sandbox, &options) {
+    match plan(locks_dir, workdir, sandbox, &options)? {
         Plan::Idle(guard) => Ok(guard),
         Plan::Exclusive(target) => wait_async(&target, &options, &mut on_waiting).await,
     }
@@ -457,6 +470,8 @@ struct LockTarget<'a> {
     lock_path: PathBuf,
     metadata_path: PathBuf,
     root: String,
+    #[cfg(windows)]
+    workspace: windows::Workspace,
 }
 
 enum Plan<'a> {
@@ -488,25 +503,32 @@ fn plan<'a>(
     workdir: &Path,
     sandbox: Sandbox,
     options: &DirectoryLockOptions,
-) -> Plan<'a> {
-    let resolved = path_string(&resolve_workdir(workdir));
+) -> io::Result<Plan<'a>> {
+    let idle = |kind| {
+        Ok(Plan::Idle(idle_guard(
+            path_string(&resolve_workdir(workdir)),
+            kind,
+        )))
+    };
     if sandbox == Sandbox::ReadOnly {
-        return Plan::Idle(idle_guard(
-            resolved,
-            DirectoryLockOutcomeKind::NotRequiredReadOnly,
-        ));
+        return idle(DirectoryLockOutcomeKind::NotRequiredReadOnly);
     }
     if lock_disabled(options) {
-        return Plan::Idle(idle_guard(resolved, DirectoryLockOutcomeKind::Disabled));
+        return idle(DirectoryLockOutcomeKind::Disabled);
     }
+    #[cfg(windows)]
+    let (workspace, root) = windows::pin(workdir)?;
+    #[cfg(not(windows))]
     let root = checkout_root(workdir);
-    let (lock_path, metadata_path) = lock_paths(locks_dir, &root);
-    Plan::Exclusive(LockTarget {
+    let (lock_path, metadata_path) = paths_for_root(locks_dir, &root);
+    Ok(Plan::Exclusive(LockTarget {
         locks_dir,
         lock_path,
         metadata_path,
         root: path_string(&root),
-    })
+        #[cfg(windows)]
+        workspace,
+    }))
 }
 
 fn wait_sync(
@@ -561,6 +583,8 @@ fn finish_acquire(
     options: &DirectoryLockOptions,
     state: &WaitState,
 ) -> Result<DirectoryLockGuard, DirectoryLockError> {
+    #[cfg(windows)]
+    windows::verify(&target.workspace, &target.root)?;
     let mut outcome = DirectoryLockOutcome {
         workdir: target.root.clone(),
         outcome: if state.waited {
@@ -597,6 +621,8 @@ fn finish_acquire(
     Ok(DirectoryLockGuard {
         outcome,
         held: Some(held),
+        #[cfg(windows)]
+        _workspace: Some(target.workspace.clone()),
     })
 }
 
@@ -661,6 +687,8 @@ fn idle_guard(workdir: String, kind: DirectoryLockOutcomeKind) -> DirectoryLockG
             holder: None,
         },
         held: None,
+        #[cfg(windows)]
+        _workspace: None,
     }
 }
 
