@@ -583,6 +583,21 @@ pub fn validate_agy_model_syntax(model: &str) -> Result<()> {
 }
 
 impl ExecutorFactory for AssemblerFactory {
+    fn direct_session_route(&self, bound: &BoundTarget) -> Option<String> {
+        let provider = self.provider_config(bound)?;
+        let endpoint = bound.endpoint.as_ref()?;
+        // Direct clients consume the bound endpoint. A matching provider
+        // name alone does not establish that it came from this configuration.
+        if bound.transport != AdapterTransport::DirectHttp
+            || bound.target.harness.is_some()
+            || provider.protocol != bound.target.protocol
+            || provider.base_url != endpoint.base_url
+        {
+            return None;
+        }
+        vyane_protocol::endpoint_routing_digest(&endpoint.base_url).ok()
+    }
+
     fn capability_manifest(&self, bound: &BoundTarget) -> CapabilityManifest {
         match (
             validate_assembler_combo(
@@ -682,6 +697,10 @@ impl ExplicitAssemblerFactory {
 }
 
 impl ExecutorFactory for ExplicitAssemblerFactory {
+    fn direct_session_route(&self, bound: &BoundTarget) -> Option<String> {
+        self.inner.direct_session_route(bound)
+    }
+
     fn capability_manifest(&self, bound: &BoundTarget) -> CapabilityManifest {
         self.inner.explicit_capability_manifest(bound)
     }

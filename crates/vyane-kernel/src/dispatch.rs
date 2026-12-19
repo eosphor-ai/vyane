@@ -25,6 +25,9 @@ use vyane_core::{
     TaskSpec, Usage, VyaneError, estimate_configured_cost,
 };
 
+mod origin;
+pub use origin::OriginDispatch;
+
 use crate::digest::task_digest;
 use crate::executor::{Executor, ExecutorFactory};
 use crate::retry_policy::{
@@ -279,6 +282,11 @@ struct AuthorizedHarnessDispatch {
     lifecycle_reporter: HarnessLifecycleReporter,
 }
 
+enum SessionPolicy {
+    LoadOrCreate,
+    ContinueExisting,
+}
+
 /// Session continuity context loaded once, before the attempt loop.
 ///
 /// The logical (Vyane) session id is only the store key. Native resume and
@@ -315,6 +323,8 @@ impl Default for SessionContext {
 /// One target that survived whole-chain capability admission.
 struct AdmittedTarget {
     bound: BoundTarget,
+    // Frozen with the bound endpoint. Never reconstructed from a run record.
+    session_route: Option<String>,
     scope: AttemptScope,
 }
 
@@ -524,6 +534,15 @@ fn prepare_dispatch_inner(
         .zip(evidences)
         .filter_map(|(bound, admission)| match admission.decision {
             CapabilityAdmissionDecision::Admitted => Some(AdmittedTarget {
+                session_route: if task.session.is_some()
+                    && bound.transport == AdapterTransport::DirectHttp
+                {
+                    factory
+                        .direct_session_route(&bound)
+                        .filter(|digest| vyane_core::text::is_lower_hex(digest, 64))
+                } else {
+                    None
+                },
                 bound,
                 scope: AttemptScope {
                     execution: execution_scope.clone(),
@@ -857,6 +876,7 @@ impl Dispatcher {
             None,
             DispatchExecutionOptions::default(),
             cancel,
+            SessionPolicy::LoadOrCreate,
         )
         .await
     }
@@ -890,8 +910,15 @@ impl Dispatcher {
         options: DispatchExecutionOptions,
         cancel: CancellationToken,
     ) -> Result<DispatchOutcome> {
-        self.dispatch_prepared_inner(task, prepared, None, options, cancel)
-            .await
+        self.dispatch_prepared_inner(
+            task,
+            prepared,
+            None,
+            options,
+            cancel,
+            SessionPolicy::LoadOrCreate,
+        )
+        .await
     }
 
     /// Execute one prepared, fresh CLI-harness plan under live spawn authority.
@@ -919,6 +946,7 @@ impl Dispatcher {
             }),
             DispatchExecutionOptions::default(),
             cancel,
+            SessionPolicy::LoadOrCreate,
         )
         .await
     }
@@ -930,6 +958,7 @@ impl Dispatcher {
         authorized_harness: Option<AuthorizedHarnessDispatch>,
         options: DispatchExecutionOptions,
         cancel: CancellationToken,
+        session_policy: SessionPolicy,
     ) -> Result<DispatchOutcome> {
         self.validate_prepared_provenance(&prepared)?;
         if task.sandbox != prepared.execution_scope.requested_sandbox {
@@ -956,8 +985,12 @@ impl Dispatcher {
                 ));
             }
         }
+        let required_target = match session_policy {
+            SessionPolicy::LoadOrCreate => None,
+            SessionPolicy::ContinueExisting => Some(&prepared.admitted[0]),
+        };
         let session_ctx = self
-            .load_session_context(task, prepared.execution_id())
+            .load_session_context(task, prepared.execution_id(), required_target)
             .await?;
         validate_native_resume(&prepared, &session_ctx)?;
         prepared.consume_for_dispatch()?;
@@ -992,6 +1025,7 @@ impl Dispatcher {
             Err(VyaneError::new(ErrorKind::Other, "no attempt executed"));
         // Identity/transport of the last attempt drives the record's headline.
         let mut last_target: Option<Target> = None;
+        let mut transcript_route = None;
         let mut last_transport: AdapterTransport = AdapterTransport::DirectHttp;
         // The effort level the last attempt's leg ran with, after admission.
         let mut last_effort: Option<Effort> = None;
@@ -1174,6 +1208,7 @@ impl Dispatcher {
                             duration_ms,
                             outcome: AttemptOutcome::Ok,
                         });
+                        transcript_route = admitted.session_route.as_deref();
                         final_outcome = Ok(ok);
                         break 'chain;
                     }
@@ -1355,6 +1390,7 @@ impl Dispatcher {
                     &record,
                     session_id_from_run.as_deref(),
                     transcript_delta,
+                    transcript_route,
                 )
                 .await
             {
@@ -1960,6 +1996,7 @@ impl Dispatcher {
         &self,
         task: &TaskSpec,
         execution_id: &str,
+        required_target: Option<&AdmittedTarget>,
     ) -> Result<SessionContext> {
         let Some(session_ref) = task.session.as_ref() else {
             return Ok(SessionContext::default());
@@ -1971,9 +2008,30 @@ impl Dispatcher {
             .await?;
         validate_session_lease_identity(lease.as_ref(), &self.owner, sid, execution_id)?;
         lease.revalidate().await?;
-        match lease.load_snapshot().await {
+        let snapshot = match required_target {
+            Some(admitted) => {
+                let route = admitted.session_route.as_deref().ok_or_else(|| {
+                    VyaneError::unsupported("cannot establish the direct session route")
+                })?;
+                lease
+                    .load_direct_continuation(&admitted.bound.target, route)
+                    .await
+            }
+            None => lease.load_snapshot().await,
+        };
+        match snapshot {
             Ok(Some(snapshot)) => {
                 validate_session_snapshot_identity(&snapshot, &self.owner, sid)?;
+                if let Some(admitted) = required_target
+                    && (admitted.bound.target.harness.is_some()
+                        || snapshot.record.transcript.is_empty()
+                        || snapshot.record.native_session_id.is_some()
+                        || !matches!(snapshot.native_session, NativeSessionState::Absent))
+                {
+                    return Err(VyaneError::unsupported(
+                        "no matching direct session to continue",
+                    ));
+                }
                 Ok(SessionContext {
                     execution_lease: Some(lease),
                     session_revision: snapshot.session_revision,
@@ -1981,6 +2039,9 @@ impl Dispatcher {
                     transcript: snapshot.record.transcript,
                 })
             }
+            Ok(None) if required_target.is_some() => Err(VyaneError::unsupported(
+                "no matching direct session to continue",
+            )),
             Ok(None) => Ok(SessionContext {
                 execution_lease: Some(lease),
                 ..SessionContext::default()
@@ -2122,6 +2183,7 @@ impl Dispatcher {
         record: &RunRecord,
         native_session_id: Option<&str>,
         transcript_delta: Option<(ChatMessage, ChatMessage)>,
+        transcript_route: Option<&str>,
     ) -> Result<()> {
         let transcript_delta = transcript_delta
             .map(|(user, assistant)| vec![user, assistant])
@@ -2139,7 +2201,7 @@ impl Dispatcher {
         }
         lease.revalidate().await?;
         lease
-            .apply_update(
+            .apply_update_with_route(
                 session_ctx.session_revision,
                 &SessionUpdate {
                     owner: self.owner.clone(),
@@ -2149,6 +2211,7 @@ impl Dispatcher {
                     transcript_delta,
                     occurred_at: Utc::now(),
                 },
+                transcript_route,
             )
             .await
             .map(|_| ())

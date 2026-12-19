@@ -416,6 +416,17 @@ pub trait SessionExecutionLease: Send + Sync {
     async fn revalidate(&self) -> Result<()>;
     /// Load continuity while the execution lease is held.
     async fn load_snapshot(&self) -> Result<Option<SessionSnapshot>>;
+    /// Load a direct transcript only if every stored turn is attributable to
+    /// this target and route under the same lease and revision. The last attempted
+    /// target alone cannot establish provenance. Stores without evidence
+    /// decline continuation by default.
+    async fn load_direct_continuation(
+        &self,
+        _target: &crate::target::Target,
+        _route: &str,
+    ) -> Result<Option<SessionSnapshot>> {
+        Ok(None)
+    }
     /// Apply one completed transcript/legacy update with the revision observed
     /// after acquisition. A live lease is single-commit: retries after any
     /// commit attempt must reload through a new execution.
@@ -424,6 +435,16 @@ pub trait SessionExecutionLease: Send + Sync {
         expected_revision: u64,
         update: &SessionUpdate,
     ) -> Result<SessionSnapshot>;
+    /// Apply a completed update with the winning direct route digest, when
+    /// known. Legacy stores can keep saving history without authorizing reuse.
+    async fn apply_update_with_route(
+        &self,
+        expected_revision: u64,
+        update: &SessionUpdate,
+        _route: Option<&str>,
+    ) -> Result<SessionSnapshot> {
+        self.apply_update(expected_revision, update).await
+    }
     /// Apply one revision-fenced native transition while the lease is held.
     async fn apply_native_transition(
         &self,

@@ -29,6 +29,8 @@ use vyane_kernel::{
 };
 use vyane_ledger::FsSessionStore;
 
+mod origin;
+
 // ---------------------------------------------------------------------------
 // Shared probe: concurrency high-water mark + captured requests/jobs
 // ---------------------------------------------------------------------------
@@ -364,6 +366,12 @@ impl MockFactory {
 }
 
 impl ExecutorFactory for MockFactory {
+    fn direct_session_route(&self, target: &BoundTarget) -> Option<String> {
+        let endpoint = target.endpoint.as_ref()?;
+        (endpoint.base_url == "https://api.example.com/v1")
+            .then(|| vyane_core::text::sha256_hex(b"mock-route"))
+    }
+
     fn capability_manifest(&self, target: &BoundTarget) -> CapabilityManifest {
         match target.transport {
             AdapterTransport::CliWrap => {

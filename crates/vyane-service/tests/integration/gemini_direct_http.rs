@@ -8,6 +8,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod origin_route;
+
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 

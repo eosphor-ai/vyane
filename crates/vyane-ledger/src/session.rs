@@ -23,6 +23,12 @@
 //! directory is synced. This prevents a successfully acknowledged
 //! binding transition from reverting to an older directory entry after a
 //! crash on filesystems that honour the usual `fsync` contract.
+//!
+//! Direct transcript provenance is kept in a private `.transcript` sidecar.
+//! Strict V2 readers can still read the unmodified envelope. A missing or
+//! stale sidecar never grants permission to forward a transcript.
+
+mod transcript;
 
 use std::fs::File;
 use std::io::{Read as _, Write as _};
@@ -292,10 +298,46 @@ impl SessionExecutionLease for FsSessionExecutionLease {
         .await
     }
 
+    async fn load_direct_continuation(
+        &self,
+        target: &vyane_core::Target,
+        route: &str,
+    ) -> Result<Option<SessionSnapshot>> {
+        self.revalidate().await?;
+        let root = self.root.clone();
+        let owner = self.owner.clone();
+        let session_id = self.session_id.clone();
+        let Some(binding) = transcript::binding(target, route) else {
+            return Ok(None);
+        };
+        self.run_blocking(move || {
+            let path = owner_directory(&root, &owner)
+                .join(format!("{}.transcript", session_key(&session_id)));
+            Ok(
+                FsSessionStore::load_envelope_blocking(&root, &owner, &session_id)?
+                    .filter(|session| {
+                        transcript::verified_binding(&path, session).as_ref() == Some(&binding)
+                    })
+                    .map(SessionEnvelope::into_snapshot),
+            )
+        })
+        .await
+    }
+
     async fn apply_update(
         &self,
         expected_revision: u64,
         update: &SessionUpdate,
+    ) -> Result<SessionSnapshot> {
+        self.apply_update_with_route(expected_revision, update, None)
+            .await
+    }
+
+    async fn apply_update_with_route(
+        &self,
+        expected_revision: u64,
+        update: &SessionUpdate,
+        route: Option<&str>,
     ) -> Result<SessionSnapshot> {
         self.revalidate().await?;
         if update.owner != self.owner || update.session_id != self.session_id {
@@ -307,8 +349,15 @@ impl SessionExecutionLease for FsSessionExecutionLease {
         let root = self.root.clone();
         let owner = self.owner.clone();
         let update = update.clone();
+        let route = route.map(str::to_owned);
         self.run_blocking(move || {
-            FsSessionStore::apply_update_cas_blocking(&root, &owner, expected_revision, &update)
+            FsSessionStore::apply_update_cas_blocking(
+                &root,
+                &owner,
+                expected_revision,
+                &update,
+                route.as_deref(),
+            )
         })
         .await
     }
@@ -552,7 +601,7 @@ impl FsSessionStore {
         authority: &str,
         update: &SessionUpdate,
     ) -> Result<SessionRecord> {
-        Self::apply_update_envelope_blocking(root, authority, update, None)
+        Self::apply_update_envelope_blocking(root, authority, update, None, None)
             .map(SessionEnvelope::public_record)
     }
 
@@ -561,9 +610,16 @@ impl FsSessionStore {
         authority: &str,
         expected_revision: u64,
         update: &SessionUpdate,
+        route: Option<&str>,
     ) -> Result<SessionSnapshot> {
-        Self::apply_update_envelope_blocking(root, authority, update, Some(expected_revision))
-            .map(SessionEnvelope::into_snapshot)
+        Self::apply_update_envelope_blocking(
+            root,
+            authority,
+            update,
+            Some(expected_revision),
+            route,
+        )
+        .map(SessionEnvelope::into_snapshot)
     }
 
     fn apply_update_envelope_blocking(
@@ -571,6 +627,7 @@ impl FsSessionStore {
         authority: &str,
         update: &SessionUpdate,
         expected_revision: Option<u64>,
+        route: Option<&str>,
     ) -> Result<SessionEnvelope> {
         validate_owner(authority)?;
         validate_identity(&update.owner, &update.session_id)?;
@@ -627,6 +684,10 @@ impl FsSessionStore {
                 ));
             }
             let session_revision = next_revision(observed_revision)?;
+            let proof_path = target.with_extension("transcript");
+            let transcript_binding = expected_revision.and_then(|_| {
+                transcript::next_binding(&proof_path, existing.as_ref(), update, route)
+            });
             let prior_native_session = existing
                 .as_ref()
                 .map(|envelope| envelope.native_session.clone());
@@ -653,6 +714,12 @@ impl FsSessionStore {
             };
             validate_envelope(&envelope)?;
             write_envelope_atomic(&owner_root, &key, &target, &envelope)?;
+            // Publish evidence last. Until it lands, the old digest cannot
+            // match the new revision. Unfenced and native writes likewise
+            // invalidate earlier evidence without depending on cleanup.
+            if let Some(binding) = transcript_binding {
+                transcript::publish(&owner_root, &key, &proof_path, &envelope, binding)?;
+            }
             Ok(envelope)
         })();
 
@@ -1001,11 +1068,21 @@ fn write_envelope_atomic_with_sync(
             format!("session record exceeds {MAX_SESSION_RECORD_BYTES} serialized bytes"),
         ));
     }
+    write_private_atomic(owner_root, key, target, &bytes, sync_parent)
+}
+
+fn write_private_atomic(
+    owner_root: &Path,
+    key: &str,
+    target: &Path,
+    bytes: &[u8],
+    sync_parent: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<()> {
     let stamp = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = owner_root.join(format!(".{key}.json.tmp.{}.{}", std::process::id(), stamp));
     let result = (|| -> Result<()> {
         let mut file = create_private_file(&tmp)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         replace(&tmp, target).map_err(secure_file_error_to_io)?;
@@ -1397,7 +1474,7 @@ fn reject_matching_legacy_record(
     Ok(())
 }
 
-fn secure_directory(path: &Path) -> Result<()> {
+pub(crate) fn secure_directory(path: &Path) -> Result<()> {
     secure_directory_with_sync(path, &sync_directory)
 }
 
@@ -1510,7 +1587,7 @@ fn verify_private_path(path: &Path) -> Result<()> {
     }
 }
 
-fn verify_private_file(file: &File, path: &Path) -> Result<()> {
+pub(crate) fn verify_private_file(file: &File, path: &Path) -> Result<()> {
     match private_problem(SecureTarget::File(file), None, false) {
         Ok(None) => Ok(()),
         Ok(Some(_)) => Err(VyaneError::config(format!(
@@ -1773,7 +1850,7 @@ fn collect_namespace(
     Ok(())
 }
 
-fn open_private_lock(path: &Path) -> Result<File> {
+pub(crate) fn open_private_lock(path: &Path) -> Result<File> {
     let file = match open_nofollow(path, OpenFlags::RDWR | OpenFlags::CREAT, PRIVATE_FILE_MODE) {
         Ok(file) => file,
         Err(error) if is_non_regular_open_error(path, &error) => {
@@ -1794,7 +1871,7 @@ fn open_private_lock(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn create_private_file(path: &Path) -> Result<File> {
+pub(crate) fn create_private_file(path: &Path) -> Result<File> {
     let file = open_nofollow(
         path,
         OpenFlags::WRONLY | OpenFlags::CREAT | OpenFlags::EXCL,
@@ -1808,7 +1885,7 @@ fn create_private_file(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn acquire_exclusive_lock(file: &File) -> Result<()> {
+pub(crate) fn acquire_exclusive_lock(file: &File) -> Result<()> {
     let deadline = Instant::now() + LOCK_TIMEOUT;
     loop {
         if fs4::fs_std::FileExt::try_lock_exclusive(file)? {
@@ -1869,7 +1946,7 @@ fn is_non_regular_open_error(path: &Path, error: &SecureFileError) -> bool {
     }
 }
 
-fn sync_directory(path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_directory(path: &Path) -> std::io::Result<()> {
     fsync_directory(path).map_err(secure_file_error_to_io)
 }
 
